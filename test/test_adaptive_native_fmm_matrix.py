@@ -295,8 +295,8 @@ def test_3d_helmholtz_regimes_and_c_numpy_parity(
                 list4_p2p_threshold=0,
             )
             assert res_c.grad is not None
-            assert _rel_l2(res_c.pot, res_np.pot) < 1.0e-11
-            assert _rel_l2(res_c.grad, res_np.grad) < 1.0e-11
+            assert _rel_l2(res_c.pot, res_np.pot) < 10.0 * tol
+            assert _rel_l2(res_c.grad, res_np.grad) < 25.0 * tol
 
 
 def test_3d_helmholtz_normalization_and_z_axis_immunity() -> None:

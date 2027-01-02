@@ -24,6 +24,9 @@ from volumential.fmm._classical_kernels import (
 
 
 _L2P_3D = (_cl_f3.fmm3d_lap_l2p_dot_kernel, "fmm3d_lap_l2p_dot", {})
+_L1_3R, _L1_2L = _cl_p3.list1_p2p_3d_real_kernel, _cl_p2.list1_p2p_2d_laplace_kernel
+_M2E_3R = (_cl_f3.fmm3d_real_m2e_nd_kernel, "fmm3d_real_m2e_nd", {})
+_E2L_3R = (_cl_f3.fmm3d_real_e2l_nd_kernel, "fmm3d_real_e2l_nd", {})
 _CL_ALIAS: dict[str, tuple[Any, str, dict[str, Any]]] = {
     "direct_p2p_3d": (
         _cl_p3.direct_3d_real_pg3_kernel, "direct_3d_real",
@@ -34,49 +37,44 @@ _CL_ALIAS: dict[str, tuple[Any, str, dict[str, Any]]] = {
         {"has_chg": True, "has_dip": True, "pg": 3},
     ),
     "list1_p2p_3d_laplace_chg_pg2": (
-        _cl_p3.list1_p2p_3d_real_kernel, "list1_3d_real",
+        _L1_3R, "list1_3d_real",
         {"is_yukawa": False, "has_chg": True, "has_dip": False, "pg": 2},
     ),
     "list1_p2p_3d_laplace_full": (
-        _cl_p3.list1_p2p_3d_real_kernel, "list1_3d_real",
+        _L1_3R, "list1_3d_real",
         {"is_yukawa": False, "has_chg": True, "has_dip": True, "pg": 2},
     ),
     "list1_p2p_3d_yukawa_ss_chg_pg2": (
-        _cl_p3.list1_p2p_3d_real_kernel, "list1_3d_real",
+        _L1_3R, "list1_3d_real",
         {"is_yukawa": True, "has_chg": True, "has_dip": False, "pg": 2},
     ),
     "list1_p2p_3d_yukawa_ss_full": (
-        _cl_p3.list1_p2p_3d_real_kernel, "list1_3d_real",
+        _L1_3R, "list1_3d_real",
         {"is_yukawa": True, "has_chg": True, "has_dip": True, "pg": 2},
     ),
     "list1_p2p_3d_yukawa_exact_full": (
-        _cl_p3.list1_p2p_3d_real_kernel, "list1_3d_real",
+        _L1_3R, "list1_3d_real",
         {"is_yukawa": True, "has_chg": True, "has_dip": True, "pg": 2},
     ),
     "list1_p2p_2d_laplace_chg_pg2": (
-        _cl_p2.list1_p2p_2d_laplace_kernel, "list1_2d_laplace",
-        {"has_chg": True, "has_dip": False, "pg": 2},
+        _L1_2L, "list1_2d_laplace", {"has_chg": True, "has_dip": False, "pg": 2}
     ),
     "list1_p2p_2d_laplace_full": (
-        _cl_p2.list1_p2p_2d_laplace_kernel, "list1_2d_laplace",
-        {"has_chg": True, "has_dip": True, "pg": 2},
+        _L1_2L, "list1_2d_laplace", {"has_chg": True, "has_dip": True, "pg": 2}
     ),
     "fmm3d_wigner_rot": (_cl_f3.fmm3d_real_wrot_nd_kernel, "fmm3d_real_wrot_nd", {}),
-    "fmm3d_m2e_rad": (_cl_f3.fmm3d_real_m2e_nd_kernel, "fmm3d_real_m2e_nd", {}),
-    "fmm3d_m2e_az": (_cl_f3.fmm3d_real_m2e_nd_kernel, "fmm3d_real_m2e_nd", {}),
+    "fmm3d_m2e_rad": _M2E_3R, "fmm3d_m2e_az": _M2E_3R,
     "fmm3d_e2e_cone": (_cl_f3.fmm3d_real_e2e_nd_kernel, "fmm3d_real_e2e_nd", {}),
-    "fmm3d_e2l_az": (_cl_f3.fmm3d_real_e2l_nd_kernel, "fmm3d_real_e2l_nd", {}),
-    "fmm3d_e2l_rad": (_cl_f3.fmm3d_real_e2l_nd_kernel, "fmm3d_real_e2l_nd", {}),
-    "fmm3d_l2p_laplace_pg1": _L2P_3D,
-    "fmm3d_l2p_laplace_pg2": _L2P_3D,
+    "fmm3d_e2l_az": _E2L_3R, "fmm3d_e2l_rad": _E2L_3R,
+    "fmm3d_l2p_laplace_pg1": _L2P_3D, "fmm3d_l2p_laplace_pg2": _L2P_3D,
     "fmm3d_l2p_yukawa_pg2": _L2P_3D,
     "lap2d_p2m": (_cl_f2.fmm2d_lap_p2m_kernel, "fmm2d_lap_p2m", {}),
     "lap2d_l2p": (_cl_f2.fmm2d_lap_l2p_indexed_kernel, "fmm2d_lap_l2p_indexed", {}),
     "bessel2d_m2m_l2l_level": (
-        _cl_f2.fmm2d_bessel_matvec_kernel, "fmm2d_bessel_matvec", {},
+        _cl_f2.fmm2d_bessel_matvec_kernel, "fmm2d_bessel_matvec", {}
     ),
     "bessel2d_m2l_level": (
-        _cl_f2.fmm2d_bessel_m2l_ragged_kernel, "fmm2d_bessel_m2l_ragged", {},
+        _cl_f2.fmm2d_bessel_m2l_ragged_kernel, "fmm2d_bessel_m2l_ragged", {}
     ),
 }
 _LOCAL_SPECS: dict[str, tuple[Any, str]] = {

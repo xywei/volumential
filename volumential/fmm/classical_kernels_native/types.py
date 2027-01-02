@@ -14,10 +14,15 @@ from volumential.fmm.adaptive_native_fmm import (
     AdaptiveKernelKind,
     AdaptiveTree,
     KernelNormalization,
-    _kernel_scale,
+    _kernel_scale as _kernel_scale_classical,
     _peak_rss_mb,
 )
-from volumential.fmm.adaptive_native_fmm.types import _required_order_unclamped
+from volumential.fmm.adaptive_native_fmm.types import (
+    _check_nd_consistency,
+    _norm_scalar_field,
+    _norm_vec_field,
+    _required_order_unclamped,
+)
 
 
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
@@ -81,71 +86,6 @@ def _select_order_classical(
     return max(6, min(37 if kernel == "helmholtz" else 35, raw))
 
 
-def _kernel_scale_classical(
-    dim: int, kernel: AdaptiveKernelKind, normalization: KernelNormalization
-) -> complex:
-    """Return kernel prefactor for 2D/3D Laplace, Yukawa, and Helmholtz."""
-    return _kernel_scale(dim, kernel, normalization)
-
-
-def _norm_vec_field(
-    arr: Any | None, dim: int, n_src: int, *, is_complex: bool, name: str
-) -> tuple[np.ndarray | None, int | None, bool]:
-    """Normalize a vector field to shape ``(nd, dim, n_src)``."""
-    if arr is None:
-        return None, None, True
-    a = np.asarray(arr, dtype=np.complex128 if is_complex else np.float64)
-    if a.ndim == 2:
-        if a.shape == (dim, n_src):
-            return np.ascontiguousarray(a[None, :, :]), 1, True
-        if a.shape == (n_src, dim) and n_src != dim:
-            return np.ascontiguousarray(a.T[None, :, :]), 1, True
-        raise ValueError(f"{name} must have shape ({dim}, {n_src}), got {a.shape}")
-    if a.ndim == 3 and a.shape[1] == dim and a.shape[2] == n_src:
-        return np.ascontiguousarray(a), int(a.shape[0]), False
-    raise ValueError(
-        f"{name} must have shape ({dim}, {n_src}) or (nd, {dim}, {n_src}), "
-        f"got {a.shape}"
-    )
-
-
-def _norm_scalar_field(
-    arr: Any | None, n_src: int, *, is_complex: bool, name: str
-) -> tuple[np.ndarray | None, int | None, bool]:
-    """Normalize a scalar field to shape ``(nd, n_src)``."""
-    if arr is None:
-        return None, None, True
-    a = np.asarray(arr, dtype=np.complex128 if is_complex else np.float64)
-    if a.ndim == 1 and a.shape[0] == n_src:
-        return np.ascontiguousarray(a[None, :]), 1, True
-    if a.ndim == 2 and a.shape[1] == n_src:
-        return np.ascontiguousarray(a), int(a.shape[0]), False
-    raise ValueError(
-        f"{name} must have shape ({n_src},) or (nd, {n_src}), got {a.shape}"
-    )
-
-
-def _check_nd_consistency(
-    entries: list[tuple[np.ndarray | None, int | None, bool]],
-) -> tuple[int, bool]:
-    """Verify all present inputs agree on ``nd`` and return ``(nd, squeezed)``."""
-    nd_val: int | None = None
-    squeezed = True
-    for arr, nd_i, sq_i in entries:
-        if arr is None:
-            continue
-        assert nd_i is not None
-        if nd_val is None:
-            nd_val, squeezed = nd_i, sq_i
-        elif nd_i != nd_val:
-            raise ValueError(f"inconsistent nd across inputs: {nd_val} vs {nd_i}")
-        else:
-            squeezed = squeezed and sq_i
-    if nd_val is None:
-        raise ValueError("at least one source density array must be provided")
-    return nd_val, squeezed
-
-
 def _unpermute_opt(
     arr: np.ndarray | None, perm: np.ndarray, squeezed: bool
 ) -> np.ndarray | None:
@@ -171,8 +111,7 @@ def _norm_src_tgt(
         sources, dim=dim, layout=layout, name="sources"
     )
     tgt_arr = (
-        src_arr
-        if targets is None
+        src_arr if targets is None
         else _normalize_points(targets, dim=d_out, layout=layout, name="targets")[0]
     )
     return src_arr, tgt_arr, d_out
@@ -193,6 +132,28 @@ def _compose_timing(
         )
     st = stages if stages is not None else (0.0,) * 7
     return AdaptiveFMMTiming(
-        tree.tree_build_s, tree.list_build_s, *st, near_s, sum(st), total_s,
+        tree.tree_build_s, tree.list_build_s,
+        st[0], st[1], st[2], st[3], st[4], st[5], st[6], near_s, sum(st), total_s,
         _peak_rss_mb(), tree.n_boxes, tree.n_leaves, tree.max_depth, order, backend,
     )
+
+
+__all__ = [
+    "_INV_2PI",
+    "_INV_4PI",
+    "_INV_8PI",
+    "Biharmonic2DFMMResult",
+    "ClassicalScalarFMMResult",
+    "KernelNormalization",
+    "MaxwellFMMResult",
+    "StokesFMMResult",
+    "_check_nd_consistency",
+    "_compose_timing",
+    "_kernel_scale_classical",
+    "_norm_scalar_field",
+    "_norm_src_tgt",
+    "_norm_vec_field",
+    "_select_order_classical",
+    "_squeeze_tuple",
+    "_unpermute_opt",
+]

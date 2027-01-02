@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# pyright: reportInvalidTypeForm=false, reportInvalidTypeArguments=false
+# pyright: reportInvalidTypeForm=false, reportInvalidTypeArguments=false, reportGeneralTypeIssues=false
 """Pure-polyhedral 3D Laplace, Yukawa, and Helmholtz translation Loopty kernels."""
 
 from __future__ import annotations

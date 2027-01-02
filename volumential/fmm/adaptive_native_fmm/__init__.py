@@ -15,7 +15,6 @@ from volumential.fmm.adaptive_native_fmm._far_field_3d import (
     _run_adaptive_fmm3d_p2m as _run_adaptive_fmm3d_p2m,
 )
 from volumential.fmm.adaptive_native_fmm._numpy_eval import (
-    _apply_csr_np as _apply_csr_np,
     _direct_eval_numpy as _direct_eval_numpy,
     _eval_adaptive_fmm_numpy as _eval_adaptive_fmm_numpy,
 )

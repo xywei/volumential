@@ -11,10 +11,8 @@ from loopty import Arr, Fin, Int, Real, dims, kernel, local_scratch
 from volumential.fmm._classical_kernels._lir_special import (
     _cl_laplace_sh_3d_sub,
     _cl_sh_derivs_3d_sub,
-    _cl_sph_h_3d_sub,
-    _cl_sph_i_3d_sub,
-    _cl_sph_j_3d_sub,
-    _cl_sph_k_3d_sub,
+    _cl_sph_ij_3d_sub,
+    _cl_sph_kh_3d_sub,
     _Inx,
     _Iny,
     _Inz,
@@ -47,126 +45,47 @@ _Ipo, _Ipr = _A[_F[_n_po3], Int], _A[_F[_n_pr3], Int]
 
 
 @kernel(non_polyhedral=True)
-def lir_fmm3d_p2m(
-    pde_kind: Int, p: Int, nd: Int, has_chg: Int, has_dip: Int, kr: Real, ki: Real,
-    n_leaves: Int, n_src: Int, leaf_boxes: _Itb, level: _Ibx, h_lvl: _Rlv,
-    centers: _Rcn, src_start: _Ibx, src_end: _Ibx, sx: _Rs, sy: _Rs, sz: _Rs,
-    qr: _Rd, qi: _Rdi, dr: _Rdp, di: _Rdpi, a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm,
-    sub_c: _Rpm, dx_o: _Ish1, dx_c: _Inx, dx_v: _Rnx, dy_o: _Ish1, dy_c: _Iny,
-    dy_v: _Rny, dz_o: _Ish1, dz_c: _Inz, dz_v: _Rnz, ws: _Rws,
-    mp_r: _Rmp, mp_i: _Rmpi,
+def lir_fmm3d_src(
+    pde_kind: Int, is_p2l: Int, p: Int, nd: Int, has_chg: Int, has_dip: Int,
+    kr: Real, ki: Real, n_tbox: Int, n_src: Int, tgt_boxes: _Itb, level: _Ibx,
+    h_lvl: _Rlv, centers: _Rcn, src_start: _Ibx, src_end: _Ibx, pair_offs: _Ipo,
+    pair_src: _Ipr, sx: _Rs, sy: _Rs, sz: _Rs, qr: _Rd, qi: _Rdi, dr: _Rdp,
+    di: _Rdpi, a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm, sub_c: _Rpm, dx_o: _Ish1,
+    dx_c: _Inx, dx_v: _Rnx, dy_o: _Ish1, dy_c: _Iny, dy_v: _Rny, dz_o: _Ish1,
+    dz_c: _Inz, dz_v: _Rnz, ws: _Rws, out_r: _Rmp, out_i: _Rmpi,
 ) -> None:
-    """Unified 3D Laplace (0), Yukawa (1), Helmholtz (2) P2M."""
+    """Unified 3D Laplace/Yukawa/Helmholtz P2M (``is_p2l=0``) and List-4 P2L."""
     n_sh = (p + 1) * (p + 1)
     box_stride, p_rad = nd * n_sh, p + 1 if has_dip != 0 else p
-    c_cplx = pde_kind == 2
-    for li in range(n_leaves):
-        b = leaf_boxes[li]
-        s0, s1 = src_start[b], src_end[b]
-        if s1 <= s0:
-            continue
+    c_cplx, is_h = pde_kind == 2, 1 if pde_kind == 2 else 0
+    for bi in range(n_tbox):
+        b = tgt_boxes[bi]
         hb = h_lvl[level[b]]
-        inv_h = 1.0 / hb
-        cx, cy, cz = centers[3 * b], centers[3 * b + 1], centers[3 * b + 2]
+        ihb = 1.0 / hb
+        bx, by, bz = centers[3 * b], centers[3 * b + 1], centers[3 * b + 2]
         khr, khi = kr * hb, ki * hb
         g2r = (
             (khr * khr) if pde_kind == 1
             else (-(khr * khr - khi * khi) if c_cplx else 0.0)
         )
         g2i = -(2.0 * khr * khi) if c_cplx else 0.0
-        h_o = li * 4 * n_sh
-        dx_p, dy_p, dz_p = h_o + n_sh, h_o + 2 * n_sh, h_o + 3 * n_sh
-        fn_r = local_scratch((Fin[48],), dtype=Real)
-        fn_i = local_scratch((Fin[48],), dtype=Real)
-        for i in range(s0, s1):
-            dx, dy, dz = sx[i] - cx, sy[i] - cy, sz[i] - cz
-            xh, yh, zh = dx * inv_h, dy * inv_h, dz * inv_h
-            _cl_laplace_sh_3d_sub(p, xh, yh, zh, a_nm, b_nm, sec_c, sub_c, ws, h_o)
-            if pde_kind != 0:
-                r_p = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if pde_kind == 1:
-                    _cl_sph_i_3d_sub(p_rad, kr * r_p, fn_r)
-                else:
-                    _cl_sph_j_3d_sub(p_rad, kr * r_p, ki * r_p, fn_r, fn_i)
-            if has_dip != 0:
-                _cl_sh_derivs_3d_sub(
-                    n_sh, 2, dx_o, dx_c, dx_v, dy_o, dy_c, dy_v,
-                    dz_o, dz_c, dz_v, ws, h_o,
-                )
-            for d in range(nd):
-                mb, do = b * box_stride + d * n_sh, d * 3 * n_src
-                qjr = qr[d * n_src + i] if has_chg != 0 else 0.0
-                qji = qi[d * n_src + i] if (has_chg != 0 and c_cplx) else 0.0
-                dpxr = dr[do + i] * inv_h if has_dip != 0 else 0.0
-                dpyr = dr[do + n_src + i] * inv_h if has_dip != 0 else 0.0
-                dpzr = dr[do + 2 * n_src + i] * inv_h if has_dip != 0 else 0.0
-                dpxi = di[do + i] * inv_h if (has_dip != 0 and c_cplx) else 0.0
-                dpyi = (
-                    di[do + n_src + i] * inv_h if (has_dip != 0 and c_cplx) else 0.0
-                )
-                dpzi = (
-                    di[do + 2 * n_src + i] * inv_h
-                    if (has_dip != 0 and c_cplx) else 0.0
-                )
-                ddx_r = dpxr * xh + dpyr * yh + dpzr * zh
-                ddx_i = dpxi * xh + dpyi * yh + dpzi * zh
-                for n in range(p + 1):
-                    f0r = 1.0 if pde_kind == 0 else fn_r[n]
-                    f0i = fn_i[n] if c_cplx else 0.0
-                    c1r, c1i = 0.0, 0.0
-                    if has_dip != 0 and pde_kind != 0:
-                        inv1, f1r = 1.0 / float(2 * n + 3), fn_r[n + 1]
-                        f1i = fn_i[n + 1] if c_cplx else 0.0
-                        c1r = inv1 * (g2r * f1r - g2i * f1i)
-                        c1i = inv1 * (g2r * f1i + g2i * f1r)
-                    wh_r = (qjr * f0r - qji * f0i) + (c1r * ddx_r - c1i * ddx_i)
-                    wh_i = (qjr * f0i + qji * f0r) + (c1r * ddx_i + c1i * ddx_r)
-                    for mu in range(n * n, (n + 1) * (n + 1)):
-                        vr, vi = wh_r * ws[h_o + mu], wh_i * ws[h_o + mu]
-                        if has_dip != 0:
-                            wx, wy, wz = ws[dx_p + mu], ws[dy_p + mu], ws[dz_p + mu]
-                            drh = dpxr * wx + dpyr * wy + dpzr * wz
-                            dih = dpxi * wx + dpyi * wy + dpzi * wz
-                            vr += f0r * drh - f0i * dih
-                            vi += f0r * dih + f0i * drh
-                        mp_r[mb + mu] += vr
-                        if c_cplx:
-                            mp_i[mb + mu] += vi
-
-
-@kernel(non_polyhedral=True)
-def lir_fmm3d_list4_p2l(
-    pde_kind: Int, p: Int, nd: Int, has_chg: Int, has_dip: Int, kr: Real, ki: Real,
-    n_tbox: Int, n_src: Int, tgt_boxes: _Itb, level: _Ibx, h_lvl: _Rlv,
-    centers: _Rcn, src_start: _Ibx, src_end: _Ibx, pair_offs: _Ipo, pair_src: _Ipr,
-    sx: _Rs, sy: _Rs, sz: _Rs, qr: _Rd, qi: _Rdi, dr: _Rdp, di: _Rdpi,
-    a_nm: _Rab, b_nm: _Rab, sec_c: _Rpm, sub_c: _Rpm, dx_o: _Ish1, dx_c: _Inx,
-    dx_v: _Rnx, dy_o: _Ish1, dy_c: _Iny, dy_v: _Rny, dz_o: _Ish1, dz_c: _Inz,
-    dz_v: _Rnz, ws: _Rws, loc_r: _Rmp, loc_i: _Rmpi,
-) -> None:
-    """Unified 3D Laplace/Yukawa/Helmholtz List-4 P2L."""
-    n_sh = (p + 1) * (p + 1)
-    box_stride, p_rad = nd * n_sh, p + 1 if has_dip != 0 else p
-    c_cplx = pde_kind == 2
-    for bi in range(n_tbox):
-        b = tgt_boxes[bi]
-        hb = h_lvl[level[b]]
-        ihb = 1.0 / hb
-        ih2 = ihb * ihb
-        bx, by, bz = centers[3 * b], centers[3 * b + 1], centers[3 * b + 2]
+        q_sc, d_sc = (ihb if is_p2l != 0 else 1.0), (
+            ihb * ihb if is_p2l != 0 else ihb
+        )
         h_o = bi * 4 * n_sh
         dx_p, dy_p, dz_p = h_o + n_sh, h_o + 2 * n_sh, h_o + 3 * n_sh
-        gn_r = local_scratch((Fin[48],), dtype=Real)
-        gn_i = local_scratch((Fin[48],), dtype=Real)
+        rad_r = local_scratch((Fin[48],), dtype=Real)
+        rad_i = local_scratch((Fin[48],), dtype=Real)
         for ki_i in range(pair_offs[bi], pair_offs[bi + 1]):
             sb = pair_src[ki_i]
             for j in range(src_start[sb], src_end[sb]):
-                xh = (sx[j] - bx) * ihb
-                yh = (sy[j] - by) * ihb
-                zh = (sz[j] - bz) * ihb
-                r = math.sqrt(xh * xh + yh * yh + zh * zh)
-                ir = 1.0 / r
-                ux, uy, uz, r_p = xh * ir, yh * ir, zh * ir, r * hb
+                dx, dy, dz = sx[j] - bx, sy[j] - by, sz[j] - bz
+                xh, yh, zh = dx * ihb, dy * ihb, dz * ihb
+                r_p = math.sqrt(dx * dx + dy * dy + dz * dz)
+                ir = 1.0 if is_p2l == 0 else (hb / r_p)
+                ux = xh if is_p2l == 0 else xh * ir
+                uy = yh if is_p2l == 0 else yh * ir
+                uz = zh if is_p2l == 0 else zh * ir
                 _cl_laplace_sh_3d_sub(
                     p, ux, uy, uz, a_nm, b_nm, sec_c, sub_c, ws, h_o
                 )
@@ -175,46 +94,59 @@ def lir_fmm3d_list4_p2l(
                         n_sh, 2, dx_o, dx_c, dx_v, dy_o, dy_c, dy_v,
                         dz_o, dz_c, dz_v, ws, h_o,
                     )
-                if pde_kind == 1:
-                    _cl_sph_k_3d_sub(p_rad, kr * r_p, gn_r)
-                elif c_cplx:
-                    _cl_sph_h_3d_sub(p_rad, kr * r_p, ki * r_p, gn_r, gn_i)
+                if pde_kind != 0:
+                    if is_p2l == 0:
+                        _cl_sph_ij_3d_sub(
+                            is_h, p_rad, kr * r_p, ki * r_p, rad_r, rad_i
+                        )
+                    else:
+                        _cl_sph_kh_3d_sub(
+                            is_h, p_rad, kr * r_p, ki * r_p, rad_r, rad_i
+                        )
                 for d in range(nd):
-                    lb, do = b * box_stride + d * n_sh, d * 3 * n_src
-                    qjr = qr[d * n_src + j] * ihb if has_chg != 0 else 0.0
+                    ob, do = b * box_stride + d * n_sh, d * 3 * n_src
+                    qjr = qr[d * n_src + j] * q_sc if has_chg != 0 else 0.0
                     qji = (
-                        qi[d * n_src + j] * ihb if (has_chg != 0 and c_cplx) else 0.0
+                        qi[d * n_src + j] * q_sc
+                        if (has_chg != 0 and c_cplx) else 0.0
                     )
-                    dpxr = dr[do + j] * ih2 if has_dip != 0 else 0.0
-                    dpyr = dr[do + n_src + j] * ih2 if has_dip != 0 else 0.0
-                    dpzr = dr[do + 2 * n_src + j] * ih2 if has_dip != 0 else 0.0
-                    dpxi = di[do + j] * ih2 if (has_dip != 0 and c_cplx) else 0.0
+                    dpxr = dr[do + j] * d_sc if has_dip != 0 else 0.0
+                    dpyr = dr[do + n_src + j] * d_sc if has_dip != 0 else 0.0
+                    dpzr = dr[do + 2 * n_src + j] * d_sc if has_dip != 0 else 0.0
+                    dpxi = di[do + j] * d_sc if (has_dip != 0 and c_cplx) else 0.0
                     dpyi = (
-                        di[do + n_src + j] * ih2
+                        di[do + n_src + j] * d_sc
                         if (has_dip != 0 and c_cplx) else 0.0
                     )
                     dpzi = (
-                        di[do + 2 * n_src + j] * ih2
+                        di[do + 2 * n_src + j] * d_sc
                         if (has_dip != 0 and c_cplx) else 0.0
                     )
                     du_r = dpxr * ux + dpyr * uy + dpzr * uz
                     du_i = dpxi * ux + dpyi * uy + dpzi * uz
                     rp = ir
                     for n in range(p + 1):
-                        g0r = 1.0 if pde_kind == 0 else gn_r[n]
-                        g0i = gn_i[n] if c_cplx else 0.0
-                        g1r = (
-                            (1.0 if pde_kind == 0 else gn_r[n + 1])
-                            if has_dip != 0 else 0.0
-                        )
-                        g1i = gn_i[n + 1] if (has_dip != 0 and c_cplx) else 0.0
+                        r0r = 1.0 if pde_kind == 0 else rad_r[n]
+                        r0i = rad_i[n] if c_cplx else 0.0
                         rp2 = rp * ir
-                        c1f = -float(2 * n + 1) * rp2
-                        wh_r = rp * (qjr * g0r - qji * g0i) + c1f * (
-                            g1r * du_r - g1i * du_i
+                        c1r, c1i = 0.0, 0.0
+                        if has_dip != 0:
+                            if is_p2l == 0:
+                                if pde_kind != 0:
+                                    inv1 = 1.0 / float(2 * n + 3)
+                                    r1r = rad_r[n + 1]
+                                    r1i = rad_i[n + 1] if c_cplx else 0.0
+                                    c1r = inv1 * (g2r * r1r - g2i * r1i)
+                                    c1i = inv1 * (g2r * r1i + g2i * r1r)
+                            else:
+                                f1 = -float(2 * n + 1) * rp2
+                                c1r = f1 * (1.0 if pde_kind == 0 else rad_r[n + 1])
+                                c1i = f1 * rad_i[n + 1] if c_cplx else 0.0
+                        wh_r = rp * (qjr * r0r - qji * r0i) + (
+                            c1r * du_r - c1i * du_i
                         )
-                        wh_i = rp * (qjr * g0i + qji * g0r) + c1f * (
-                            g1r * du_i + g1i * du_r
+                        wh_i = rp * (qjr * r0i + qji * r0r) + (
+                            c1r * du_i + c1i * du_r
                         )
                         for mu in range(n * n, (n + 1) * (n + 1)):
                             vr, vi = wh_r * ws[h_o + mu], wh_i * ws[h_o + mu]
@@ -224,11 +156,11 @@ def lir_fmm3d_list4_p2l(
                                 )
                                 drh = dpxr * wx + dpyr * wy + dpzr * wz
                                 dih = dpxi * wx + dpyi * wy + dpzi * wz
-                                vr += rp2 * (g0r * drh - g0i * dih)
-                                vi += rp2 * (g0r * dih + g0i * drh)
-                            loc_r[lb + mu] += vr
+                                vr += rp2 * (r0r * drh - r0i * dih)
+                                vi += rp2 * (r0r * dih + r0i * drh)
+                            out_r[ob + mu] += vr
                             if c_cplx:
-                                loc_i[lb + mu] += vi
+                                out_i[ob + mu] += vi
                         rp = rp2
 
 
@@ -245,7 +177,7 @@ def lir_fmm3d_eval(
     """Unified 3D Laplace/Yukawa/Helmholtz List-3 M2P and L2P."""
     n_sh, box_stride = (p + 1) * (p + 1), nd * (p + 1) * (p + 1)
     nc = 1 if pg == 1 else (4 if pg == 2 else 10)
-    c_cplx = pde_kind == 2
+    c_cplx, is_h = pde_kind == 2, 1 if pde_kind == 2 else 0
     for bi in range(n_tbox):
         tb = tgt_boxes[bi]
         t0, t1 = tgt_start[tb], tgt_end[tb]
@@ -296,17 +228,15 @@ def lir_fmm3d_eval(
                     n_sh, pg, dx_o, dx_c, dx_v, dy_o, dy_c, dy_v,
                     dz_o, dz_c, dz_v, ws, h_o,
                 )
-                if is_local != 0:
-                    if pde_kind == 1:
-                        _cl_sph_i_3d_sub(p + pg - 1, kr * r_p, rad_r)
-                    elif c_cplx:
-                        _cl_sph_j_3d_sub(
-                            p + pg - 1, kr * r_p, ki * r_p, rad_r, rad_i
+                if pde_kind != 0:
+                    if is_local != 0:
+                        _cl_sph_ij_3d_sub(
+                            is_h, p + pg - 1, kr * r_p, ki * r_p, rad_r, rad_i
                         )
-                elif pde_kind == 1:
-                    _cl_sph_k_3d_sub(p + pg - 1, kr * r_p, rad_r)
-                elif c_cplx:
-                    _cl_sph_h_3d_sub(p + pg - 1, kr * r_p, ki * r_p, rad_r, rad_i)
+                    else:
+                        _cl_sph_kh_3d_sub(
+                            is_h, p + pg - 1, kr * r_p, ki * r_p, rad_r, rad_i
+                        )
                 for d in range(nd):
                     cb, ob, rp = sb * box_stride + d * n_sh, d * 10 * n_tgt, ir
                     for c0 in range(nc):
@@ -324,9 +254,8 @@ def lir_fmm3d_eval(
                                 c1i = inv1 * (g2r * r1i + g2i * r1r)
                             if pg == 3 and pde_kind != 0:
                                 inv2 = 1.0 / float((2 * n + 3) * (2 * n + 5))
-                                r2r, r2i = rad_r[n + 2], (
-                                    rad_i[n + 2] if c_cplx else 0.0
-                                )
+                                r2r = rad_r[n + 2]
+                                r2i = rad_i[n + 2] if c_cplx else 0.0
                                 c2r = inv2 * (g4r * r2r - g4i * r2i)
                                 c2i = inv2 * (g4r * r2i + g4i * r2r)
                         else:
@@ -395,7 +324,6 @@ def lir_fmm3d_eval(
 
 
 _LIR_3D_KERNELS = (
-    ("fmm3d_p2m", lir_fmm3d_p2m, "li"),
-    ("fmm3d_list4_p2l", lir_fmm3d_list4_p2l, "bi"),
+    ("fmm3d_src", lir_fmm3d_src, "bi"),
     ("fmm3d_eval", lir_fmm3d_eval, "bi"),
 )

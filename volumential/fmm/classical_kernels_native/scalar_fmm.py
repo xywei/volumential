@@ -20,16 +20,17 @@ from volumential.fmm.adaptive_native_fmm import (
     AdaptiveTreeConfig,
     KernelNormalization,
     PointsLayout,
-    _build_3d_cone_plans,
-    _default_max_leaf_size,
     _Level3DConePlan,
     _normalize_densities,
-    _normalize_points,
     _resolve_backend,
-    build_adaptive_tree,
 )
 from volumential.fmm.adaptive_native_fmm._numpy_eval import (
     _eval_adaptive_fmm_numpy,
+)
+from volumential.fmm.adaptive_native_fmm.driver import (
+    _init_scalar_tree_and_cones,
+    _kh_max_lv2,
+    _resolve_precision_tol,
 )
 from volumential.fmm.adaptive_native_fmm.types import _validate_kernel_params
 from volumential.fmm.classical_kernels_native._scalar_native import (
@@ -38,6 +39,7 @@ from volumential.fmm.classical_kernels_native._scalar_native import (
     _unpack_scalar_out,
 )
 from volumential.fmm.classical_kernels_native.runtime import (
+    _EMPTY_F64,
     _EMPTY_I64,
     _f64,
     _f64_1d,
@@ -70,60 +72,60 @@ def _direct_eval_c_core(
     aot_lib, is_cplx = _get_classical_aot_lib(), (kernel == "helmholtz")
     n_src, n_tgt = int(src_arr.shape[1]), int(tgt_arr.shape[1])
     if dim == 2 and kernel != "laplace":
-        has_chg, has_dip = int(q_in is not None), int(d_in is not None)
         out_r = np.zeros((nd, 6, n_tgt))
-        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else np.empty(0)
+        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else _EMPTY_F64
         if n_src > 0 and n_tgt > 0:
-            sx, sy = _f64(src_arr[0]), _f64(src_arr[1])
-            tx, ty = _f64(tgt_arr[0]), _f64(tgt_arr[1])
-            e7 = (_EMPTY_I64,) * 7
-            if is_cplx:
-                k_c = complex(helmholtz_k)
-                aot_lib.classical_p2p_2d_helm_f64(
-                    1, nd, has_chg, has_dip, pg, float(k_c.real), float(k_c.imag),
-                    float(scale.real), float(scale.imag), n_tgt, n_src, n_tgt, *e7,
-                    tx, ty, sx, sy,
-                    _f64_1d(None if q_in is None else np.real(q_in)),
-                    _f64_1d(None if q_in is None else np.imag(q_in)),
-                    _f64_1d(None if d_in is None else np.real(d_in)),
-                    _f64_1d(None if d_in is None else np.imag(d_in)),
-                    HANKEL_S2_TABLE, HANKEL_WS_TABLE, out_r.ravel(), out_i.ravel(),
-                )
-            else:
-                aot_lib.classical_p2p_2d_yuk_f64(
-                    1, nd, has_chg, has_dip, pg, float(kappa), float(scale.real),
-                    n_tgt, n_src, n_tgt, *e7, tx, ty, sx, sy, _f64_1d(q_in),
-                    _f64_1d(d_in), BESSEL_K_TABLE, out_r.ravel(),
-                )
+            k_c = complex(helmholtz_k)
+            kr = float(k_c.real) if is_cplx else float(kappa)
+            ki = float(k_c.imag) if is_cplx else 0.0
+            aot_lib.classical_p2p_2d_bessel_f64(
+                int(is_cplx), 1, nd, int(q_in is not None), int(d_in is not None),
+                pg, kr, ki, float(scale.real), float(scale.imag), n_tgt, n_src,
+                n_tgt, *(_EMPTY_I64,) * 7, _f64(tgt_arr[0]), _f64(tgt_arr[1]),
+                _f64(src_arr[0]), _f64(src_arr[1]),
+                _f64_1d(None if q_in is None else np.real(q_in)),
+                _f64_1d(None if (q_in is None or not is_cplx) else np.imag(q_in)),
+                _f64_1d(None if d_in is None else np.real(d_in)),
+                _f64_1d(None if (d_in is None or not is_cplx) else np.imag(d_in)),
+                BESSEL_K_TABLE, HANKEL_S2_TABLE, HANKEL_WS_TABLE,
+                out_r.ravel(), out_i.ravel(),
+            )
         return _unpack_scalar_out(out_r, out_i, 2, pg, is_cplx)
     if is_cplx:
         k_c = complex(helmholtz_k)
-        qr = None if q_in is None else np.real(q_in)
-        qi = None if q_in is None else np.imag(q_in)
-        dr = None if d_in is None else np.real(d_in)
-        di = None if d_in is None else np.imag(d_in)
         fr, fi = _run_direct_cplx_tile(
             aot_lib.classical_direct_3d_helm_all_pg3_f64, 3, src_arr, tgt_arr,
-            nd, 4, 10, _scalar_entries(qr, dr, 3), _scalar_entries(qi, di, 3),
+            nd, 4, 10,
+            _scalar_entries(
+                None if q_in is None else np.real(q_in),
+                None if d_in is None else np.real(d_in), 3,
+            ),
+            _scalar_entries(
+                None if q_in is None else np.imag(q_in),
+                None if d_in is None else np.imag(d_in), 3,
+            ),
             float(k_c.real), float(k_c.imag), float(scale.real),
         )
         return _unpack_scalar_out(fr, fi, 3, pg, True)
-    entries = _scalar_entries(q_in, d_in, dim)
-    if dim == 2:
-        flat = _run_direct_real_tile(
-            aot_lib.classical_direct_2d_lap_pg3_f64, 2, src_arr, tgt_arr,
-            nd, 3, 6, entries, float(scale.real),
+    fn_args = (
+        (aot_lib.classical_direct_2d_lap_pg3_f64, 3, 6, (float(scale.real),))
+        if dim == 2
+        else (
+            (
+                aot_lib.classical_direct_3d_yuk_all_pg3_f64, 4, 10,
+                (float(kappa), float(scale.real)),
+            )
+            if kernel == "yukawa"
+            else (
+                aot_lib.classical_direct_3d_lap_all_pg3_f64, 4, 10,
+                (float(scale.real),),
+            )
         )
-    elif kernel == "yukawa":
-        flat = _run_direct_real_tile(
-            aot_lib.classical_direct_3d_yuk_all_pg3_f64, 3, src_arr, tgt_arr,
-            nd, 4, 10, entries, float(kappa), float(scale.real),
-        )
-    else:
-        flat = _run_direct_real_tile(
-            aot_lib.classical_direct_3d_lap_all_pg3_f64, 3, src_arr, tgt_arr,
-            nd, 4, 10, entries, float(scale.real),
-        )
+    )
+    flat = _run_direct_real_tile(
+        fn_args[0], dim, src_arr, tgt_arr, nd, fn_args[1], fn_args[2],
+        _scalar_entries(q_in, d_in, dim), *fn_args[3],
+    )
     return _unpack_scalar_out(flat, flat, dim, pg, False)
 
 
@@ -131,65 +133,30 @@ class AdaptiveClassicalFMM:
     """Reusable compiled adaptive 2D/3D scalar FMM with ``pg = 1, 2, 3``."""
 
     def __init__(
-        self,
-        sources: Any,
-        targets: Any | None = None,
-        *,
-        kernel: AdaptiveKernelKind = "laplace",
-        tol: float = 1.0e-6,
-        kappa: float = 0.0,
-        helmholtz_k: complex = 0.0,
+        self, sources: Any, targets: Any | None = None, *,
+        kernel: AdaptiveKernelKind = "laplace", tol: float = 1.0e-6,
+        kappa: float = 0.0, helmholtz_k: complex = 0.0,
         normalization: KernelNormalization = "green",
-        config: AdaptiveTreeConfig | None = None,
-        layout: PointsLayout = "auto",
+        config: AdaptiveTreeConfig | None = None, layout: PointsLayout = "auto",
         tree: AdaptiveTree | None = None,
         cone_plans_3d: list[_Level3DConePlan] | None = None,
+        precision_budget: Any | None = None,
     ) -> None:
         cfg = AdaptiveTreeConfig() if config is None else config
         kap_f, k_c = _validate_kernel_params(kernel, kappa, helmholtz_k)
         self.kernel: AdaptiveKernelKind = kernel
-        self.tol: float = float(tol)
-        self.kappa: float = kap_f
-        self.helmholtz_k: complex = k_c
-        self.normalization: KernelNormalization = normalization
-        self.config: AdaptiveTreeConfig = cfg
+        self.tol: float = float(_resolve_precision_tol(tol, precision_budget))
+        self.kappa, self.helmholtz_k = kap_f, k_c
+        self.normalization, self.config = normalization, cfg
+        self.precision_budget = precision_budget
         self.backend: Literal["c", "numpy"] = _resolve_backend(cfg.backend)
-
-        if tree is not None:
-            self.tree: AdaptiveTree = tree
-            self.dim: int = tree.dim
-        else:
-            src_arr, dim = _normalize_points(sources, layout=layout, name="sources")
-            self.dim = dim
-            leaf_sz = (
-                cfg.max_leaf_size
-                if cfg.max_leaf_size is not None
-                else _default_max_leaf_size(dim, kernel, self.tol)
-            )
-            tgt_arr = (
-                None
-                if targets is None
-                else _normalize_points(
-                    targets, dim=dim, layout=layout, name="targets"
-                )[0]
-            )
-            self.tree = build_adaptive_tree(
-                src_arr, tgt_arr, max_leaf_size=leaf_sz, max_level=cfg.max_level,
-                max_memory_bytes=cfg.max_memory_bytes, backend=self.backend,
-                layout="dxN",
-            )
-
+        self.tree, self.dim, self._cone_plans_3d = _init_scalar_tree_and_cones(
+            sources, targets, kernel=kernel, tol=self.tol, cfg=cfg,
+            backend=self.backend, layout=layout, tree=tree,
+            cone_plans_3d=cone_plans_3d,
+        )
         self.scale: complex = _kernel_scale_classical(
             self.dim, kernel, normalization
-        )
-        self._cone_plans_3d: list[_Level3DConePlan] | None = (
-            cone_plans_3d
-            if cone_plans_3d is not None
-            else (
-                _build_3d_cone_plans(self.tree)
-                if (self.dim == 3 and self.backend == "c")
-                else None
-            )
         )
         self._fmm3d_far_ws_cache: dict[Any, dict[str, Any]] = {}
 
@@ -198,16 +165,10 @@ class AdaptiveClassicalFMM:
         return _get_fmm3d_far_workspace_impl(self, order, nd)
 
     def evaluate(
-        self,
-        charges: Any | None = None,
-        dipoles: Any | None = None,
-        *,
-        pg: int = 1,
-        list3_p2p_threshold: int | None = None,
-        list4_p2p_threshold: int | None = None,
-        skip_list1: bool = False,
-        _pre_permuted: bool = False,
-        _extra_order: int = 0,
+        self, charges: Any | None = None, dipoles: Any | None = None, *,
+        pg: int = 1, list3_p2p_threshold: int | None = None,
+        list4_p2p_threshold: int | None = None, skip_list1: bool = False,
+        _pre_permuted: bool = False, _extra_order: int = 0,
     ) -> ClassicalScalarFMMResult:
         """Evaluate potential (``pg=1``), gradient (``pg=2``), Hessian (``pg=3``)."""
         if pg not in (1, 2, 3):
@@ -217,37 +178,25 @@ class AdaptiveClassicalFMM:
             self.dim, tree.n_src, charges, dipoles,
             is_complex=(self.kernel == "helmholtz"),
         )
-        h_lv2 = tree.root_extent / 4.0
-        kh_max = (
-            abs(self.helmholtz_k) * h_lv2
-            if self.kernel == "helmholtz"
-            else (self.kappa * h_lv2 if self.kernel == "yukawa" else 0.0)
-        )
         order = _select_order_classical(
-            self.dim, self.kernel, self.tol, kh_max=kh_max,
+            self.dim, self.kernel, self.tol,
+            kh_max=_kh_max_lv2(tree, self.kernel, self.kappa, self.helmholtz_k),
             has_dipoles=d_in is not None, pg=pg,
         )
         if _extra_order > 0:
-            cap_p = (
-                68 if self.dim == 2 else (37 if self.kernel == "helmholtz" else 35)
-            )
-            order = min(cap_p, order + int(_extra_order))
+            cap = 68 if self.dim == 2 else (37 if self.kernel == "helmholtz" else 35)
+            order = min(cap, order + int(_extra_order))
 
-        if _pre_permuted:
-            q_soa = None if q_in is None else np.ascontiguousarray(q_in)
-            d_soa = None if d_in is None else np.ascontiguousarray(d_in)
-        else:
-            q_soa = (
-                None
-                if q_in is None
-                else np.ascontiguousarray(q_in[:, tree.src_perm])
+        q_soa = (
+            None if q_in is None else np.ascontiguousarray(
+                q_in if _pre_permuted else q_in[:, tree.src_perm]
             )
-            d_soa = (
-                None
-                if d_in is None
-                else np.ascontiguousarray(d_in[:, :, tree.src_perm])
+        )
+        d_soa = (
+            None if d_in is None else np.ascontiguousarray(
+                d_in if _pre_permuted else d_in[:, :, tree.src_perm]
             )
-
+        )
         if self.backend == "numpy":
             pot_soa, grad_soa, hess_soa, tm = _eval_adaptive_fmm_numpy(
                 tree, q_soa, d_soa, kernel=self.kernel, order=order, tol=self.tol,
@@ -272,7 +221,6 @@ class AdaptiveClassicalFMM:
             assert pot_out is not None
             grad_out = _unpermute_opt(grad_soa, tree.tgt_inv_perm, squeezed)
             hess_out = _unpermute_opt(hess_soa, tree.tgt_inv_perm, squeezed)
-
         return ClassicalScalarFMMResult(
             pot=pot_out, grad=grad_out, hess=hess_out,
             timing=_compose_timing(
@@ -288,12 +236,13 @@ def classical_fmm_eval(
     tol: float = 1.0e-6, kappa: float = 0.0, helmholtz_k: complex = 0.0,
     normalization: KernelNormalization = "green", pg: int = 1,
     config: AdaptiveTreeConfig | None = None, layout: PointsLayout = "auto",
+    precision_budget: Any | None = None,
 ) -> ClassicalScalarFMMResult:
     """One-shot convenience wrapper around :class:`AdaptiveClassicalFMM`."""
     return AdaptiveClassicalFMM(
         sources, targets, kernel=kernel, tol=tol, kappa=kappa,
         helmholtz_k=helmholtz_k, normalization=normalization, config=config,
-        layout=layout,
+        layout=layout, precision_budget=precision_budget,
     ).evaluate(charges=charges, dipoles=dipoles, pg=pg)
 
 
@@ -308,9 +257,9 @@ def classical_direct_eval(
     if pg not in (1, 2, 3):
         raise ValueError(f"pg must be 1, 2, or 3, got {pg!r}")
     src_arr, tgt_arr, dim = _norm_src_tgt(sources, targets, dim=None, layout=layout)
-    is_cplx = kernel == "helmholtz"
     q_in, d_in, nd, squeezed = _normalize_densities(
-        dim, int(src_arr.shape[1]), charges, dipoles, is_complex=is_cplx
+        dim, int(src_arr.shape[1]), charges, dipoles,
+        is_complex=(kernel == "helmholtz"),
     )
     scale = _kernel_scale_classical(dim, kernel, normalization)
     if _resolve_backend(backend) == "numpy":

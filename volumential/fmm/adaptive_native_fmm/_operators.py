@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Pure-NumPy/SciPy 2D and 3D FMM operator tables (GGQ, Wigner, M2M, M2L)."""
+"""Pure-NumPy/SciPy 3D FMM operator tables (GGQ, Wigner, M2M, M2L) & Pascal."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from scipy.special import hankel1, iv, j0, jv, kv, roots_legendre
+from scipy.special import j0, jv, roots_legendre
 
+from volumential.fmm._adaptive_fmm_kernels._tables import pascal_binom_table
 from volumential.fmm.adaptive_native_fmm.types import _CONE_AXIS
 from volumential.fmm.taylor_m2l.operators import (
     _PRECOMPUTED_LAPLACE_GGQ as _LAPLACE_GGQ_TABLES,
@@ -46,18 +47,14 @@ def _sphere_gl_grid(
     ph = 2.0 * math.pi * np.arange(n_ph, dtype=np.float64) / n_ph
     s_th = np.sqrt(np.maximum(1.0 - u_gl * u_gl, 0.0))
     uu, ss, pp = np.repeat(u_gl, n_ph), np.repeat(s_th, n_ph), np.tile(ph, n_th)
-    ww = np.repeat(w_gl, n_ph) * (2.0 * math.pi / n_ph)
-    return ss * np.cos(pp), ss * np.sin(pp), uu, ww
+    return ss * np.cos(pp), ss * np.sin(pp), uu, np.repeat(w_gl, n_ph) * (
+        2.0 * math.pi / n_ph
+    )
 
 
 def _pascal_table(size: int) -> np.ndarray:
     """Return ``(size, size)`` Pascal binomial-coefficient table."""
-    bn = np.zeros((size, size), dtype=np.float64)
-    for n in range(size):
-        bn[n, 0] = 1.0
-        for k in range(1, n + 1):
-            bn[n, k] = bn[n - 1, k - 1] + bn[n - 1, k]
-    return bn
+    return pascal_binom_table(max(0, (int(size) - 1) // 2))[:size, :size].copy()
 
 
 @lru_cache(maxsize=32)
@@ -98,9 +95,8 @@ def _octant_m2m_core(
 ) -> np.ndarray:
     """Build canonical ``(+,+,+)`` child-to-parent M2M matrix."""
     ux, uy, uz, ww = _sphere_gl_grid(n_th, 2 * n_th + 1)
-    px, py, pz = (
-        0.5 * rho0 * ux + 0.25, 0.5 * rho0 * uy + 0.25, 0.5 * rho0 * uz + 0.25
-    )
+    px = 0.5 * rho0 * ux + 0.25
+    py, pz = 0.5 * rho0 * uy + 0.25, 0.5 * rho0 * uz + 0.25
     s_c = _eval_schmidt_solid_harmonics_np(p, ux, uy, uz, 0.0)
     s_norm = np.sum((s_c * s_c) * ww[:, None], axis=0)
     if is_helm:
@@ -119,8 +115,7 @@ def _octant_m2m_core(
         r_p = _eval_schmidt_solid_harmonics_np(p, px, py, pz, 2.0 * gam)
         fn_r = (
             _eval_reduced_bessel_i_np(p, np.array([gam * rho0]))[0]
-            if gam > 0.0
-            else np.ones(p + 1)
+            if gam > 0.0 else np.ones(p + 1)
         )
         dt = np.float64
     sc = np.empty((p + 1) ** 2, dtype=dt)
@@ -139,11 +134,9 @@ def _build_octant_m2m_matrix_cached(order: int, gamma_c_key: float) -> np.ndarra
     """Build canonical ``(+,+,+)`` child-to-parent M2M matrix (Laplace/Yukawa)."""
     p, gam = int(order), float(gamma_c_key)
     rho0 = 1.0 if gam == 0.0 else min(1.0, 4.0 / max(gam, 1.0))
-    return _ro64(
-        _octant_m2m_core(
-            p, is_helm=False, param=gam, rho0=rho0, n_th=p + (2 if gam == 0.0 else 6)
-        )
-    )
+    return _ro64(_octant_m2m_core(
+        p, is_helm=False, param=gam, rho0=rho0, n_th=p + (2 if gam == 0.0 else 6)
+    ))
 
 
 @lru_cache(maxsize=128)
@@ -166,8 +159,8 @@ def _bdy_box_samples(
     """Return boundary ``(z, rho, r)`` samples on the List-2 cone cylinder."""
     rm = 4.0 * math.sqrt(2.0)
     bz = np.concatenate([
-        np.ones(n1), np.linspace(1.0, 4.0, n2), np.full(n3, 4.0),
-        np.linspace(1.0, 4.0, n2),
+        np.ones(n1), np.linspace(1.0, 4.0, n2),
+        np.full(n3, 4.0), np.linspace(1.0, 4.0, n2),
     ])
     br = np.concatenate([
         np.linspace(0.0, rm, n1), np.full(n2, rm),
@@ -224,7 +217,7 @@ def _build_helm3d_radial_rule(
     exp_k = max(2, min(12, math.ceil(-math.log10(tol) - 1.0e-12)))
 
     def _c128(*arrs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return tuple(np.ascontiguousarray(a, dtype=np.complex128) for a in arrs)  # type: ignore[return-value]
+        return tuple(np.ascontiguousarray(a, np.complex128) for a in arrs)  # type: ignore[return-value]
 
     def _err(sa: np.ndarray, la: np.ndarray, wa: np.ndarray) -> float:
         app = (
@@ -361,8 +354,8 @@ class _M2L3DHelmOperators(_M2L3DBase):
     rad_e2l_im: np.ndarray
     az_even: tuple[np.ndarray, np.ndarray, np.ndarray]
     az_odd: tuple[np.ndarray, np.ndarray, np.ndarray]
-    az_w_re: tuple[np.ndarray, np.ndarray, np.ndarray]
-    az_w_im: tuple[np.ndarray, np.ndarray, np.ndarray]
+    az_w_re: tuple[np.ndarray, ...]
+    az_w_im: tuple[np.ndarray, ...]
     shift_pos_re: tuple[np.ndarray, ...]
     shift_pos_im: tuple[np.ndarray, ...]
     shift_neg_re: tuple[np.ndarray, ...]
@@ -457,6 +450,14 @@ def _build_m2l_common(
 
     cone_offs, _, _ = _canonical_list2_cone_tables()
     w_z2y, w_z2x, w_y2z, w_x2z, deg_meta = _build_wigner_axis_rotations_cached(p)
+    sp_c, sn_c = [], []
+    for cid in range(6):
+        ax, offs = _CONE_AXIS[cid], cone_offs[cid].astype(np.float64)
+        dec = np.exp(-offs[:, 2:3] * sm_l[ax][None, :])
+        ph = offs[:, 0:1] * ku_l[ax][None, :] + offs[:, 1:2] * kv_l[ax][None, :]
+        sp_c.append(dec * np.exp(1j * ph))
+        if is_helm:
+            sn_c.append(dec * np.exp(-1j * ph))
     return {
         "base": {
             "order": p, "n_sh": n_sh, "n_ch": n_ch, "n_lam": n_lam,
@@ -471,7 +472,7 @@ def _build_m2l_common(
         },
         "n_ev": n_ev, "n_od": n_od, "rad_ev": rad_ev, "rad_od": rad_od,
         "rad_e2l": rad_e2l, "aev": tuple(aev_l), "aod": tuple(aod_l),
-        "aw": tuple(aw_l), "sm": sm_l, "ku": ku_l, "kv": kv_l, "offs": cone_offs,
+        "aw": tuple(aw_l), "sp": sp_c, "sn": sn_c,
     }
 
 
@@ -496,22 +497,13 @@ def _build_m2l_3d_ops_cached(
     d = _build_m2l_common(p, sn, kt, wn, h_ax, gam * gam, is_helm=False)
     ch_im = np.zeros(d["base"]["n_ch"], dtype=np.int32)
     ch_im[d["n_ev"] :] = 1
-    sr, si = [], []
-    for cid in range(6):
-        ax, offs = _CONE_AXIS[cid], d["offs"][cid].astype(np.float64)
-        dec = np.exp(-offs[:, 2:3] * d["sm"][ax][None, :])
-        ph = (
-            offs[:, 0:1] * d["ku"][ax][None, :]
-            + offs[:, 1:2] * d["kv"][ax][None, :]
-        )
-        sr.append(_c64(dec * np.cos(ph)))
-        si.append(_c64(dec * np.sin(ph)))
     return _M2L3DOperators(
         **d["base"], n_ch_re=d["n_ev"], n_ch_im=d["n_od"],
         rad_even_val=_c64(d["rad_ev"]), rad_odd_val=_c64(d["rad_od"]),
         rad_e2l_val=_c64(d["rad_e2l"]), ch_is_imag=ch_im,
         az_m2e_re=d["aev"], az_m2e_im=d["aod"], az_e2l=d["aw"],
-        shift_re=tuple(sr), shift_im=tuple(si),
+        shift_re=tuple(_c64(np.real(s)) for s in d["sp"]),
+        shift_im=tuple(_c64(np.imag(s)) for s in d["sp"]),
     )
 
 
@@ -528,19 +520,6 @@ def _build_m2l_3d_helm_ops_cached(
         for rm in (4.0 * math.sqrt(2.0), math.sqrt(20.0), 2.0 * math.sqrt(2.0))
     )
     d = _build_m2l_common(p, sn, kt, wn, h_ax, -kh * kh, is_helm=True)
-    sp_r, sp_i, sn_r, sn_i = [], [], [], []
-    for cid in range(6):
-        ax, offs = _CONE_AXIS[cid], d["offs"][cid].astype(np.float64)
-        dec = np.exp(-offs[:, 2:3] * d["sm"][ax][None, :])
-        ph = (
-            offs[:, 0:1] * d["ku"][ax][None, :]
-            + offs[:, 1:2] * d["kv"][ax][None, :]
-        )
-        sp, sm_ = dec * np.exp(1j * ph), dec * np.exp(-1j * ph)
-        sp_r.append(_c64(np.real(sp)))
-        sp_i.append(_c64(np.imag(sp)))
-        sn_r.append(_c64(np.real(sm_)))
-        sn_i.append(_c64(np.imag(sm_)))
     return _M2L3DHelmOperators(
         **d["base"], n_ch_even=d["n_ev"], n_ch_odd=d["n_od"],
         rad_even_re=_c64(np.real(d["rad_ev"])),
@@ -552,116 +531,8 @@ def _build_m2l_3d_helm_ops_cached(
         az_even=d["aev"], az_odd=d["aod"],
         az_w_re=tuple(_c64(np.real(w)) for w in d["aw"]),
         az_w_im=tuple(_c64(np.imag(w)) for w in d["aw"]),
-        shift_pos_re=tuple(sp_r), shift_pos_im=tuple(sp_i),
-        shift_neg_re=tuple(sn_r), shift_neg_im=tuple(sn_i),
+        shift_pos_re=tuple(_c64(np.real(s)) for s in d["sp"]),
+        shift_pos_im=tuple(_c64(np.imag(s)) for s in d["sp"]),
+        shift_neg_re=tuple(_c64(np.real(s)) for s in d["sn"]),
+        shift_neg_im=tuple(_c64(np.imag(s)) for s in d["sn"]),
     )
-
-
-@lru_cache(maxsize=32)
-def _lap2d_m2m_l2l_tables_cached(
-    order: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build cached 4-quadrant 2D Laplace scaled-Cauchy M2M & L2L matrices."""
-    p1 = int(order) + 1
-    bn, rpow = _pascal_table(p1), 0.5 ** np.arange(p1, dtype=np.float64)
-    m2m_r, m2m_i, l2l_r, l2l_i = (np.zeros((4, p1, p1)) for _ in range(4))
-    for q in range(4):
-        z0 = complex(0.5 if (q & 1) else -0.5, 0.5 if (q & 2) else -0.5)
-        zp = z0 ** np.arange(p1)
-        tm, tl = (np.zeros((p1, p1), np.complex128) for _ in range(2))
-        tm[0, 0] = 1.0
-        for k in range(1, p1):
-            ms = np.arange(1, k + 1)
-            tm[k, 0] = -zp[k] / float(k)
-            tm[k, 1 : k + 1] = bn[k - 1, ms - 1] * rpow[ms] * zp[k - ms]
-        for ell in range(p1):
-            ks = np.arange(ell, p1)
-            tl[ell, ell:] = rpow[ell] * bn[ks, ell] * zp[ks - ell]
-        m2m_r[q], m2m_i[q], l2l_r[q], l2l_i[q] = tm.real, tm.imag, tl.real, tl.imag
-    return m2m_r, m2m_i, l2l_r, l2l_i
-
-
-@lru_cache(maxsize=32)
-def _lap2d_m2l_tables_cached(order: int) -> tuple[np.ndarray, np.ndarray]:
-    """Build cached 49-slot 2D Laplace scaled-Cauchy List-2 M2L matrices."""
-    p = int(order)
-    p1, bn, ms = p + 1, _pascal_table(2 * p + 2), np.arange(1, p + 1)
-    m2l_r, m2l_i = np.zeros((49, p1, p1)), np.zeros((49, p1, p1))
-    for ix in range(-3, 4):
-        for iy in range(-3, 4):
-            if abs(ix) <= 1 and abs(iy) <= 1:
-                continue
-            slot = (ix + 3) * 7 + (iy + 3)
-            up = (0.5 / complex(float(ix), float(iy))) ** np.arange(2 * p + 1)
-            tm = np.zeros((p1, p1), dtype=np.complex128)
-            tm[0, 0] = math.log(math.hypot(float(ix), float(iy)))
-            tm[0, 1:] = up[1:p1]
-            for ell in range(1, p1):
-                neg = -1.0 if (ell & 1) else 1.0
-                tm[ell, 0] = (-neg / float(ell)) * up[ell]
-                tm[ell, 1:] = neg * bn[ms + ell - 1, ell] * up[ms + ell]
-            m2l_r[slot], m2l_i[slot] = tm.real, tm.imag
-    return m2l_r, m2l_i
-
-
-@lru_cache(maxsize=64)
-def _bessel2d_m2m_l2l_tables_cached(
-    is_helm: bool, order: int, k_re: float, k_im: float,
-    sp: float, sc: float, h_child: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build cached 4-quadrant 2D Bessel/Hankel M2M & L2L translation matrices."""
-    p = int(order)
-    n_m, dn = 2 * p + 1, 2 * p
-    ns = np.arange(-p, p + 1, dtype=np.int32)
-    nsd = np.arange(-dn, dn + 1, dtype=np.int32)
-    z = (complex(k_re, k_im) if is_helm else float(k_re)) * (
-        math.sqrt(2.0) * 0.5 * float(h_child)
-    )
-    reg = (jv(nsd, z) if is_helm else iv(np.abs(nsd), z)) / (sp ** np.abs(nsd))
-    dnm, dml, an = ns[:, None] - ns[None, :], ns[None, :] - ns[:, None], np.abs(ns)
-    m2m_rad = (
-        ((sc / sp) ** an[None, :])
-        * (sp ** (an[None, :] + np.abs(dnm) - an[:, None]))
-        * reg[dnm + dn]
-    )
-    l2l_rad = (
-        ((sc / sp) ** an[:, None])
-        * (sp ** (an[:, None] + np.abs(dml) - an[None, :]))
-        * reg[dml + dn]
-    )
-    m2m_r, m2m_i, l2l_r, l2l_i = (np.empty((4, n_m, n_m)) for _ in range(4))
-    for q in range(4):
-        phi = math.atan2(1.0 if (q & 2) else -1.0, 1.0 if (q & 1) else -1.0)
-        tm, tl = m2m_rad * np.exp(-1j * dnm * phi), l2l_rad * np.exp(1j * dml * phi)
-        m2m_r[q], m2m_i[q] = np.real(tm), np.imag(tm)
-        l2l_r[q], l2l_i[q] = np.real(tl), np.imag(tl)
-    return _c64(m2m_r), _c64(m2m_i), _c64(l2l_r), _c64(l2l_i)
-
-
-@lru_cache(maxsize=64)
-def _bessel2d_m2l_tables_cached(
-    is_helm: bool, order: int, k_re: float, k_im: float, sl: float, h_lv: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build cached 49-slot 2D Bessel/Hankel M2L translation matrices."""
-    p = int(order)
-    n_m, dn = 2 * p + 1, 2 * p
-    ns = np.arange(-p, p + 1, dtype=np.int32)
-    nsd = np.arange(-dn, dn + 1, dtype=np.int32)
-    lsgn = np.ones(n_m) if is_helm else np.where((np.abs(ns) & 1) == 1, -1.0, 1.0)
-    dnl, an = ns[None, :] - ns[:, None], np.abs(ns)
-    pow_sl = lsgn[:, None] * (sl ** (an[:, None] + an[None, :] - np.abs(dnl)))
-    m2l_r, m2l_i = np.zeros((49, n_m, n_m)), np.zeros((49, n_m, n_m))
-    kv_c = complex(k_re, k_im) if is_helm else float(k_re)
-    for ix in range(-3, 4):
-        for iy in range(-3, 4):
-            if abs(ix) <= 1 and abs(iy) <= 1:
-                continue
-            slot = (ix + 3) * 7 + (iy + 3)
-            dx, dy = float(ix) * float(h_lv), float(iy) * float(h_lv)
-            z = kv_c * math.hypot(dx, dy)
-            sing = (hankel1(nsd, z) if is_helm else kv(np.abs(nsd), z)) * (
-                sl ** np.abs(nsd)
-            )
-            tm = pow_sl * sing[dnl + dn] * np.exp(1j * dnl * math.atan2(dy, dx))
-            m2l_r[slot], m2l_i[slot] = np.real(tm), np.imag(tm)
-    return _c64(m2l_r), _c64(m2l_i)

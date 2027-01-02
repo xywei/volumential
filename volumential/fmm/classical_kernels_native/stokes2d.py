@@ -39,12 +39,13 @@ class AdaptiveStokes2DFMM(_AdaptiveStokesFMMBase):
         self, sources: Any, targets: Any | None = None, *, tol: float = 1.0e-6,
         viscosity: float = 1.0, normalization: KernelNormalization = "green",
         config: AdaptiveTreeConfig | None = None, layout: PointsLayout = "auto",
+        precision_budget: Any | None = None,
     ) -> None:
         self.normalization: KernelNormalization = normalization
         self._init_stokes(
             2, sources, targets, tol=tol, viscosity=viscosity,
             normalization=normalization, config=config, layout=layout,
-            cls_name="AdaptiveStokes2DFMM",
+            cls_name="AdaptiveStokes2DFMM", precision_budget=precision_budget,
         )
 
 

@@ -31,16 +31,22 @@ _BIH_TERMS: dict[tuple[int, int, int], float] = {
 
 
 def _default_rotation_3d() -> np.ndarray:
-    """Return a deterministic non-axis-aligned proper rotation in SO(3)."""
-    rot = Rotation.from_euler("ZYX", (0.7, 0.6, 0.5)).as_matrix()
-    return np.ascontiguousarray(rot, dtype=np.float64)
+    return np.ascontiguousarray(
+        Rotation.from_euler("ZYX", (0.7, 0.6, 0.5)).as_matrix(), dtype=np.float64
+    )
 
 
 def _metric_norm(vec: np.ndarray, metric_inv: np.ndarray | None) -> float:
-    """Return Euclidean or ``metric_inv``-weighted norm of 3-vector *vec*."""
     return (
         float(np.linalg.norm(vec)) if metric_inv is None
         else math.sqrt(float(vec @ metric_inv @ vec))
+    )
+
+
+def _n_pde_modes(pde: NonClassicalPDESpec, p: int) -> int:
+    m = int(pde.pde_order)
+    return int(pde.n_components) * (
+        math.comb(p + 3, 3) - (math.comb(p - m + 3, 3) if p >= m else 0)
     )
 
 
@@ -94,8 +100,8 @@ class NonClassicalPDESpec:
         k = max(3, math.ceil(self.mac_ratio * r_a / math.sqrt(emin)) + 2)
         thresh = self.mac_ratio * r_a - 1e-12
         g2 = np.mgrid[-k : k + 1, -k : k + 1].reshape(2, -1).T.astype(np.float64)
-        best_d, best_off = math.inf, np.array([2.0, 0.0, 0.0], dtype=np.float64)
-        slab = np.empty((len(g2), 3), dtype=np.float64)
+        best_d, best_off = math.inf, np.array([2.0, 0.0, 0.0], np.float64)
+        slab = np.empty((len(g2), 3), np.float64)
         slab[:, 1:] = g2
         for ix in range(-k, k + 1):
             slab[:, 0] = float(ix)
@@ -103,8 +109,7 @@ class NonClassicalPDESpec:
             ok = (np.max(np.abs(slab), axis=1) >= 2.0) & (da >= thresh)
             if np.any(ok):
                 idx = int(np.argmin(da[ok]))
-                d_val = float(da[ok][idx])
-                if d_val < best_d:
+                if (d_val := float(da[ok][idx])) < best_d:
                     best_d, best_off = d_val, slab[ok][idx].copy()
         return best_off
 
@@ -116,11 +121,10 @@ class NonClassicalPDESpec:
         r_a, m_inv = self.box_circumradius_metric(), self.metric_inv
         d_low = max(_metric_norm(off, m_inv) - r_a, 1e-12)
         if m_inv is None:
-            d_ex = float(np.linalg.norm(off - np.clip(off, -0.5, 0.5)))
-            return max(d_ex, d_low), d_low
+            return max(float(np.linalg.norm(off - np.clip(off, -0.5, 0.5))),
+                       d_low), d_low
 
         def _obj(u: np.ndarray) -> tuple[float, np.ndarray]:
-            """Quadratic metric distance and gradient on the unit cube."""
             diff = off - u
             mv = m_inv @ diff
             return float(diff @ mv), -2.0 * mv
@@ -146,14 +150,14 @@ class NonClassicalPDESpec:
 def _eval_kernel_block_matrix(
     pde: NonClassicalPDESpec, tgt_pts: np.ndarray, src_pts: np.ndarray
 ) -> np.ndarray:
-    """Evaluate kernel matrix ``(n_tgt * dc, n_src * dc)`` between point sets."""
     g_raw = pde.kernel_eval(tgt_pts[:, None, :] - src_pts[None, :, :])
     dc = pde.n_components
     if dc == 1:
-        return np.ascontiguousarray(g_raw, dtype=np.float64)
-    nt, ns = tgt_pts.shape[0], src_pts.shape[0]
+        return np.ascontiguousarray(g_raw, np.float64)
     return np.ascontiguousarray(
-        g_raw.transpose(0, 2, 1, 3).reshape(nt * dc, ns * dc), dtype=np.float64
+        g_raw.transpose(0, 2, 1, 3).reshape(
+            tgt_pts.shape[0] * dc, src_pts.shape[0] * dc
+        ), np.float64,
     )
 
 
@@ -162,13 +166,13 @@ def _select_order(
     ord4: tuple[int, int, int], vec3: tuple[int, int, int],
     default: tuple[int, int, int],
 ) -> int:
-    """Select calibrated expansion order for *pde* and tolerance *tol*."""
     tier = 0 if float(tol) >= 1e-6 else (1 if float(tol) >= 1e-9 else 2)
-    if pde.name in named:
-        return named[pde.name][tier]
-    if pde.pde_order == 4:
-        return ord4[tier]
-    return vec3[tier] if pde.n_components == 3 else default[tier]
+    tbl = named.get(
+        pde.name, ord4 if pde.pde_order == 4 else (
+            vec3 if pde.n_components == 3 else default
+        )
+    )
+    return tbl[tier]
 
 
 def make_anisotropic_diffusion_pde(
@@ -176,32 +180,28 @@ def make_anisotropic_diffusion_pde(
     rotation: np.ndarray | None = None, *, mac_ratio: float = _ISOTROPIC_MAC_RATIO,
 ) -> NonClassicalPDESpec:
     """Create the 3D rotated anisotropic diffusion PDE specification."""
-    eigs = np.asarray(eigenvalues, dtype=np.float64)
+    eigs = np.asarray(eigenvalues, np.float64)
     if eigs.shape != (3,) or np.any(eigs <= 0.0):
         raise ValueError(f"eigenvalues must be 3 positive numbers, got {eigs!r}")
     qr = _default_rotation_3d() if rotation is None else np.asarray(rotation, float)
     if qr.shape != (3, 3) or float(np.linalg.norm(qr.T @ qr - np.eye(3))) > 1e-10:
         raise ValueError("rotation must be an orthogonal 3x3 matrix")
-    am = np.ascontiguousarray((qr * eigs) @ qr.T)
-    ai = np.ascontiguousarray((qr / eigs) @ qr.T)
+    am, ai = np.ascontiguousarray((qr * eigs) @ qr.T), np.ascontiguousarray(
+        (qr / eigs) @ qr.T
+    )
     pref = 1.0 / (4.0 * math.pi * math.sqrt(float(np.prod(eigs))))
-
-    def _eval(d: np.ndarray) -> np.ndarray:
-        """Evaluate rotated anisotropic diffusion Green's function."""
-        return pref / np.sqrt(np.sum((d @ ai) * d, axis=-1))
-
     terms = {
         (2, 0, 0): float(am[0, 0]), (0, 2, 0): float(am[1, 1]),
         (0, 0, 2): float(am[2, 2]), (1, 1, 0): float(2 * am[0, 1]),
         (1, 0, 1): float(2 * am[0, 2]), (0, 1, 1): float(2 * am[1, 2]),
     }
-    meta = {
-        "eigenvalues": [float(v) for v in eigs], "tensor_A": am.tolist(),
-        "condition_number_A": float(np.max(eigs) / np.min(eigs)),
-    }
     return NonClassicalPDESpec(
-        "anisotropic_diffusion_3d", 2, 1, True, -1, True, _eval,
-        terms, ai, float(mac_ratio), metadata=meta,
+        "anisotropic_diffusion_3d", 2, 1, True, -1, True,
+        lambda d: pref / np.sqrt(np.sum((d @ ai) * d, axis=-1)),
+        terms, ai, float(mac_ratio), metadata={
+            "eigenvalues": [float(v) for v in eigs], "tensor_A": am.tolist(),
+            "condition_number_A": float(np.max(eigs) / np.min(eigs)),
+        },
     )
 
 
@@ -209,13 +209,12 @@ def make_advection_diffusion_pde(
     drift: Sequence[float] = DEFAULT_ADVECTION_DRIFT,
 ) -> NonClassicalPDESpec:
     """Create the 3D advection--diffusion PDE specification."""
-    bv = np.asarray(drift, dtype=np.float64)
+    bv = np.asarray(drift, np.float64)
     if bv.shape != (3,):
         raise ValueError(f"drift must have length 3, got {drift!r}")
     bn, inv_4pi = float(np.linalg.norm(bv)), 0.25 / math.pi
 
     def _eval(d: np.ndarray) -> np.ndarray:
-        """Evaluate 3D advection--diffusion Green's function."""
         r = np.linalg.norm(d, axis=-1)
         return inv_4pi * np.exp(d @ bv - bn * r) / r
 
@@ -234,14 +233,10 @@ def make_advection_diffusion_pde(
 def make_biharmonic_pde() -> NonClassicalPDESpec:
     """Create the 3D biharmonic PDE specification."""
     c_bih = -1.0 / (8.0 * math.pi)
-
-    def _eval(d: np.ndarray) -> np.ndarray:
-        """Evaluate 3D biharmonic Green's function ``-r / (8 pi)``."""
-        return c_bih * np.linalg.norm(d, axis=-1)
-
     return NonClassicalPDESpec(
-        "biharmonic_3d", 4, 1, True, 1, True, _eval, dict(_BIH_TERMS),
-        is_isotropic=True, metadata={"order": 4},
+        "biharmonic_3d", 4, 1, True, 1, True,
+        lambda d: c_bih * np.linalg.norm(d, axis=-1),
+        dict(_BIH_TERMS), is_isotropic=True, metadata={"order": 4},
     )
 
 
@@ -255,7 +250,6 @@ def make_modified_biharmonic_pde(
     pref, k2 = 1.0 / (4.0 * math.pi * kap * kap), kap * kap
 
     def _eval(d: np.ndarray) -> np.ndarray:
-        """Evaluate 3D modified biharmonic Green's function stably."""
         r = np.linalg.norm(d, axis=-1)
         return (-pref) * np.expm1(-kap * r) / r
 
@@ -279,7 +273,6 @@ def make_navier_elasticity_pde(
     c_iso, eye3 = 3.0 - 4.0 * nu_f, np.eye(3, dtype=np.float64)
 
     def _eval(d: np.ndarray) -> np.ndarray:
-        """Evaluate 3x3 Kelvinlet elasticity fundamental solution."""
         r2 = np.sum(d * d, axis=-1)
         ir = 1.0 / np.sqrt(r2)
         return c_k * (
@@ -287,10 +280,12 @@ def make_navier_elasticity_pde(
             + d[..., :, None] * d[..., None, :] * (ir / r2)[..., None, None]
         )
 
-    lam_v = float(2.0 * mu_f * nu_f / (1.0 - 2.0 * nu_f))
     return NonClassicalPDESpec(
         "navier_elasticity_3d", 2, 3, True, -1, True, _eval, mu=mu_f, nu=nu_f,
-        is_isotropic=True, metadata={"mu": mu_f, "nu": nu_f, "lambda": lam_v},
+        is_isotropic=True, metadata={
+            "mu": mu_f, "nu": nu_f,
+            "lambda": float(2.0 * mu_f * nu_f / (1.0 - 2.0 * nu_f)),
+        },
     )
 
 
@@ -299,8 +294,7 @@ def basis_dimension_comparison(
 ) -> dict[str, int | float]:
     """Compare basis dimensions across full polynomial, PDE, and KIFMM bases."""
     p, m, dc, pk = int(order), int(pde.pde_order), int(pde.n_components), int(p_ki)
-    n_full = dc * math.comb(p + 3, 3)
-    n_pde = n_full - dc * (math.comb(p - m + 3, 3) if p >= m else 0)
+    n_full, n_pde = dc * math.comb(p + 3, 3), _n_pde_modes(pde, p)
     n_ki = dc * (
         6 * (pk - 1) ** 2 + 2
         + (6 * (max(3, pk - 2) - 1) ** 2 + 2 if m == 4 else 0)
@@ -317,7 +311,6 @@ def _kernel_modulus_bound(
     pde: NonClassicalPDESpec, r_lo: float, r_hi: float, *,
     upper: bool, fallback_pts: np.ndarray | None = None,
 ) -> float:
-    """Return closed-form upper (Cauchy) or lower (real) kernel modulus bound."""
     lo, hi = max(float(r_lo), 1e-300), max(float(r_hi), float(r_lo), 1e-300)
     rad, meta = (lo if upper else hi), (pde.metadata or {})
     if pde.name == "anisotropic_diffusion_3d":
@@ -335,8 +328,8 @@ def _kernel_modulus_bound(
     if pde.name == "navier_elasticity_3d":
         c_k = 1.0 / (16.0 * math.pi * pde.mu * (1.0 - pde.nu))
         if upper:
-            t1 = math.sqrt(3.0) * abs(3.0 - 4.0 * pde.nu) / lo
-            return float(c_k * (t1 + hi * hi / lo**3))
+            return float(c_k * (math.sqrt(3.0) * abs(3.0 - 4.0 * pde.nu) / lo
+                                + hi * hi / lo**3))
         frob = math.sqrt(2.0 * (3.0 - 4.0 * pde.nu) ** 2 + (4.0 - 4.0 * pde.nu) ** 2)
         return float(c_k * frob / hi)
     vals = pde.kernel_eval(
@@ -360,7 +353,7 @@ def a_priori_error_bound(
     p, be = int(order), float(box_extent)
     off = (
         pde.tightest_admissible_offset() if offset is None
-        else np.asarray(offset, dtype=np.float64)
+        else np.asarray(offset, np.float64)
     )
     r_a = pde.box_circumradius_metric()
     d_sing, d_low = pde.analytic_singularity_distance(off)
@@ -385,13 +378,10 @@ def a_priori_error_bound(
         key=lambda t: t[0],
     )
     bound = float(best[0] * (1.0 if constant is None else float(constant)))
-    m = int(pde.pde_order)
-    n_pde = int(pde.n_components) * (
-        math.comb(p + 3, 3) - (math.comb(p - m + 3, 3) if p >= m else 0)
-    )
     return {
-        "order": p, "n_pde_basis": n_pde, "offset": [float(v) for v in off],
-        "box_extent": be, "box_circumradius_metric": r_a, "d_sing": d_sing,
+        "order": p, "n_pde_basis": _n_pde_modes(pde, p),
+        "offset": [float(v) for v in off], "box_extent": be,
+        "box_circumradius_metric": r_a, "d_sing": d_sing,
         "d_sing_metric_lower": d_low, "rho_analytic": rho_a,
         "analytic_decay_factor": 1.0 / rho_a, "rho": 1.0 / rho_a,
         "optimal_contour_radius": best[1], "max_contour_modulus": best[2],

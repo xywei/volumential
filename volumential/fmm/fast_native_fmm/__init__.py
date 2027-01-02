@@ -44,11 +44,9 @@ __all__ = [
     "make_fast_native_volume_fmm",
 ]
 
-for _name in __all__:
-    _obj = globals().get(_name)
-    if _obj is not None and getattr(_obj, "__module__", "").startswith(
-        f"{__name__}."
-    ):
+for _n in __all__:
+    _o = globals().get(_n)
+    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
         with contextlib.suppress(AttributeError, TypeError):
-            _obj.__module__ = __name__
-del _name, _obj
+            _o.__module__ = __name__
+del _n, _o

@@ -110,16 +110,13 @@ def classical_schedule(
 ) -> Schedule:
     """Build a checked multi-target :class:`~loopty.Schedule` (c/opencl/wasm)."""
     kern = _specialize_classical_kernel(kind, dtype_str, **overrides)
-    sched = _apply_classical_assumptions(
+    s = _apply_classical_assumptions(
         Schedule(kern, target=target), kern, kind, target=target
     )
-    par_name = _PAR_LOOP_BY_KIND[kind]
+    par = _PAR_LOOP_BY_KIND[kind]
     if target == "c":
-        s = sched.parallel(sched.loop(par_name)) if parallel else sched
-        return s.with_host_isa()
-    if target == "opencl":
-        return sched.on_groups(sched.loop(par_name), axis=0)
-    return sched
+        return (s.parallel(s.loop(par)) if parallel else s).with_host_isa()
+    return s.on_groups(s.loop(par), axis=0) if target == "opencl" else s
 
 
 @lru_cache(maxsize=256)
@@ -128,13 +125,13 @@ def native_c_classical_kernel(
 ) -> NativeCKernel:
     """Compile and disk-cache one Native-C classical Loopty kernel."""
     kern = _specialize_classical_kernel(kind, dtype_str, **overrides)
-    par_name = _PAR_LOOP_BY_KIND[kind]
-
-    def _sched(s: Schedule) -> Schedule:
-        s0 = _apply_classical_assumptions(s, kern, kind, target="c")
-        return (s0.parallel(s0.loop(par_name)) if parallel else s0).with_host_isa()
-
-    return compile_native_c_kernel(kern, _sched).auto_checking_once()
+    par = _PAR_LOOP_BY_KIND[kind]
+    return compile_native_c_kernel(
+        kern,
+        lambda s: (
+            s.parallel(s.loop(par)) if parallel else s
+        ).with_host_isa(),
+    ).auto_checking_once()
 
 
 _ALL_PG3 = {"has_chg": True, "has_dip": True, "pg": 3}
@@ -175,16 +172,14 @@ _LIR_DISJOINT_WAIVE = (
 
 
 def build_classical_aot_kernels(
-    target: str = "c",
-    *,
+    target: str = "c", *,
     dtypes: tuple[tuple[str, str], ...] = (("f32", "<f4"), ("f64", "<f8")),
 ) -> dict[str, Any]:
     """Return checked polyhedral + LIR Loopty kernels for the classical bundle."""
-    eff_target = "c" if target in ("c", "native") else target
+    eff = "c" if target in ("c", "native") else target
     specs: dict[str, Any] = {
-        f"{p}_{dt}": classical_schedule(k, ds, target=eff_target, **kw)
-        for dt, ds in dtypes
-        for p, k, kw in _AOT_POLY_SPECS
+        f"{p}_{dt}": classical_schedule(k, ds, target=eff, **kw)
+        for dt, ds in dtypes for p, k, kw in _AOT_POLY_SPECS
     }
     if any(dt_tag == "f64" for dt_tag, _ in dtypes):
         for sub_name, sub_fn in _SPECIAL_LIR_SUBKERNELS + _LIR_2D_SUBKERNELS:
@@ -195,6 +190,6 @@ def build_classical_aot_kernels(
                 LIRSchedule(lk).parallelize_disjoint(
                     par_var, waive_reason=_LIR_DISJOINT_WAIVE
                 )
-                if eff_target == "c" else lk
+                if eff == "c" else lk
             )
     return specs

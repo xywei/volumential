@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -14,19 +13,18 @@ from typing import Any
 import numpy as np
 
 from volumential._runtime.native_compile import private_native_cache_dir
+from volumential.fmm._adaptive_fmm_kernels._tables import pascal_binom_table
 from volumential.fmm.adaptive_native_fmm import (
     AdaptiveTree,
     _schmidt_mode_parities,
     adaptive_native_c_available,
 )
-from volumential.fmm.adaptive_native_fmm._operators import _pascal_table
 
 
 _P2P_W: int = 4
 _EMPTY_F64: np.ndarray = np.zeros(1, dtype=np.float64)
 _EMPTY_I32: np.ndarray = np.zeros(1, dtype=np.int32)
 _EMPTY_I64: np.ndarray = np.zeros(1, dtype=np.int64)
-_EMPTY_U8: np.ndarray = np.zeros(1, dtype=np.uint8)
 _CLASSICAL_AOT_HOLDER: list[Any] = [None]
 _CLASSICAL_AOT_LOCK = threading.Lock()
 
@@ -45,17 +43,16 @@ def classical_kernels_c_available() -> bool:
 
 def _get_classical_aot_lib() -> Any:
     """Lazily build/load the SHA-256 verified Loopty AOT classical library."""
-    if _CLASSICAL_AOT_HOLDER[0] is not None:
-        return _CLASSICAL_AOT_HOLDER[0]
-    with _CLASSICAL_AOT_LOCK:
-        if _CLASSICAL_AOT_HOLDER[0] is None:
-            from volumential.fmm._classical_kernels import (
-                load_classical_aot_library,
-            )
+    if _CLASSICAL_AOT_HOLDER[0] is None:
+        with _CLASSICAL_AOT_LOCK:
+            if _CLASSICAL_AOT_HOLDER[0] is None:
+                from volumential.fmm._classical_kernels import (
+                    load_classical_aot_library,
+                )
 
-            _CLASSICAL_AOT_HOLDER[0] = load_classical_aot_library(
-                _classical_cache_dir(), auto_build=True, verify_sha256=True
-            )
+                _CLASSICAL_AOT_HOLDER[0] = load_classical_aot_library(
+                    _classical_cache_dir(), auto_build=True, verify_sha256=True
+                )
     return _CLASSICAL_AOT_HOLDER[0]
 
 
@@ -81,51 +78,38 @@ def _f64_1d(arr: np.ndarray | None) -> np.ndarray:
     return _f64(arr).ravel()
 
 
-def _i32(arr: np.ndarray | None) -> np.ndarray:
-    """Return C-contiguous ``int32`` array (or 1-element dummy)."""
-    return _as_c(arr, np.int32, _EMPTY_I32)
-
-
 def _i64(arr: np.ndarray | None) -> np.ndarray:
     """Return C-contiguous ``int64`` array (or 1-element dummy)."""
     return _as_c(arr, np.int64, _EMPTY_I64)
 
 
-def _u8(arr: np.ndarray | None) -> np.ndarray:
-    """Return C-contiguous ``uint8`` array (or 1-element dummy)."""
-    return _as_c(arr, np.uint8, _EMPTY_U8)
-
-
-def _pad_targets_w4(coords: np.ndarray, dim: int) -> tuple[list[np.ndarray], int]:
-    """Pad target coordinate arrays of shape ``(dim, n_tgt)`` to ``(n_tt, 4)``."""
-    n_tgt = int(coords.shape[1])
-    n_tt = (n_tgt + _P2P_W - 1) // _P2P_W
-    out: list[np.ndarray] = []
-    for ax in range(dim):
-        buf = np.zeros(n_tt * _P2P_W)
-        if n_tgt > 0:
-            buf[:n_tgt] = coords[ax]
-            if n_tt * _P2P_W > n_tgt:
-                buf[n_tgt:] = coords[ax, n_tgt - 1]
-        out.append(buf.reshape(n_tt, _P2P_W))
-    return out, n_tt
-
-
-def _run_list1_pairs_np(
-    tree: AdaptiveTree, fn: Callable[[int, int, int, int], None]
-) -> None:
-    """Iterate non-empty ``(t0, t1, s0, s1)`` leaf/List-1 box ranges."""
-    for b in tree.leaf_boxes:
-        bi = int(b)
-        t0, t1 = int(tree.tgt_start[bi]), int(tree.tgt_end[bi])
-        if t1 <= t0:
-            continue
-        l1s, l1e = int(tree.list1_offsets[bi]), int(tree.list1_offsets[bi + 1])
-        for ki in range(l1s, l1e):
-            sb = int(tree.list1_boxes[ki])
-            s0, s1 = int(tree.src_start[sb]), int(tree.src_end[sb])
-            if s1 > s0:
-                fn(t0, t1, s0, s1)
+def _split_csr_pairs(
+    boxes: Any, box_offs: np.ndarray, box_src: np.ndarray, *, is_small: Any = None
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+]:
+    """Partition box-indexed CSR pairs into ``(small, large)`` CSR tuples."""
+    s_tb, s_of, s_sr, l_tb, l_of, l_sr = [], [0], [], [], [0], []
+    for b_raw in boxes:
+        bi = int(b_raw)
+        sb_s, sb_l = [], []
+        for ki in range(int(box_offs[bi]), int(box_offs[bi + 1])):
+            sb = int(box_src[ki])
+            (sb_s if (is_small is not None and is_small(bi, sb)) else sb_l).append(
+                sb
+            )
+        for lst, tb_l, sr_l, of_l in (
+            (sb_s, s_tb, s_sr, s_of), (sb_l, l_tb, l_sr, l_of),
+        ):
+            if lst:
+                tb_l.append(bi)
+                sr_l.extend(lst)
+                of_l.append(len(sr_l))
+    return (
+        tuple(np.asarray(x, np.int64) for x in (s_tb, s_of, s_sr)),  # type: ignore[return-value]
+        tuple(np.asarray(x, np.int64) for x in (l_tb, l_of, l_sr)),  # type: ignore[return-value]
+    )
 
 
 def _pack_direct_buf(
@@ -138,22 +122,44 @@ def _pack_direct_buf(
     return buf
 
 
+def _run_direct_tile_core(
+    aot_fn: Any, dim: int, src_arr: np.ndarray, tgt_arr: np.ndarray, nd: int,
+    n_in: int, n_out: int, entry_groups: tuple[list[tuple[int, np.ndarray]], ...],
+    extra_args: tuple[Any, ...],
+) -> tuple[np.ndarray, ...]:
+    """Run a real or complex ``W = 4`` direct AOT kernel."""
+    n_src, n_tgt, n_g = int(src_arr.shape[1]), int(tgt_arr.shape[1]), len(
+        entry_groups
+    )
+    if n_src == 0 or n_tgt == 0:
+        return tuple(np.zeros((nd, n_out, n_tgt)) for _ in range(n_g))
+    n_tt = (n_tgt + _P2P_W - 1) // _P2P_W
+    w_tot = n_tt * _P2P_W
+    t_pads = []
+    for ax in range(dim):
+        buf = np.zeros(w_tot)
+        buf[:n_tgt] = tgt_arr[ax]
+        if w_tot > n_tgt:
+            buf[n_tgt:] = tgt_arr[ax, n_tgt - 1]
+        t_pads.append(buf.reshape(n_tt, _P2P_W))
+    outs = tuple(np.zeros((nd, n_out, n_tt, _P2P_W)) for _ in range(n_g))
+    aot_fn(
+        *t_pads, *(_f64(src_arr[a]) for a in range(dim)),
+        *(_pack_direct_buf(nd, n_in, n_src, e) for e in entry_groups),
+        *extra_args, *outs,
+    )
+    return tuple(o.reshape(nd, n_out, w_tot)[:, :, :n_tgt] for o in outs)
+
+
 def _run_direct_real_tile(
     aot_fn: Any, dim: int, src_arr: np.ndarray, tgt_arr: np.ndarray,
     nd: int, n_in: int, n_out: int, entries: list[tuple[int, np.ndarray]],
     *extra_args: Any,
 ) -> np.ndarray:
     """Run a real ``W = 4`` direct AOT kernel and return ``(nd, n_out, n_tgt)``."""
-    n_src, n_tgt = int(src_arr.shape[1]), int(tgt_arr.shape[1])
-    if n_src == 0 or n_tgt == 0:
-        return np.zeros((nd, n_out, n_tgt))
-    t_pads, n_tt = _pad_targets_w4(tgt_arr, dim)
-    out_t = np.zeros((nd, n_out, n_tt, _P2P_W))
-    aot_fn(
-        *t_pads, *(_f64(src_arr[a]) for a in range(dim)),
-        _pack_direct_buf(nd, n_in, n_src, entries), *extra_args, out_t,
-    )
-    return out_t.reshape(nd, n_out, n_tt * _P2P_W)[:, :, :n_tgt]
+    return _run_direct_tile_core(
+        aot_fn, dim, src_arr, tgt_arr, nd, n_in, n_out, (entries,), extra_args
+    )[0]
 
 
 def _run_direct_cplx_tile(
@@ -162,21 +168,10 @@ def _run_direct_cplx_tile(
     ei: list[tuple[int, np.ndarray]], *extra_args: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run a complex ``W = 4`` direct AOT kernel and return ``(fr, fi)``."""
-    n_src, n_tgt = int(src_arr.shape[1]), int(tgt_arr.shape[1])
-    if n_src == 0 or n_tgt == 0:
-        return np.zeros((nd, n_out, n_tgt)), np.zeros((nd, n_out, n_tgt))
-    t_pads, n_tt = _pad_targets_w4(tgt_arr, dim)
-    out_r, out_i = (np.zeros((nd, n_out, n_tt, _P2P_W)) for _ in range(2))
-    aot_fn(
-        *t_pads, *(_f64(src_arr[a]) for a in range(dim)),
-        _pack_direct_buf(nd, n_in, n_src, er),
-        _pack_direct_buf(nd, n_in, n_src, ei), *extra_args, out_r, out_i,
+    r, i = _run_direct_tile_core(
+        aot_fn, dim, src_arr, tgt_arr, nd, n_in, n_out, (er, ei), extra_args
     )
-    w_tot = n_tt * _P2P_W
-    return (
-        out_r.reshape(nd, n_out, w_tot)[:, :, :n_tgt],
-        out_i.reshape(nd, n_out, w_tot)[:, :, :n_tgt],
-    )
+    return r, i
 
 
 @dataclass(frozen=True)
@@ -207,15 +202,14 @@ def _pack_box_coords(
     pad_pts: list[np.ndarray], pad_lanes: list[np.ndarray], full: bool,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray | None]:
     """Pack points into ``W = 4`` tiles, padding trailing lanes with box head."""
-    def _cat(lst: list[np.ndarray]) -> np.ndarray:
-        return np.concatenate(lst) if lst else np.empty(0, dtype=np.intp)
-
-    p_idx, ln, pp, pl = _cat(pts), _cat(lanes), _cat(pad_pts), _cat(pad_lanes)
-    ln_out = np.zeros(n_tot, dtype=np.intp) if full else ln
+    p_idx, ln, pp, pl = (
+        np.concatenate(lst) if lst else np.empty(0, np.intp)
+        for lst in (pts, lanes, pad_pts, pad_lanes)
+    )
+    ln_out = np.zeros(n_tot, np.intp) if full else ln
     if full and p_idx.size > 0:
         ln_out[p_idx] = ln
-    z0 = np.zeros((0, _P2P_W))
-    coords = []
+    z0, coords = np.zeros((0, _P2P_W)), []
     for ax in range(dim):
         buf = np.zeros(max(1, n_tiles) * _P2P_W)
         if p_idx.size > 0 and n_tiles > 0:
@@ -234,8 +228,7 @@ def _append_box_lanes(
     pad_pts: list[np.ndarray], pad_lanes: list[np.ndarray],
 ) -> int:
     """Append point & box-head padding lane maps for one box; return tile count."""
-    nt = (cnt + _P2P_W - 1) // _P2P_W
-    base = tile_base * _P2P_W
+    nt, base = (cnt + _P2P_W - 1) // _P2P_W, tile_base * _P2P_W
     pts.append(np.arange(p0, p0 + cnt, dtype=np.intp))
     lanes.append(np.arange(cnt, dtype=np.intp) + base)
     rem = nt * _P2P_W - cnt
@@ -254,7 +247,7 @@ def _build_tile_plan_from_pairs(
 
     dim, n_boxes = int(tree.dim), int(tree.n_boxes)
     if tgt_boxes.size == 0 or pair_src.size == 0:
-        z0, ei = np.zeros((0, _P2P_W)), np.empty(0, dtype=np.intp)
+        z0, ei = np.zeros((0, _P2P_W)), np.empty(0, np.intp)
         z3 = z0 if dim == 3 else None
         return _List1TilePlan(0, 0, z0, z0, z3, z0, z0, z3, ei, ei, None, False)
 
@@ -299,8 +292,7 @@ def _build_tile_plan_from_pairs(
                 np.arange(int(st0_a[sb]), int(st1_a[sb]), dtype=np.int32)
                 for sb in sbs
             ])
-            if sbs
-            else np.empty(0, dtype=np.int32)
+            if sbs else np.empty(0, np.int32)
         )
         nbr_c.extend([row] * nt)
         nbr_l.extend([int(row.size)] * nt)
@@ -309,11 +301,11 @@ def _build_tile_plan_from_pairs(
         is_full_list1,
     )
 
-    nbr_offs = np.zeros(n_tt + 1, dtype=np.int64)
+    nbr_offs = np.zeros(n_tt + 1, np.int64)
     if nbr_l:
         np.cumsum(nbr_l, out=nbr_offs[1:])
     nbr_tiles = np.ascontiguousarray(
-        np.concatenate(nbr_c) if nbr_c else np.empty(0, dtype=np.int32), np.int32
+        np.concatenate(nbr_c) if nbr_c else np.empty(0, np.int32), np.int32
     )
     nbr_tiles.setflags(write=False)
     nbr_offs.setflags(write=False)
@@ -336,27 +328,14 @@ def _build_tile_plan_from_pairs(
 def _get_list1_tile_plan(tree: AdaptiveTree) -> _List1TilePlan:
     """Build (and cache on *tree*) a ``W = 4`` List-1 SIMD tile plan."""
     cached = getattr(tree, "_classical_l1_tile_plan", None)
-    if cached is not None:
-        return cached
-    plan = _build_tile_plan_from_pairs(
-        tree, tree.leaf_boxes, tree.list1_offsets, tree.list1_boxes,
-        is_full_list1=True,
-    )
-    with contextlib.suppress(AttributeError, TypeError):
-        tree._classical_l1_tile_plan = plan  # type: ignore[attr-defined]
-    return plan
-
-
-def _pack_src_tiles_into(
-    plan: _List1TilePlan, buf_4d: np.ndarray,
-    arrays: list[tuple[int, np.ndarray]],
-) -> None:
-    """Pack ``(nd, n_src)`` density slices in-place into pre-bound ``buf_4d``."""
-    buf_4d.fill(0.0)
-    flat = buf_4d.reshape(buf_4d.shape[0], buf_4d.shape[1], plan.n_st * _P2P_W)
-    lane, s_idx = plan.src_lane_of_pt, plan.src_pt_idx
-    for slot, arr in arrays:
-        flat[:, slot, lane] = arr if s_idx is None else arr[:, s_idx]
+    if cached is None:
+        cached = _build_tile_plan_from_pairs(
+            tree, tree.leaf_boxes, tree.list1_offsets, tree.list1_boxes,
+            is_full_list1=True,
+        )
+        with contextlib.suppress(AttributeError, TypeError):
+            tree._classical_l1_tile_plan = cached  # type: ignore[attr-defined]
+    return cached
 
 
 def _run_list1_tile_core(
@@ -388,8 +367,12 @@ def _run_list1_tile_core(
         kn = _get_classical_native_kernel(kind, parallel=plan.n_tt >= 32, **spec_kw)
         plan.bound_cache[bkey] = (dens, outs, kn.bind(**kw))
     dens, outs, bound = plan.bound_cache[bkey]
+    lane, s_idx = plan.src_lane_of_pt, plan.src_pt_idx
     for buf, ents in zip(dens, entries_list, strict=True):
-        _pack_src_tiles_into(plan, buf, ents)
+        buf.fill(0.0)
+        flat = buf.reshape(buf.shape[0], buf.shape[1], plan.n_st * _P2P_W)
+        for slot, arr in ents:
+            flat[:, slot, lane] = arr if s_idx is None else arr[:, s_idx]
     for out_t in outs:
         out_t.fill(0.0)
     bound()
@@ -430,14 +413,12 @@ def _scatter_scalar_out(
     pot: np.ndarray, grad: np.ndarray | None, hess: np.ndarray | None,
 ) -> None:
     """Accumulate unpacked scalar ``(pot, grad, hess)`` into target arrays."""
-    g_end = 1 + dim
-    h_end = g_end + (3 if dim == 2 else 6)
-    sl = slice(None) if t_idx is None else t_idx
+    g_end, sl = 1 + dim, (slice(None) if t_idx is None else t_idx)
     pot[:, sl] += flat[:, 0, :]
     if grad is not None:
         grad[:, :, sl] += flat[:, 1:g_end, :]
     if hess is not None:
-        hess[:, :, sl] += flat[:, g_end:h_end, :]
+        hess[:, :, sl] += flat[:, g_end : g_end + (3 if dim == 2 else 6), :]
 
 
 @lru_cache(maxsize=64)
@@ -445,24 +426,24 @@ def _helm3d_wh_tables(
     order: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return cached ``(sgn_tbl, wh_m2m, wh_l2l, par_mask)`` for 3D Helmholtz."""
-    pars = _schmidt_mode_parities(order)
-    qs = np.arange(8, dtype=np.int32)[:, None]
-    def _sgn(x: np.ndarray) -> np.ndarray:
-        bits = x & (qs ^ 7)
-        return np.where(((bits & 1) ^ ((bits >> 1) & 1) ^ ((bits >> 2) & 1)) != 0,
-                        -1.0, 1.0)
+    pars, qs = _schmidt_mode_parities(order), np.arange(8, dtype=np.int32)[:, None]
 
-    sgn_tbl = _f64(_sgn(pars[None, :]))
+    def _sgn(x: np.ndarray) -> np.ndarray:
+        b = x & (qs ^ 7)
+        return np.where(((b & 1) ^ ((b >> 1) & 1) ^ ((b >> 2) & 1)) != 0, -1.0, 1.0)
+
     wh_m2m = _f64(_sgn(np.arange(8, dtype=np.int32)[None, :]).T)
-    par_mask = _f64((pars[None, :] == qs).astype(np.float64))
-    return sgn_tbl, wh_m2m, np.ascontiguousarray(wh_m2m.T), par_mask
+    return (
+        _f64(_sgn(pars[None, :])), wh_m2m, np.ascontiguousarray(wh_m2m.T),
+        _f64((pars[None, :] == qs).astype(np.float64)),
+    )
 
 
 @lru_cache(maxsize=64)
 def _binom_table_2d(order: int) -> tuple[np.ndarray, ...]:
     """Return cached Pascal/index tables for 2D Laplace & Cauchy far-field."""
     p = int(order)
-    binom, binom_m2l = _pascal_table(2 * p + 2), np.zeros((p + 1, p + 1))
+    binom, binom_m2l = pascal_binom_table(p), np.zeros((p + 1, p + 1))
     ks = np.arange(1, p + 1)
     for m in range(1, p + 1):
         binom_m2l[m, 1:] = binom[m + ks - 1, ks]
@@ -484,66 +465,47 @@ def _scalar_entries(
     )
 
 
-def _run_list1_3d_real_loopty(
-    tree: AdaptiveTree, q_soa: np.ndarray | None, d_soa: np.ndarray | None, *,
-    is_yukawa: bool, kappa: float, scale: float, pg: int,
-    pot: np.ndarray, grad: np.ndarray | None, hess: np.ndarray | None,
-    plan: _List1TilePlan | None = None,
+def _run_list1_scalar_loopty(
+    dim: int, tree: AdaptiveTree, qr: np.ndarray | None, dr: np.ndarray | None, *,
+    pot_r: np.ndarray, grad_r: np.ndarray | None, hess_r: np.ndarray | None,
+    scale: float, is_yukawa: bool = False, kappa: float = 0.0,
+    is_helm: bool = False, kr: float = 0.0, ki: float = 0.0,
+    qi: np.ndarray | None = None, di: np.ndarray | None = None,
+    pot_i: np.ndarray | None = None, grad_i: np.ndarray | None = None,
+    hess_i: np.ndarray | None = None, plan: _List1TilePlan | None = None,
 ) -> None:
-    """Execute 3D Laplace/Yukawa P2P on pre-bound ragged ``W = 4`` kernel."""
-    del pg
+    """Unified 2D/3D real/complex scalar List-1 P2P via ragged ``W = 4`` Loopty."""
     p_use = _get_list1_tile_plan(tree) if plan is None else plan
-    flat = _run_list1_real_tile(
-        p_use, "list1_3d_real", int(pot.shape[0]), 4, 10,
-        _scalar_entries(q_soa, d_soa, 3),
-        spec_kw={
+    nd, n_in, n_out = int(pot_r.shape[0]), 1 + dim, (6 if dim == 2 else 10)
+    if is_helm:
+        assert pot_i is not None
+        res = _run_list1_cplx_tile(
+            p_use, "list1_3d_helm", nd, n_in, n_out,
+            _scalar_entries(qr, dr, 3), _scalar_entries(qi, di, 3),
+            spec_kw={
+                "has_chg": True, "has_dip": dr is not None, "pg": 3,
+                "is_real_k": float(ki) == 0.0,
+            },
+            call_kw={"kr": float(kr), "ki": float(ki), "scale": float(scale)},
+        )
+        if res is not None:
+            _scatter_scalar_out(res[0], 3, p_use.tgt_pt_idx, pot_r, grad_r, hess_r)
+            _scatter_scalar_out(res[1], 3, p_use.tgt_pt_idx, pot_i, grad_i, hess_i)
+        return
+    kind = "list1_2d_laplace" if dim == 2 else "list1_3d_real"
+    spec_kw: dict[str, Any] = (
+        {"has_chg": True, "has_dip": True, "pg": 3} if dim == 2
+        else {
             "is_yukawa": bool(is_yukawa), "has_chg": True,
-            "has_dip": d_soa is not None, "pg": 3,
-        },
-        call_kw={"kappa": float(kappa), "scale": float(scale)},
+            "has_dip": dr is not None, "pg": 3,
+        }
     )
-    if flat is not None:
-        _scatter_scalar_out(flat, 3, p_use.tgt_pt_idx, pot, grad, hess)
-
-
-def _run_list1_2d_lap_loopty(
-    tree: AdaptiveTree, q_soa: np.ndarray | None, d_soa: np.ndarray | None, *,
-    scale: float, pg: int, pot: np.ndarray, grad: np.ndarray | None,
-    hess: np.ndarray | None, plan: _List1TilePlan | None = None,
-) -> None:
-    """Execute 2D Laplace List-1 P2P on pre-bound ragged ``W = 4`` kernel."""
-    del pg
-    p_use = _get_list1_tile_plan(tree) if plan is None else plan
+    call_kw: dict[str, Any] = {"scale": float(scale)}
+    if dim == 3:
+        call_kw["kappa"] = float(kappa)
     flat = _run_list1_real_tile(
-        p_use, "list1_2d_laplace", int(pot.shape[0]), 3, 6,
-        _scalar_entries(q_soa, d_soa, 2),
-        spec_kw={"has_chg": True, "has_dip": True, "pg": 3},
-        call_kw={"scale": float(scale)},
+        p_use, kind, nd, n_in, n_out, _scalar_entries(qr, dr, dim),
+        spec_kw=spec_kw, call_kw=call_kw,
     )
     if flat is not None:
-        _scatter_scalar_out(flat, 2, p_use.tgt_pt_idx, pot, grad, hess)
-
-
-def _run_list1_3d_helm_loopty(
-    tree: AdaptiveTree, qr: np.ndarray | None, qi: np.ndarray | None,
-    dr: np.ndarray | None, di: np.ndarray | None, *, kr: float, ki: float,
-    scale: float, pg: int, pot_r: np.ndarray, pot_i: np.ndarray,
-    grad_r: np.ndarray | None, grad_i: np.ndarray | None,
-    hess_r: np.ndarray | None, hess_i: np.ndarray | None,
-    plan: _List1TilePlan | None = None,
-) -> None:
-    """Execute 3D Helmholtz P2P on pre-bound ragged ``W = 4`` kernel."""
-    del pg
-    p_use = _get_list1_tile_plan(tree) if plan is None else plan
-    res = _run_list1_cplx_tile(
-        p_use, "list1_3d_helm", int(pot_r.shape[0]), 4, 10,
-        _scalar_entries(qr, dr, 3), _scalar_entries(qi, di, 3),
-        spec_kw={
-            "has_chg": True, "has_dip": dr is not None, "pg": 3,
-            "is_real_k": float(ki) == 0.0,
-        },
-        call_kw={"kr": float(kr), "ki": float(ki), "scale": float(scale)},
-    )
-    if res is not None:
-        _scatter_scalar_out(res[0], 3, p_use.tgt_pt_idx, pot_r, grad_r, hess_r)
-        _scatter_scalar_out(res[1], 3, p_use.tgt_pt_idx, pot_i, grad_i, hess_i)
+        _scatter_scalar_out(flat, dim, p_use.tgt_pt_idx, pot_r, grad_r, hess_r)
