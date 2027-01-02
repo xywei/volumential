@@ -20,6 +20,7 @@ from volumential.tables.list1._orbits import (
     GroupedOrbitMatrices,
     _build_canon_pair_arrays,
     _compute_log_disp_factor,
+    _csr_starts_from_targets,
     _prepare_list1_host_geometry,
 )
 
@@ -293,10 +294,7 @@ def build_list1_host_blas_plan(
         if disp_sf is not None:
             t_ord = np.argsort(pair_tgt_pos, kind="stable")
             disp_pair_sbox = np.ascontiguousarray(pair_s_act[t_ord], dtype=np.int32)
-            cnts_t = np.bincount(pair_tgt_pos, minlength=n_tboxes).astype(np.int32)
-            disp_t_starts = np.empty(n_tboxes + 1, dtype=np.int32)
-            disp_t_starts[0] = 0
-            np.cumsum(cnts_t, out=disp_t_starts[1:])
+            disp_t_starts, _ = _csr_starts_from_targets(pair_tgt_pos, n_tboxes)
 
     return List1HostBlasPlan(
         n_active, n_tboxes, n_pairs, n_q, geom["box_gather_idx"],
@@ -365,39 +363,45 @@ class _RealHostBlasRunner:
                 bu()
 
 
+def _cached_plan_runner(plan: List1HostBlasPlan, key: Any, factory: Any) -> Any:
+    """Thread-safely fetch or populate ``plan._runners[key]``."""
+    with plan._lock:
+        if key not in plan._runners:
+            plan._runners[key] = factory()
+        return plan._runners[key]
+
+
 def _bound_gather_call(
     plan: List1HostBlasPlan, n_pts: int, dt: np.dtype[Any]
 ) -> tuple[Any, np.ndarray]:
     """Return cached ``(bound_gather, f_box)`` for ``(n_pts, dt)``."""
-    key = ("gather", dt.str, int(n_pts))
-    with plan._lock:
-        if key not in plan._runners:
-            f_box = np.empty((plan.n_active_boxes, plan.n_q), dtype=dt)
-            plan._runners[key] = (
-                _get_host_kernel("gather", dt.str).bind(
-                    n_q=plan.n_q, mode_coefs=np.empty(int(n_pts), dtype=dt),
-                    box_gather_idx=plan.box_gather_idx, f_box=f_box,
-                ),
-                f_box,
-            )
-        return plan._runners[key]
+    def _build() -> tuple[Any, np.ndarray]:
+        f_box = np.empty((plan.n_active_boxes, plan.n_q), dtype=dt)
+        return (
+            _get_host_kernel("gather", dt.str).bind(
+                n_q=plan.n_q, mode_coefs=np.empty(int(n_pts), dtype=dt),
+                box_gather_idx=plan.box_gather_idx, f_box=f_box,
+            ),
+            f_box,
+        )
+
+    return _cached_plan_runner(plan, ("gather", dt.str, int(n_pts)), _build)
 
 
 def _bound_scatter_call(
     plan: List1HostBlasPlan, n_pts: int, dt: np.dtype[Any], *, accumulate: bool
 ) -> Any:
     """Return cached bound scatter call for ``(n_pts, dt, accumulate)``."""
-    key = ("scatter", dt.str, int(n_pts), bool(accumulate))
-    with plan._lock:
-        if key not in plan._runners:
-            plan._runners[key] = _get_host_kernel(
-                "scatter", dt.str, accumulate=bool(accumulate)
-            ).bind(
-                n_q=plan.n_q, u_box=np.empty((plan.n_tboxes, plan.n_q), dtype=dt),
-                target_gather_idx=plan.target_gather_idx,
-                out_pot=np.empty(int(n_pts), dtype=dt),
-            )
-        return plan._runners[key]
+    return _cached_plan_runner(
+        plan, ("scatter", dt.str, int(n_pts), bool(accumulate)),
+        lambda: _get_host_kernel(
+            "scatter", dt.str, accumulate=bool(accumulate)
+        ).bind(
+            n_q=plan.n_q, u_box=np.empty((plan.n_tboxes, plan.n_q), dtype=dt),
+            target_gather_idx=plan.target_gather_idx,
+            out_pot=np.empty(int(n_pts), dtype=dt),
+        ),
+    )
 
 
 def _get_real_runner(
@@ -454,6 +458,62 @@ def _run_numpy_blas_pass(
                     ].sum(axis=0)
 
 
+def _host_gather_boxes(
+    mode_coefs: np.ndarray, box_gather_idx: np.ndarray, n_q: int,
+    work_dt: np.dtype[Any], *, use_c: bool,
+    plan: List1HostBlasPlan | None = None,
+) -> np.ndarray:
+    """Gather particle values into ``(n_sbox, n_q)`` using Native-C or NumPy."""
+    if (
+        use_c and work_dt.kind == "f" and box_gather_idx.dtype == np.int32
+        and mode_coefs.dtype == work_dt and mode_coefs.flags.c_contiguous
+    ):
+        if plan is not None:
+            bound_gather, f_box = _bound_gather_call(
+                plan, int(mode_coefs.size), work_dt
+            )
+            bound_gather(mode_coefs=mode_coefs)
+            return f_box
+        f_box = np.empty((box_gather_idx.shape[0], n_q), dtype=work_dt)
+        _get_host_kernel("gather", work_dt.str)(
+            n_q=n_q, mode_coefs=mode_coefs,
+            box_gather_idx=box_gather_idx, f_box=f_box,
+        )
+        return f_box
+    return np.ascontiguousarray(mode_coefs[box_gather_idx])
+
+
+def _host_scatter_targets(
+    u_box: np.ndarray, target_gather_idx: np.ndarray, out_pot: np.ndarray,
+    n_q: int, *, accumulate: bool, use_c: bool,
+    plan: List1HostBlasPlan | None = None,
+) -> np.ndarray:
+    """Cast *u_box* to ``out_pot.dtype`` and scatter using Native-C or NumPy."""
+    res_dt = np.dtype(out_pot.dtype)
+    u_out = u_box if res_dt == u_box.dtype else np.ascontiguousarray(
+        u_box.real if (res_dt.kind == "f" and u_box.dtype.kind == "c") else u_box,
+        dtype=res_dt,
+    )
+    if (
+        use_c and res_dt.kind == "f" and out_pot.flags.c_contiguous
+        and target_gather_idx.dtype == np.int32
+    ):
+        if plan is not None:
+            _bound_scatter_call(
+                plan, int(out_pot.size), res_dt, accumulate=bool(accumulate)
+            )(u_box=u_out, out_pot=out_pot)
+        else:
+            _get_host_kernel("scatter", res_dt.str, accumulate=bool(accumulate))(
+                n_q=n_q, u_box=u_out,
+                target_gather_idx=target_gather_idx, out_pot=out_pot,
+            )
+    elif accumulate:
+        out_pot[target_gather_idx] += u_out
+    else:
+        out_pot[target_gather_idx] = u_out
+    return out_pot
+
+
 def execute_list1_host_blas(
     *, orbit_data: GroupedOrbitMatrices, plan: List1HostBlasPlan,
     mode_coefs: np.ndarray, out_pot: np.ndarray, accumulate: bool = False,
@@ -473,11 +533,9 @@ def execute_list1_host_blas(
         np.dtype(np.complex64), np.dtype(np.complex128),
     )
     coef_w = np.ascontiguousarray(coef_arr, dtype=work_dt)
-    if use_c and work_dt.kind == "f" and plan.box_gather_idx.dtype == np.int32:
-        bound_gather, f_box = _bound_gather_call(plan, int(coef_w.size), work_dt)
-        bound_gather(mode_coefs=coef_w)
-    else:
-        f_box = np.ascontiguousarray(coef_w[plan.box_gather_idx])
+    f_box = _host_gather_boxes(
+        coef_w, plan.box_gather_idx, n_q, work_dt, use_c=use_c, plan=plan
+    )
 
     u_box = np.zeros((plan.n_tboxes, n_q), dtype=work_dt)
     if plan.n_pairs > 0:
@@ -532,23 +590,10 @@ def execute_list1_host_blas(
             * plan.target_ext_scale[:, None].astype(work_dt, copy=False)
         )
 
-    res_dt = np.dtype(out_pot.dtype)
-    u_out = u_box if res_dt == work_dt else np.ascontiguousarray(
-        u_box.real if (res_dt.kind == "f" and work_dt.kind == "c") else u_box,
-        dtype=res_dt,
+    return _host_scatter_targets(
+        u_box, plan.target_gather_idx, out_pot, n_q,
+        accumulate=accumulate, use_c=use_c, plan=plan,
     )
-    if (
-        use_c and res_dt.kind == "f" and out_pot.flags.c_contiguous
-        and plan.target_gather_idx.dtype == np.int32
-    ):
-        _bound_scatter_call(
-            plan, int(out_pot.size), res_dt, accumulate=bool(accumulate)
-        )(u_box=u_out, out_pot=out_pot)
-    elif accumulate:
-        out_pot[plan.target_gather_idx] += u_out
-    else:
-        out_pot[plan.target_gather_idx] = u_out
-    return out_pot
 
 
 __all__ = [

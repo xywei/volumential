@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 from loopty import Arr, Const, DType, Fin, Ragged, Schedule, dims, kernel, let
@@ -96,3 +97,54 @@ def compile_wideband_c_kernel(
         )
     )
     return compile_native_c_kernel(kern, fn).auto_checking_once()
+
+
+def make_wideband_poly_registry(
+    specs: dict[str, tuple[Any, str]],
+    specialize_fn: Callable[..., Any],
+    split_complex_fn: Callable[[str, str], tuple[str, bool]],
+    *,
+    maxsize: int = 128,
+) -> tuple[
+    dict[str, Any],
+    dict[str, str],
+    Callable[..., Schedule],
+    Callable[..., Schedule],
+    Callable[..., NativeCKernel],
+]:
+    """Build cached schedule & Native-C lookup helpers from a kernel spec table."""
+    kernels = {k: v[0] for k, v in specs.items()}
+    outer_loops = {k: v[1] for k, v in specs.items()}
+
+    def _apply_c(
+        sched: Schedule, kind: str, dtype_str: str, *, parallel: bool
+    ) -> Schedule:
+        _, split_c = split_complex_fn(kind, dtype_str)
+        return apply_wideband_c_schedule(
+            sched, outer_loops[kind], split_complex=split_c, parallel=parallel
+        )
+
+    @lru_cache(maxsize=maxsize)
+    def _schedule(
+        kind: str, dtype_str: str = "<c16", *, target: str = "c",
+        parallel: bool = True, is_real_k: bool = True,
+    ) -> Schedule:
+        eff_dt, split_c = split_complex_fn(kind, dtype_str)
+        kern = specialize_fn(kind, eff_dt, is_real_k=is_real_k)
+        return build_wideband_schedule(
+            kern, outer_loops[kind], split_complex=split_c,
+            target=target, parallel=parallel,
+        )
+
+    @lru_cache(maxsize=maxsize)
+    def _native_c(
+        kind: str, dtype_str: str = "<c16", *, parallel: bool = True,
+        is_real_k: bool = True,
+    ) -> NativeCKernel:
+        eff_dt, split_c = split_complex_fn(kind, dtype_str)
+        kern = specialize_fn(kind, eff_dt, is_real_k=is_real_k)
+        return compile_wideband_c_kernel(
+            kern, outer_loops[kind], split_complex=split_c, parallel=parallel
+        )
+
+    return kernels, outer_loops, _apply_c, _schedule, _native_c

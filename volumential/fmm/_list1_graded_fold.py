@@ -100,22 +100,16 @@ def modal_fold_parities_3d(quad_order: int) -> tuple[np.ndarray, np.ndarray]:
     return shell.cheb_par.copy(), shell.rows.parity.copy()
 
 
-def modal_fold_list1_block_3d(
+def _prepare_dense_block_3d(
     mat: np.ndarray,
     quad_order: int,
     *,
     qtr_vec: tuple[int, int, int] | None = None,
     symmetrize: bool = False,
     dtype: Any | None = None,
-) -> np.ndarray:
-    """Transform a dense ``(q^3, q^3)`` nodal block into a modal fold matrix.
-
-    The returned array has shape ``(q^3, n_oct_rows)`` and is ready for
-    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices` or
-    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
-    """
-    q = int(quad_order)
-    n_q = q**3
+) -> tuple[np.ndarray, np.dtype[Any]]:
+    """Validate, cast, and optionally :math:`B_3`-symmetrize a dense block."""
+    q, n_q = int(quad_order), int(quad_order) ** 3
     arr = np.asarray(mat)
     if arr.shape != (n_q, n_q):
         raise ValueError(f"expected shape {(n_q, n_q)}, got {arr.shape}")
@@ -132,7 +126,27 @@ def modal_fold_list1_block_3d(
         if qtr_vec is None:
             raise ValueError("qtr_vec is required when symmetrize=True")
         blk = symmetrize_list1_block_3d(blk, q, qtr_vec)
-    return _gl_cheb_shell(q).modal_fold(blk).astype(dt, copy=False)
+    return blk, dt
+
+
+def modal_fold_list1_block_3d(
+    mat: np.ndarray,
+    quad_order: int,
+    *,
+    qtr_vec: tuple[int, int, int] | None = None,
+    symmetrize: bool = False,
+    dtype: Any | None = None,
+) -> np.ndarray:
+    """Transform a dense ``(q^3, q^3)`` nodal block into a modal fold matrix.
+
+    The returned array has shape ``(q^3, n_oct_rows)`` and is ready for
+    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices` or
+    :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
+    """
+    blk, dt = _prepare_dense_block_3d(
+        mat, quad_order, qtr_vec=qtr_vec, symmetrize=symmetrize, dtype=dtype
+    )
+    return _gl_cheb_shell(int(quad_order)).modal_fold(blk).astype(dt, copy=False)
 
 
 def modal_fold_list1_blocks_3d(
@@ -452,7 +466,10 @@ class GradedDenseFold:
         """Apply folded List 1 on particle arrays using cached gather/scatter."""
         if self.box_gather_idx is None or self.target_gather_idx is None:
             raise RuntimeError("apply_particles requires from_orbit_data build")
-        from volumential.tables.list1._blas_host import _get_host_kernel
+        from volumential.tables.list1._blas_host import (
+            _host_gather_boxes,
+            _host_scatter_targets,
+        )
 
         coef = np.asarray(mode_coefs)
         odt = (
@@ -464,38 +481,13 @@ class GradedDenseFold:
         if self.n_tbox == 0:
             return res
         has_c = native_c_available()
-        if (
-            has_c
-            and self.box_gather_idx.dtype == np.int32
-            and self.dtype.kind == "f"
-            and coef.dtype == self.dtype and coef.flags.c_contiguous
-        ):
-            f_box = np.empty((self.n_sbox, self.n_q), dtype=self.dtype)
-            _get_host_kernel("gather", self.dtype.str)(
-                n_q=self.n_q, mode_coefs=coef,
-                box_gather_idx=self.box_gather_idx, f_box=f_box,
-            )
-        else:
-            f_box = np.ascontiguousarray(coef[self.box_gather_idx])
-        ub = self.apply_boxes(f_box)
-        uo = (
-            ub if ub.dtype == odt else np.ascontiguousarray(
-                ub.real if (odt.kind == "f" and ub.dtype.kind == "c") else ub, odt
-            )
+        f_box = _host_gather_boxes(
+            coef, self.box_gather_idx, self.n_q, self.dtype, use_c=has_c
         )
-        if (
-            has_c and odt.kind == "f" and res.flags.c_contiguous
-            and self.target_gather_idx.dtype == np.int32
-        ):
-            _get_host_kernel("scatter", odt.str, accumulate=bool(accumulate))(
-                n_q=self.n_q, u_box=uo,
-                target_gather_idx=self.target_gather_idx, out_pot=res,
-            )
-        elif accumulate:
-            res[self.target_gather_idx] += uo
-        else:
-            res[self.target_gather_idx] = uo
-        return res
+        return _host_scatter_targets(
+            self.apply_boxes(f_box), self.target_gather_idx, res, self.n_q,
+            accumulate=accumulate, use_c=has_c,
+        )
 
 
 __all__ = [

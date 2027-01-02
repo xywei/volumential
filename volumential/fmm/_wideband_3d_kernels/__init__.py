@@ -3,16 +3,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from ._bundle import (
     Wideband3DAOTHelpers,
     load_wideband_3d_aot_helpers,
     wideband_3d_aot_helpers_available,
-)
-from ._external_c import (
-    _EXT_EXTRA_CFLAGS_3D as _EXT_EXTRA_CFLAGS_3D,
-    _WIDEBAND_3D_EXT_C_SOURCE as _WIDEBAND_3D_EXT_C_SOURCE,
-    EXTERNAL_C_HELPER_RATIONALE,
-    _wideband_3d_ext_func_specs as _wideband_3d_ext_func_specs,
 )
 from ._polyhedral import (
     _COMPLEX_3D_KINDS as _COMPLEX_3D_KINDS,
@@ -35,6 +31,19 @@ from ._polyhedral import (
     p2p_list1_helmholtz_grad_3d_kernel,
     wideband_3d_schedule,
 )
+from volumential.fmm._wideband_core import (
+    WIDEBAND_EXTRA_CFLAGS as _EXT_EXTRA_CFLAGS_3D,  # noqa: F401
+)
+
+
+_WIDEBAND_3D_EXT_C_SOURCE: str = ""
+#: Empty audit rationale map (zero ``"external-c-unverified"`` helpers remain).
+EXTERNAL_C_HELPER_RATIONALE: dict[str, str] = {}
+
+
+def _wideband_3d_ext_func_specs() -> tuple[dict[str, Any], ...]:
+    """Return empty external-C spec tuple (all 3D helpers migrated to Loopty)."""
+    return ()
 
 
 __all__ = [

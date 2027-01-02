@@ -102,15 +102,6 @@ class WidebandVolumeFarFieldAdapter(WidebandVolumeFarFieldAdapterBase):
 
     _solver: WidebandHelmholtz3DFMM
 
-    def __init__(
-        self,
-        solver: WidebandHelmholtz3DFMM,
-        *,
-        weights: np.ndarray | None = None,
-    ) -> None:
-        """Wrap *solver* with optional quadrature *weights*."""
-        super().__init__(solver, weights=weights)
-
 
 def make_wideband_far_field_evaluator(
     sources: np.ndarray, *,

@@ -316,9 +316,9 @@ def _apply_modal_deriv_transpose_3d(
 
 @kernel(non_polyhedral=True)
 def _accum_flip_m_3d_sub(
-    p: _I, dr: _Anm, di: _Anm, acc_r: _Anm, acc_i: _Anm
+    p: _I, dr: _Anm, di: _Anm, acc_r: _Anm, acc_i: _Anm,
 ):
-    """Accumulate ``(dr, di)[n^2+n-m]`` into ``(acc_r, acc_i)[n^2+n+m]``."""
+    """Accumulate ``acc[n, m] += d[n, -m]`` for ``n = 0..p``."""
     for n in range(p + 1):
         base = n * n + n
         for m in range(-n, n + 1):

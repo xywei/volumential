@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -15,20 +14,16 @@ from loopty import (
     DType,
     Fin,
     Ragged,
-    Schedule,
     dims,
     kernel,
     let,
 )
 from loopty.math import cast, cos, exp, sin
 
-from volumential._runtime.native_c_backend import NativeCKernel
 from volumential.fmm._wideband_core import (
-    apply_wideband_c_schedule,
-    build_wideband_schedule,
-    compile_wideband_c_kernel,
     l2l_shift_mul_kernel,
     m2m_shift_accum_kernel,
+    make_wideband_poly_registry,
 )
 
 
@@ -188,10 +183,6 @@ _SPECS_2D: dict[str, tuple[Any, str]] = {
     "l2l_shift_mul": (l2l_shift_mul_2d_kernel, "e"),
     "s_sig_add_indexed": (s_sig_add_indexed_2d_kernel, "b"),
 }
-_WIDEBAND_2D_KERNELS: dict[str, Any] = {k: v[0] for k, v in _SPECS_2D.items()}
-_OUTER_LOOP_NAME: dict[str, str] = {k: v[1] for k, v in _SPECS_2D.items()}
-
-
 def _specialize_wideband_2d_kernel(
     kind: str, dtype_str: str, *, is_real_k: bool = True
 ) -> Any:
@@ -211,16 +202,6 @@ def _specialize_wideband_2d_kernel(
     return kern.specialize(T_c2d=dt)
 
 
-def _apply_wideband_2d_c_schedule(
-    sched: Schedule, kind: str, dtype_str: str, *, parallel: bool
-) -> Schedule:
-    """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
-    split_c = kind != "build_rokhlin_shifts" and np.dtype(dtype_str).kind == "c"
-    return apply_wideband_c_schedule(
-        sched, _OUTER_LOOP_NAME[kind], split_complex=split_c, parallel=parallel
-    )
-
-
 def _eff_2d_dt(kind: str, dtype_str: str) -> tuple[str, bool]:
     """Return effective dtype string and ``split_complex`` flag for 2D kernel."""
     eff = (
@@ -231,31 +212,21 @@ def _eff_2d_dt(kind: str, dtype_str: str) -> tuple[str, bool]:
     return eff, (kind != "build_rokhlin_shifts" and np.dtype(eff).kind == "c")
 
 
-@lru_cache(maxsize=128)
-def wideband_2d_schedule(
-    kind: str, dtype_str: str = "<c16", *, target: str = "c",
-    parallel: bool = True, is_real_k: bool = True,
-) -> Schedule:
-    """Build a checked multi-target :class:`~loopty.Schedule` for 2D wideband FMM."""
-    eff_dt, split_c = _eff_2d_dt(kind, dtype_str)
-    kern = _specialize_wideband_2d_kernel(kind, eff_dt, is_real_k=is_real_k)
-    return build_wideband_schedule(
-        kern, _OUTER_LOOP_NAME[kind], split_complex=split_c,
-        target=target, parallel=parallel,
-    )
-
-
-@lru_cache(maxsize=128)
-def native_c_wideband_2d_kernel(
-    kind: str, dtype_str: str = "<c16", *, parallel: bool = True,
-    is_real_k: bool = True,
-) -> NativeCKernel:
-    """Compile and cache one Native-C 2D wideband Loopty kernel."""
-    eff_dt, split_c = _eff_2d_dt(kind, dtype_str)
-    kern = _specialize_wideband_2d_kernel(kind, eff_dt, is_real_k=is_real_k)
-    return compile_wideband_c_kernel(
-        kern, _OUTER_LOOP_NAME[kind], split_complex=split_c, parallel=parallel
-    )
+(
+    _WIDEBAND_2D_KERNELS,
+    _OUTER_LOOP_NAME,
+    _apply_wideband_2d_c_schedule,
+    wideband_2d_schedule,
+    native_c_wideband_2d_kernel,
+) = make_wideband_poly_registry(
+    _SPECS_2D, _specialize_wideband_2d_kernel, _eff_2d_dt, maxsize=128
+)
+wideband_2d_schedule.__doc__ = (
+    "Build a checked multi-target :class:`~loopty.Schedule` for 2D wideband FMM."
+)
+native_c_wideband_2d_kernel.__doc__ = (
+    "Compile and cache one Native-C 2D wideband Loopty kernel."
+)
 
 
 D4_QUADRANT_MAP: np.ndarray = np.array(

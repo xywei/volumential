@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from volumential.fmm._wideband_core import distinct_grad_buffers
+from volumential.fmm._wideband_core import PeakByteTracker, distinct_grad_buffers
 from volumential.fmm.wideband_helmholtz_3d.specs import (
     _DUMMY_F64,
     _DUMMY_I32,
@@ -67,18 +67,10 @@ def _run_far_field_3d(
 ) -> tuple[float, float, float, float, float, float, float, int]:
     """Execute 100%-Loopty level-streaming upward, M2L, List-3/4, downward, L2P."""
     p2m_s = upward_s = m2l_s = downward_s = l2p_s = list3_s = list4_s = 0.0
-    live_bytes = peak_bytes = 0
+    mem = PeakByteTracker()
+    _add, _sub = mem.add, mem.sub
     rdt, r_str, c_str = solver._rdt, solver._r_str, solver._c_str
     item_c = 2 * rdt.itemsize
-
-    def _add(nb: int) -> None:
-        nonlocal live_bytes, peak_bytes
-        live_bytes += nb
-        peak_bytes = max(peak_bytes, live_bytes)
-
-    def _sub(nb: int) -> None:
-        nonlocal live_bytes
-        live_bytes = max(0, live_bytes - nb)
 
     bundle = lib.stage_bundle
     gb = distinct_grad_buffers(3, pg, rdt, gx_r, gx_i, gy_r, gy_i, gz_r, gz_i)
@@ -355,4 +347,4 @@ def _run_far_field_3d(
         )
         list3_s += time.perf_counter() - tl34
 
-    return p2m_s, upward_s, m2l_s, downward_s, l2p_s, list3_s, list4_s, peak_bytes
+    return p2m_s, upward_s, m2l_s, downward_s, l2p_s, list3_s, list4_s, mem.peak

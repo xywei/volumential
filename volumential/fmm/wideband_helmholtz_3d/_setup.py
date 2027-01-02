@@ -10,7 +10,7 @@ import numpy as np
 
 from volumential.fmm._wideband_core import (
     WidebandHelmholtzBase,
-    build_list1_csr,
+    build_optional_list1_csr,
     cast_contiguous as _cast,
     group_pairs_by_level_csr,
 )
@@ -90,31 +90,24 @@ class _WidebandHelmholtz3DSetupBase(WidebandHelmholtzBase):
                 extra_t.append(l4_t[sm4])
                 extra_s.append(l4_s[sm4])
                 l4_t, l4_s = l4_t[~sm4], l4_s[~sm4]
-        if extra_t:
-            l34_t = np.concatenate(extra_t)
-            l34_s = np.concatenate(extra_s)
-            (
-                self._l34_p2p_tgt_leaves,
-                self._l34_p2p_ptr,
-                self._l34_p2p_src_boxes,
-            ) = build_list1_csr(
-                self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
-                l34_t, l34_s, sort_by_tgt_start=True,
-            )
-        else:
-            self._l34_p2p_tgt_leaves = np.empty(0, dtype=np.int32)
-            self._l34_p2p_ptr = np.zeros(1, dtype=np.int32)
-            self._l34_p2p_src_boxes = np.empty(0, dtype=np.int32)
-
-        if self._cfg.include_near_field:
-            self._l1_tgt_leaves, self._l1_ptr, self._l1_src_boxes = build_list1_csr(
+        (
+            self._l34_p2p_tgt_leaves,
+            self._l34_p2p_ptr,
+            self._l34_p2p_src_boxes,
+        ) = build_optional_list1_csr(
+            bool(extra_t),
+            self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
+            np.concatenate(extra_t) if extra_t else np.empty(0, dtype=np.int32),
+            np.concatenate(extra_s) if extra_t else np.empty(0, dtype=np.int32),
+            sort_by_tgt_start=True,
+        )
+        self._l1_tgt_leaves, self._l1_ptr, self._l1_src_boxes = (
+            build_optional_list1_csr(
+                self._cfg.include_near_field,
                 self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
                 l1_t, l1_s, sort_by_tgt_start=True,
             )
-        else:
-            self._l1_tgt_leaves = np.empty(0, dtype=np.int32)
-            self._l1_ptr = np.zeros(1, dtype=np.int32)
-            self._l1_src_boxes = np.empty(0, dtype=np.int32)
+        )
         self._level_boxes: dict[int, np.ndarray] = {}
         self._box_to_loc = np.full(self._n_boxes, -1, dtype=np.int32)
         self._level_src_leaves: dict[int, tuple[np.ndarray, np.ndarray]] = {}

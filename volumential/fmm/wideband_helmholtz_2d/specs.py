@@ -10,12 +10,15 @@ from typing import Any, Literal
 import numpy as np
 
 from volumential.fmm._wideband_core import (
+    WidebandHelmholtzConfigBase,
     build_adaptive_tree_pair_dict,
+    load_wideband_c_lib,
     make_readonly as _make_readonly,  # noqa: F401
     normalize_dipoles_dim,
     normalize_points_dim,
     rows_view as _rows,  # noqa: F401
     validate_wideband_config,
+    wideband_c_lib_available,
 )
 
 
@@ -26,45 +29,30 @@ PointsLayout2D = Literal["auto", "2xN", "Nx2"]
 _SIG_CHUNK_BYTES: int = 4 * 1024 * 1024
 _MAX_PERSISTENT_WS_BYTES: int = 64 * 1024 * 1024
 _F64_2D: np.dtype[Any] = np.dtype(np.float64)
+_WB2_KERNELS_MOD = "volumential.fmm._wideband_2d_kernels"
 
 
 def _load_c_lib(real_dtype_str: str = "<f8") -> Any | None:
     """Load the compiled 100%-Loopty 2D wideband ``StageBundle`` handle."""
-    try:
-        from volumential.fmm._wideband_2d_kernels import (
-            load_wideband_2d_aot_helpers,
-        )
-    except ImportError:
-        return None
-    return load_wideband_2d_aot_helpers(real_dtype_str)
+    return load_wideband_c_lib(
+        _WB2_KERNELS_MOD, "load_wideband_2d_aot_helpers", real_dtype_str
+    )
 
 
 def wideband_helmholtz_2d_c_available() -> bool:
     """Return ``True`` when the compiled Loopty 2D wideband backend is available."""
-    try:
-        from volumential.fmm._wideband_2d_kernels import (
-            wideband_2d_aot_helpers_available,
-        )
-    except ImportError:
-        return False
-    return wideband_2d_aot_helpers_available()
+    return wideband_c_lib_available(
+        _WB2_KERNELS_MOD, "wideband_2d_aot_helpers_available"
+    )
 
 
 @dataclass(frozen=True)
-class WidebandHelmholtz2DConfig:
+class WidebandHelmholtz2DConfig(WidebandHelmholtzConfigBase):
     """Configuration for :class:`WidebandHelmholtz2DFMM`."""
 
-    k: complex = 1.0
-    tol: float = 1e-6
-    ncrit: int | None = None
     max_level: int = 24
     normalization: Helmholtz2DNormalization = "green"
-    crossover_kh: float | None = None
-    use_native_c: bool = True
-    num_threads: int | None = None
     points_layout: PointsLayout2D = "auto"
-    dtype: np.dtype[Any] | type | str = "complex128"
-    include_near_field: bool = True
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""

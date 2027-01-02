@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from ._eval_kernels import (
     build_rokhlin_tables_7_hat_2d_kernel,
     eval_cyl_exp_to_tgt_2d_kernel,
@@ -10,11 +12,6 @@ from ._eval_kernels import (
     eval_direct_2d_kernel,
     eval_p2p_list1_2d_kernel,
     p2p_pair_add_2d_sub,
-)
-from ._external_c import (
-    _WIDEBAND_2D_EXT_C_SOURCE as _WIDEBAND_2D_EXT_C_SOURCE,
-    EXTERNAL_C_HELPER_RATIONALE,
-    _wideband_2d_ext_func_specs as _wideband_2d_ext_func_specs,
 )
 from ._helpers import (
     _EXT_EXTRA_CFLAGS_2D as _EXT_EXTRA_CFLAGS_2D,
@@ -57,6 +54,16 @@ from ._special_math import (
     hankel_hn_scaled_2d_sub,
     miller_start_order_2d_fn,
 )
+
+
+_WIDEBAND_2D_EXT_C_SOURCE: str = ""
+#: Empty audit rationale map (zero ``"external-c-unverified"`` helpers remain).
+EXTERNAL_C_HELPER_RATIONALE: dict[str, str] = {}
+
+
+def _wideband_2d_ext_func_specs() -> tuple[dict[str, Any], ...]:
+    """Return empty external-C spec tuple (all 2D helpers migrated to Loopty)."""
+    return ()
 
 
 __all__ = [

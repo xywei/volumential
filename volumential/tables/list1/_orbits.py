@@ -550,6 +550,18 @@ def _encode_pair_cases(
     return case_indices[(vec_id_f + 0.5).astype(np.int64)].astype(np.int32)
 
 
+def _compute_pair_mat_and_scale(
+    s_levs: np.ndarray, s_ext: np.ndarray, pair_orbs: np.ndarray, pair_signs: np.ndarray, *,
+    mat_off: int = 0, n_orbits: int, table_root_extent: float, table_starting_level: int,
+    scaling_power: int, per_level_tables: bool, n_tables: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-pair ``(pair_mat_id, pair_scales)`` for canonical or implicit-Bd plans."""
+    tlev = np.clip(s_levs - table_starting_level, 0, n_tables - 1).astype(np.int32) if per_level_tables else np.zeros(int(s_levs.size), dtype=np.int32)
+    mat_id = (int(mat_off) + tlev * int(n_orbits) + pair_orbs.astype(np.int32)).astype(np.int32)
+    scales = pair_signs if scaling_power == 0 else ((s_ext / float(table_root_extent)) ** scaling_power) * pair_signs
+    return mat_id, scales
+
+
 def _build_canon_pair_arrays(
     geom: dict[str, Any], orbit_data: GroupedOrbitMatrices | GroupedOrbitMetadata,
     box_centers: np.ndarray, box_levels: np.ndarray, root_extent: float, table_root_extent: float,
@@ -563,12 +575,13 @@ def _build_canon_pair_arrays(
         box_centers, geom["nonempty_tboxes"][pair_tgt_pos], pair_sbox, s_ext, int(orbit_data.dim),
         orbit_data.encoding_base, orbit_data.encoding_shift, case_encoding_bias, orbit_data.case_indices,
     )
-    pair_tlev = np.clip(s_levs - table_starting_level, 0, orbit_data.n_tables - 1).astype(np.int32) if per_level_tables else np.zeros(geom["n_pairs"], dtype=np.int32)
-    pair_mat_id = (pair_tlev * int(orbit_data.n_orbits) + orbit_data.case_to_orbit[pair_case].astype(np.int32)).astype(np.int32)
-    pair_s_act = geom["box_to_active"][pair_sbox].astype(np.int32)
-    case_sgn = orbit_data.case_sign[pair_case].astype(np.float64)
-    pair_scales = case_sgn if scaling_power == 0 else ((s_ext / float(table_root_extent)) ** scaling_power) * case_sgn
-    return pair_tgt_pos, pair_s_act, pair_mat_id, pair_case, pair_scales
+    pair_mat_id, pair_scales = _compute_pair_mat_and_scale(
+        s_levs, s_ext, orbit_data.case_to_orbit[pair_case], orbit_data.case_sign[pair_case].astype(np.float64),
+        n_orbits=int(orbit_data.n_orbits), table_root_extent=table_root_extent,
+        table_starting_level=table_starting_level, scaling_power=scaling_power,
+        per_level_tables=per_level_tables, n_tables=int(orbit_data.n_tables),
+    )
+    return pair_tgt_pos, geom["box_to_active"][pair_sbox].astype(np.int32), pair_mat_id, pair_case, pair_scales
 
 
 def _compute_log_disp_factor(box_levels: np.ndarray, active_boxes: np.ndarray, root_extent: float, table_root_extent: float) -> np.ndarray | None:
