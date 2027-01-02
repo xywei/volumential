@@ -1,6 +1,6 @@
 # Installation
 
-Core Volumential (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`, `numpy`,
+Core Volumential (`loopty>=0.22.0`, `lanky>=0.19.0`, `modepy>=2026.1`, `numpy`,
 `scipy`) and the optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
 (`mpmath`) extras are 100% PyPI-installable and run pure-CPU out of the box.
 The optional Inducer GPU/OpenCL and symbolic BIE extras (`gpu`, `bie`,
@@ -31,7 +31,7 @@ pip install "volumential[fmmlib]"      # adds pyfmmlib>=2026.1
 pip install "volumential[benchmark]"   # adds mpmath
 ```
 
-Core dependencies (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`,
+Core dependencies (`loopty>=0.22.0`, `lanky>=0.19.0`, `modepy>=2026.1`,
 `numpy`, `scipy`) and the `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
 (`mpmath`) extras resolve directly from PyPI without requiring `git` or an
 OpenCL stack.
@@ -73,7 +73,7 @@ is also the recipe for any environment that produces evidence.
 ## Prerequisites
 
 - Python **3.12** or **3.13** (`requires-python = ">=3.12,<3.14"`, matching
-  `loopty>=0.21.0` and `lanky>=0.18.0`). Python 3.12 is the version CI tests.
+  `loopty>=0.22.0` and `lanky>=0.19.0`). Python 3.12 is the version CI tests.
 - For a pure-PyPI CPU install (`pip install volumential`), no OpenCL runtime
   or `git` checkout is required (a C compiler is used when JIT-compiling native
   Loopty C kernels).
@@ -171,8 +171,8 @@ activating and both `uv sync` and `uv run` do the right thing.
 
 ## Why the optional Inducer extras pin Git commits
 
-`pyproject.toml` keeps both core dependencies (`loopty>=0.21.0`,
-`lanky>=0.18.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
+`pyproject.toml` keeps both core dependencies (`loopty>=0.22.0`,
+`lanky>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
 `[project.optional-dependencies]` free of direct VCS URL references so built
 wheels and sdists upload cleanly to PyPI. The tested commits for the optional
 Inducer GPU/BIE extras (`gpu`, `bie`, `inducer`) are pinned in

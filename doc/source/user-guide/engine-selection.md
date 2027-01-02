@@ -118,9 +118,9 @@ following deterministic rules in order:
    - **Wideband & high frequency ($kH \ge 4.0$)**:
      - For 2D and 3D Helmholtz on CPU, **`wideband_helmholtz_2d`**
        (`WidebandHelmholtz2DFMM`) and **`wideband_helmholtz_3d`**
-       (`WidebandHelmholtz3DFMM`) combine compiled C99+OpenMP sub-wavelength
-       multipole expansions with Rokhlin diagonalized far-field signatures
-       across an automatic FP64-safe crossover.
+       (`WidebandHelmholtz3DFMM`) combine compiled Loopty `StageBundle`
+       sub-wavelength multipole expansions with Rokhlin diagonalized far-field
+       signatures across an automatic FP64-safe crossover.
      - For Helmholtz on GPU and for 3D elastodynamics, routes to
        **`orthonormal_pde_m2l`** (resonance-free 2-shell collocation in the
        orthonormal Legendre PDE basis); for 3D Maxwell, routes to **`dmk`**.

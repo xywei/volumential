@@ -208,7 +208,7 @@ $$
   - W_{\sigma_{\max(\ell_t, \ell_s)}}(\mathbf{x}_t - \mathbf{y}_s).
 $$
 
-At evaluation time, Stage 7 executes a single device-resident Loopy
+At evaluation time, Stage 7 executes a single device-resident Loopty
 canonical-orbit pass accumulating $\tilde{M}^{\mathrm{DMK}} (w f)$ in place.
 The discrete smooth point-sum on List 1 cancels to machine precision even at
 small $q$, reproducing the exact volume-integral discretization of
@@ -261,7 +261,7 @@ boxtrees:
    $G_{\mathrm{local}}(r; \sigma) = (4\pi)^{-d/2}\int_0^{\sigma^2/2} t^{-d/2} e^{-\lambda^2 t - r^2/(4t)}\,dt$
    at $t_{\min}$ into $M$ separable Gaussians whose 1D $q \times q$ box-integral
    matrices precompute in milliseconds and run as $O(M d q^{d+1})$ directional
-   (uniform) or CSR separable (2:1 adaptive) Loopy sweeps.
+   (uniform) or CSR separable (2:1 adaptive) Loopty sweeps.
 3. **Precomputed heat-semigroup asymptotic tail correction**: evaluates the
    short-time self-box tail $t \in (0, t_{\min}]$ analytically via
    $\sum_{n=0}^{N} \gamma_n(t_{\min}, \lambda) (\Delta^n f)$ on device using
@@ -433,7 +433,7 @@ PYOPENCL_CTX=portable:0 VOLUMENTIAL_EXAMPLE_SMOKE=1 uv run python examples/lapla
 Practical trade-offs to keep in mind:
 - **Cold start / high-order 3D setup**: Box-DMK needs **zero** $q^d \times q^d$
   Duffy table build (milliseconds of 1D precomputation even at 3D $q = 6, 8$),
-  and DMK's fixed tensor-product Loopy kernels compile far faster than
+  and DMK's fixed tensor-product Loopty kernels compile far faster than
   high-order symbolic multipole kernels.
 - **Kernel breadth**: DMK + List 1 supports Helmholtz, Yukawa, and Laplace
   volume tables; `DMKBoxTreeSolver` natively supports vector/dyadic Stokes and

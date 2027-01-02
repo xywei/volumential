@@ -3,63 +3,69 @@
 *Enforced by `test/test_architecture_and_loopty.py`. All runtime CPU/GPU
 kernels in Volumential are authored as polymorphic `loopty` `@kernel`
 definitions paired with statically checked Native-C (`StageBundle`) and OpenCL
-`Schedule` builders — with zero raw `loopy`, zero raw inline C99 compiler
-harnesses, and typed `@loopty.foreign` FFI for external libraries.*
+`Schedule` builders — with zero raw `loopy`, zero raw embedded C99 solver
+modules or ad-hoc compiler harnesses, and typed `@loopty.foreign` FFI for
+external libraries.*
 
 ## Six-layer acyclic architecture
 
-Volumential is organized into six strictly acyclic layers (ranks `0` through
-`5`). Every module may import only from strictly lower layers or from its own
-sibling group, and no subpackage may import the root `volumential` package:
+Volumential is organized into six strictly acyclic library layers (ranks `0`
+through `5`, plus the rank-`6` CLI entry point `volumential.__main__`). Every
+module may import only from strictly lower layers or from its own sibling
+group, and no subpackage may import the root `volumential` package:
 
 ```text
-Layer 5  [5A] source           [5B] extensions
-                 \                /
-Layer 4  [4A] fmm              [4B] dmk
-                 \                /
-Layer 3               tables
-                        |
-Layer 2                mesh
-                        |
-Layer 1              kernels
-                        |
-Layer 0  [0A] _runtime         [0B] version
+Layer 5  [5A] solvers        [5B] source        [5C] extensions
+                    \              |              /
+Layer 4              [4A] fmm            [4B] dmk
+                           \              /
+Layer 3                         tables
+                                  |
+Layer 2                          mesh
+                             /          \
+Layer 1              [1A] kernels    [1B] tree
+                             \          /
+Layer 0            [0A] _runtime/_native   [0B] version
 ```
 
 | Layer | Package / module | Sibling group | Responsibility |
 | --- | --- | --- | --- |
-| `0` | `volumential._runtime`, {mod}`volumential.version` | `_runtime`, `version` | OpenCL device/event helpers, generic tensor & particle `loopty` primitives, version constants |
-| `1` | {mod}`volumential.kernels` | `kernels` | Analytic kernel fixtures, symmetry/scaling policies, Gaussian references |
+| `0` | `volumential._runtime`, `volumential._native`, {mod}`volumential.version` | `_runtime`, `version` | Declarative `PrecisionBudget` / `BoxCodePrecisionModel`, OpenCL device/event helpers, Loopty tensor & particle primitives, AOT `StageBundle` cache/CLI, version constants |
+| `1` | {mod}`volumential.kernels`, {mod}`volumential.tree` | `kernels`, `tree` | Canonical kernel & capability registry ({mod}`volumential.kernels.registry`), analytic kernel fixtures, symmetry/scaling policies; pure-CPU 2D/3D tree geometry, adaptive List-1/2/3/4 builders, and sparse {class}`~volumential.tree.occupied.OccupiedBoxTree` |
 | `2` | {mod}`volumential.mesh` | `mesh` | 1D/2D/3D box meshes, 2:1 adaptive {class}`~volumential.mesh.tree.BoxTree`, barycentric & `meshmode` interpolation |
-| `3` | {mod}`volumential.tables` | `tables` | Duffy singular quadrature, hyperoctahedral orbits, windowed RKE assembly, SQLite v5.0 cache, List 1 evaluator |
-| `4` | {mod}`volumential.fmm`, {mod}`volumential.dmk` | `fmm`, `dmk` | Volume FMM wranglers (Sumpy, FMMLib, Flatiron), List 4 & PDE-conforming leaf engines; OpenCL DMK & Box-DMK solvers |
-| `5` | {mod}`volumential.source`, {mod}`volumential.extensions` | `source`, `extensions` | {class}`~volumential.source.VolumePotentialSource` / {mod}`pytential` integration; curved-domain density extension |
+| `3` | {mod}`volumential.tables` | `tables` | Duffy singular quadrature, dimension-reducing identity tables, hyperoctahedral orbits, windowed & unwindowed RKE assembly, SQLite v5.0 cache, List 1 evaluator |
+| `4` | {mod}`volumential.fmm`, {mod}`volumential.dmk` | `fmm`, `dmk` | Unified Loopty M2L (`TaylorM2L` / `ExpM2L`), `FastNativeVolumeFMM`, Wideband Helmholtz, Surface BIE / OMG / Cut-Cell / RCIP, PDE-conforming & folded List 1 engines, Sumpy/FMMLib/Flatiron wranglers; DMK & table-free Box-DMK solvers |
+| `5` | {mod}`volumential.solvers`, {mod}`volumential.source`, {mod}`volumential.extensions` | `solvers`, `source`, `extensions` | Mixed-precision FGMRES & iterative refinement; {class}`~volumential.source.VolumePotentialSource` / {mod}`pytential` integration; curved-domain density extension |
 
-Five CI invariants in `test/test_architecture_and_loopty.py` run without an
-OpenCL device on every pull request:
+CI invariants in `test/test_architecture_and_loopty.py` run without an OpenCL
+device on every pull request:
 
 1. **Strict acyclic layering** (`test_strict_acyclic_layering`): AST-parses
    every `.py` file under `volumential/` and rejects upward or cross-sibling
    imports.
-2. **Zero raw `loopy` across `volumential/`**
-   (`test_zero_raw_loopy_across_volumential`): forbids `import loopy` and
-   `.make_kernel` everywhere in `volumential/` (including Duffy quadrature
-   kernels, which run as checked Loopty `@kernel` definitions).
-3. **Zero raw inline C99 or ad-hoc `ctypes.CDLL` harnesses**
-   (`test_legacy_native_c_allowlist_ratchet`): forbids ad-hoc C99 compiler
-   subprocesses and raw `ctypes.CDLL` glue across `volumential/`; Native-C
-   solver families compile via single-`cc` Loopty `StageBundle` libraries and
-   external shared libraries such as Flatiron `BoxDMK` bind through typed
-   `@loopty.foreign` FFI.
+2. **Zero raw `loopy` and zero private Loopty imports**
+   (`test_zero_raw_loopy_across_volumential`,
+   `test_zero_private_loopty_imports_across_volumential`,
+   `test_zero_raw_reduction_kernel_across_volumential`): forbids `import loopy`,
+   `.make_kernel`, private `loopty._*` imports, and raw reduction boilerplate
+   everywhere in `volumential/`.
+3. **Zero raw embedded C99 solver modules or ad-hoc `ctypes.CDLL` harnesses**
+   (`test_legacy_native_c_allowlist_ratchet`,
+   `test_zero_raw_embedded_c99_solver_modules`): forbids ad-hoc C99 compiler
+   subprocesses, raw `ctypes.CDLL` glue, and raw embedded C99 inside every
+   solver module across `volumential/`; Native-C solver families compile purely
+   from idiomatic Loopty `@kernel` definitions via single-`cc` `StageBundle`
+   libraries, and external shared libraries such as Flatiron `BoxDMK` bind
+   through typed `@loopty.foreign` FFI.
 4. **Permanent `<1,500`-LOC module ceiling**
    (`test_no_monolith_modules_across_volumential`): keeps every Python module
    under `volumential/` strictly below 1,500 lines.
 5. **Complete Loopty obligation discharge**
-   (`test_all_volumential_loopty_kernels_discharged`): verifies with
-   `IslOracle` that every top-level `@kernel` and every CPU/GPU `Schedule`
-   has **zero `REFUTED` facts** and every obligation is `DECIDED`, plus an
-   exhaustiveness check so newly added `@kernel` definitions cannot bypass the
-   gate.
+   (`test_all_volumential_loopty_kernels_discharged` and solver-family
+   discharge suites): verifies with `IslOracle` that every top-level `@kernel`
+   and every CPU/GPU `Schedule` has **zero `REFUTED` facts** and every
+   obligation is `DECIDED`, plus an exhaustiveness check so newly added
+   `@kernel` definitions cannot bypass the gate.
 
 ## How to read a Volumential `@kernel`
 

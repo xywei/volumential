@@ -7,10 +7,10 @@
 
 Volumential (**VOLUME** pote**NTIAL**) evaluates 1D, 2D, and 3D volume
 potentials over uniform and 2:1-balanced adaptive box trees. Core Volumential
-is **PyPI-installable and pure-CPU-first** out of the box (`loopty>=0.21.0`,
-`lanky>=0.18.0`, `modepy>=2026.1`, `numpy`, `scipy`) — compiling statically
+is **PyPI-installable and pure-CPU-first** out of the box (`loopty>=0.22.0`,
+`lanky>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) — compiling statically
 verified Loopty kernels into single-`cc` `StageBundle` shared libraries (zero
-raw inline C99, typed `@loopty.foreign` FFI) with optional OpenCL/GPU and
+raw embedded C99 solvers, typed `@loopty.foreign` FFI) with optional OpenCL/GPU and
 Inducer BIE extras (`[gpu]`, `[bie]`, `[inducer]`, `[fmmlib]`; see
 [installation][docs-install] and [device selection][docs-device]):
 
@@ -27,8 +27,9 @@ Inducer BIE extras (`[gpu]`, `[bie]`, `[inducer]`, `[fmmlib]`; see
     (`volumential.fmm.taylor_m2l`, with register-resident `monomial_exp`
     achieving 162×–185× smaller 3D M2L tables than `sumpy` FFT and universal
     `svd` mode for arbitrary symbolic kernels) alongside 3D spherical-harmonic
-    `ExpM2L` (`volumential.fmm.exp_m2l`), with PDE-conforming List 1 coupling
-    in 2D and 3D (unavailable in 1D) and `fp64` / `fp32` / `fp16_mixed`
+    `ExpM2L` (`volumential.fmm.exp_m2l`, unified on the same Loopty M2L core),
+    with PDE-conforming List 1 coupling in 2D and 3D (unavailable in 1D) and
+    declarative `PrecisionBudget`-backed `fp64` / `fp32` / `fp16_mixed`
     precision tiers (`precision="auto"` selects `fp32` on CPU, never
     software-emulated `fp16`);
   - **Volume FMM (`fpnd`)** with PDE-conforming leaf acceleration
@@ -107,8 +108,8 @@ print("max abs error =", float(actx.to_numpy(actx.np.max(actx.np.abs(u - u_exact
 
 ## Installation
 
-Install core Volumential (pure-CPU out of the box with `loopty>=0.21.0` and
-`lanky>=0.18.0`, no OpenCL stack required) directly from PyPI:
+Install core Volumential (pure-CPU out of the box with `loopty>=0.22.0` and
+`lanky>=0.19.0`, no OpenCL stack required) directly from PyPI:
 
 ```bash
 pip install volumential
@@ -183,16 +184,16 @@ Build locally with `uv sync --extra test --extra doc` and
 
 - `volumential/` — layered library source (strictly acyclic layers, every module `<1,500` LOC, zero raw inline C99 / `loopy`):
   - `tree/` — pure-CPU 2D/3D tree geometry, adaptive quadtree/octree List-1/2/3/4 builders, and sparse `OccupiedBoxTree`
-  - `kernels/` — free-space kernels, Gaussian fixtures, symmetry & scaling rules
+  - `kernels/` — canonical kernel & solver capability registry (`registry.py`), free-space kernels, Gaussian fixtures, symmetry & scaling rules
   - `mesh/` — box meshes, adaptive `BoxTree` (`adapt_boxtree`), barycentric Lagrange & Loopty interpolation
   - `tables/` — target-grouped Duffy, dimension-reducing identity (`max_q_order=24`) & separable windowed RKE builders, ORBIT canonicalization, Loopty List 1 evaluator, SQLite v5.0 cache
   - `fmm/` — volume FMM drivers (`drive_volume_fmm`, `drive_native_fmm`, `drive_native_fmm_batch`), `FastNativeVolumeFMM`, 1D/2D/3D `TaylorM2L`, 3D `ExpM2L`, `UnifiedBoxCode`, Wideband Helmholtz, Octree BIE Multigrid (OMG), Cut-Cell BVP & Local Fit, 2D/3D RCIP, `sumpy` / `pyfmmlib` / Flatiron backends, List 4 upsampling, PDE-conforming engine
   - `dmk/` — boxtree-native OpenCL & Native-C DMK, table-free Box-DMK (`solve_batch`), and optional Flatiron `dmk` / `@loopty.foreign` `BoxDMK` bridges
   - `solvers/` — mixed-precision FGMRES and iterative refinement (`fgmres`, `mixed_precision_fgmres`, `solve_volume_ie_mixed_precision`)
-  - `source.py` — `VolumePotentialSource`, `V`, and `create_array_context`
+  - `source/` — `VolumePotentialSource`, `V`, and `create_array_context`
   - `extensions/` — function extension, 3D curved-body source extension, and regularized mixed 2D derivative helpers
 - `test/` — tiered pytest suite (`pytest`, `--longrun`, `--full-accuracy`)
-- `examples/` — maintained end-to-end scripts (10 `.py`) and tutorials (3 `.ipynb`)
+- `examples/` — maintained end-to-end scripts (11 `.py`) and tutorials (3 `.ipynb`)
 - `doc/` — Sphinx documentation site
 - `DEVELOPMENT.md` — maintainer workflow, dependency pins, and release process
 - `ruff.toml` — single lint configuration

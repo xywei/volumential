@@ -89,7 +89,12 @@ Physical entries at any `source_box_level` and `root_extent` scale exactly by
 $b^2$. In 3D, the smooth remainder radial profile is evaluated through a 1D
 Chebyshev Clenshaw surrogate combined with bidirectional upward/downward
 exponential-integral recurrences, reducing 3D `q=4` assembly from hundreds of
-seconds to a few seconds. The lower half plane is used for the branch of the
+seconds to a few seconds. Outside the Gaussian window ($r^2 > 160\,t_w$, where
+every channel decays below $e^{-40}$), the remainder collapses to $G(r)$ and
+per-target Gauss quadrature orders are selected by an optimized
+Bernstein-ellipse distance rule, preserving wide-window accuracy without
+over-sampling far targets while retaining the full `smooth_quad_order` inside
+the window. The lower half plane is used for the branch of the
 square root, so the assembler's selected root is the outgoing branch at every
 sampled phase of a damped complex frequency, continuous with the $-ik$ endpoint.
 

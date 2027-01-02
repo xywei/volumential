@@ -18,7 +18,10 @@ wavenumber — windowed RKE splits the kernel into:
    reference box $[0, 1]^d$ by batched 1D separable quadrature
    ({mod}`volumential.tables.windowed_rke`) and cached under `<cache_stem>.windowed/`;
 2. a smooth, bounded remainder $R(r)$ integrated on the fly by tensor-product
-   Gauss–Legendre quadrature (using a 1D Chebyshev radial evaluator in 3D); and
+   Gauss–Legendre quadrature (using a 1D Chebyshev radial evaluator in 3D, and
+   selecting per-target Gauss orders via an optimized Bernstein-ellipse
+   distance rule outside the Gaussian window $r^2 > 160\,t_w$ so wide windows
+   keep full accuracy on far targets); and
 3. a single certified linear recombination scaled to the physical box width
    $b = \text{root\_extent} \cdot 2^{-\text{source\_box\_level}}$.
 

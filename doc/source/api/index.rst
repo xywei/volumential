@@ -46,6 +46,14 @@ Module map
 3. Kernels, densities, and extensions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+* :mod:`volumential.kernels.registry` — canonical kernel registry and Uniform
+  Capability Surface (:data:`~volumential.kernels.registry.CANONICAL_KERNELS`,
+  :class:`~volumential.kernels.registry.KernelSpec`,
+  :func:`~volumential.kernels.registry.resolve_kernel`,
+  :class:`~volumential.kernels.registry.SolverCapability`,
+  :exc:`~volumential.kernels.registry.UnsupportedCapabilityError`, and
+  :func:`~volumential.kernels.registry.capability_matrix`) covering the eight
+  canonical free-space PDE families across ``dim in {1, 2, 3}``.
 * :mod:`volumential.kernels.free_space` — built-in 2D/3D free-space kernels
   (Laplace, Helmholtz, Yukawa, Kelvin, Stokes, Biot-Savart, Maxwell, radial basis,
   Constant, Cahn-Hilliard, and fractional Laplacian exterior weights).
@@ -122,7 +130,8 @@ Module map
     :class:`~volumential.fmm.driver.ExpansionWranglerInterface` /
     :class:`~volumential.fmm.driver.WranglerProtocol` contracts.
   * :mod:`volumential.fmm.exp_m2l` — native Loopty 6-directional diagonal
-    exponential M2L engine (:class:`~volumential.fmm.exp_m2l.ExpM2LFarFieldEngine`,
+    exponential M2L engine (unified onto the :mod:`~volumential.fmm.taylor_m2l`
+    M2L core; :class:`~volumential.fmm.exp_m2l.ExpM2LFarFieldEngine`,
     :class:`~volumential.fmm.exp_m2l.ExpM2LPDEConformingEngine`,
     :class:`~volumential.fmm.exp_m2l.ExpM2LConfig`,
     :func:`~volumential.fmm.exp_m2l.make_exp_m2l_solver`) for 3D Laplace and
@@ -140,7 +149,7 @@ Module map
     with batched P2M and GEMM L2P stages.
   * :mod:`volumential.fmm.flatiron` — Flatiron ``fmm2dpy`` / ``fmm3dpy``
     volume-FMM bridge (:class:`~volumential.fmm.flatiron.FlatironFMMVolumeSolver`)
-    using a single fused Loopy canonical-orbit List 1 correction pass, plus a
+    using a single fused Loopty canonical-orbit List 1 correction pass, plus a
     standalone ``finufft`` periodic spectral convolution hook.
   * :mod:`volumential.fmm.point_potential`: 3D Laplace volume potential at
     arbitrary points
@@ -209,7 +218,24 @@ Module map
   * :mod:`volumential.fmm.list1_fold`: folded List 1 products, where mirrored
     neighbour boxes share one matrix product
     (:class:`~volumential.fmm.list1_fold.List1FoldPlan`, for compiled C and
-    OpenCL), and the values of the ``list1_fold`` option.
+    OpenCL), strict ``list1_fold`` validation
+    (:func:`~volumential.fmm.list1_fold.validate_list1_fold`), and in-place
+    parameter-reuse helpers
+    (:meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`,
+    ``GradedDenseFold.combine_packed_tables``, and
+    ``modal_fold_list1_blocks_3d``).
+  * :mod:`volumential.fmm.list1_factored_table`: factored :math:`O(q^4)` 3D
+    List 1 tables
+    (:class:`~volumential.fmm.list1_factored_table.List1FactoredTable`,
+    :meth:`~volumential.fmm.list1_factored_table.List1FactoredTable.dense_block_to_modal`)
+    combining muted-mode removal, PDE-conforming bases, and :math:`B_3` orbit
+    sharing.
+  * :mod:`volumential.fmm.fast_surface_bie`: Loopty-compiled 3D surface BIE
+    operators and two-level spectral preconditioner
+    (:class:`~volumential.fmm.fast_surface_bie.CompiledSurfaceBIEOperator`,
+    including
+    :meth:`~volumential.fmm.fast_surface_bie.CompiledSurfaceBIEOperator.check_constant_dl_identity`
+    for Laplace double-layer row-resolution checks).
   * :mod:`volumential.fmm.near_field_selection`: the near-field methods and what
     each supports (:data:`~volumential.fmm.near_field_selection.NEAR_FIELD_REGISTRY`),
     and the rule behind ``near_field="auto"``
@@ -234,8 +260,8 @@ Module map
       :class:`~volumential.fmm.pde_conforming.engine.BasePDEConformingEngine`,
       :class:`~volumential.fmm.pde_conforming.engine.PDEConformingBoxcodeEngine`,
       and :class:`~volumential.fmm.pde_conforming.engine.FMMLibPDEConformingEngine`.
-  * :mod:`volumential.fmm.wideband_helmholtz_2d` — compiled C99+OpenMP 2D
-    wideband Helmholtz FMM
+  * :mod:`volumential.fmm.wideband_helmholtz_2d` — compiled Loopty
+    ``StageBundle`` 2D wideband Helmholtz FMM
     (:class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DConfig`,
     :class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DFMM`,
     :class:`~volumential.fmm.wideband_helmholtz_2d.WidebandHelmholtz2DResult`,
@@ -243,8 +269,8 @@ Module map
     and :func:`~volumential.fmm.wideband_helmholtz_2d.direct_helmholtz_2d`)
     combining Graf Bessel/Hankel low-frequency expansions with Rokhlin
     diagonalized far-field signatures and Stockham FFT M2M/L2L.
-  * :mod:`volumential.fmm.wideband_helmholtz_3d` — compiled C99+OpenMP 3D
-    wideband Helmholtz FMM
+  * :mod:`volumential.fmm.wideband_helmholtz_3d` — compiled Loopty
+    ``StageBundle`` 3D wideband Helmholtz FMM
     (:class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DConfig`,
     :class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DFMM`,
     :class:`~volumential.fmm.wideband_helmholtz_3d.WidebandHelmholtz3DResult`,
@@ -330,9 +356,12 @@ Module map
 9. Layer-0 runtime utilities
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* ``volumential._runtime`` — private Layer-0 OpenCL device/context/timing
-  helpers (``volumential._runtime.device``) and Loopty tensor/particle
-  primitives (``volumential._runtime.tensor_ops``).
+* ``volumential._runtime`` — private Layer-0 runtime helpers including the
+  declarative ``PrecisionBudget`` / ``BoxCodePrecisionModel`` precision policy
+  (``volumential._runtime.precision``), OpenCL device/context/timing helpers
+  (``volumential._runtime.device``), Loopty ``StageBundle`` and ``SolverCalls``
+  native-C backend (``volumential._runtime.native_c_backend``), and Loopty
+  tensor/particle primitives (``volumential._runtime.tensor_ops``).
 
 Indices
 -------

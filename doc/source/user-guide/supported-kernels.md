@@ -2,7 +2,13 @@
 
 This page consolidates the supported free-space kernels, near-field table
 builders, far-field wranglers, and CI validation tiers so capability boundaries
-are visible in one place.
+are visible in one place. For programmatic inspection of Volumential's Uniform
+Capability Surface across `dim in {1, 2, 3}`, query
+{mod}`volumential.kernels.registry`
+({data}`~volumential.kernels.registry.CANONICAL_KERNELS`,
+{func}`~volumential.kernels.registry.resolve_kernel`,
+{func}`~volumential.kernels.registry.capability_matrix`, and
+{exc}`~volumential.kernels.registry.UnsupportedCapabilityError`).
 
 ## Kernel capability matrix
 
