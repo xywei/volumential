@@ -32,7 +32,6 @@ from pytential.symbolic.compiler import ComputePotential
 from pytential.symbolic.execution import BoundExpression
 from pytential.symbolic.mappers import IdentityMapper
 from pytential.symbolic.primitives import IntG
-from pytools.obj_array import new_1d as obj_array_1d
 from sumpy.kernel import ScalarKernel as Kernel
 
 from volumential._runtime.device import to_device
@@ -318,10 +317,9 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         )
         self._q_points_host = qph = self._quadrature.get_q_points_host()
         self._q_weights_host = self._quadrature.get_q_weights_host()
-        self._q_points_dev = obj_array_1d([
-            cla.to_device(actx.queue, np.ascontiguousarray(qph[:, a]))
-            for a in range(self.ambient_dim)
-        ])
+        self._q_points_dev = _h._upload_coord_obj_array(
+            actx.queue, qph.T, qph.dtype
+        )
         self._q_weights_dev = cla.to_device(
             actx.queue, np.ascontiguousarray(self._q_weights_host)
         )
@@ -528,17 +526,17 @@ class VolumePotentialSource(LayerPotentialSourceBase):
     ) -> Any:
         """Upload a NumPy array as a ``DOFArray`` on ``density_discr``."""
         ctx = self._actx if actx is None else actx
-        if isinstance(arr, np.ndarray) and arr.dtype == object:
-            out = np.empty(arr.shape, dtype=object)
-            for i, c in enumerate(arr.flat):
-                out.flat[i] = self.dof_from_numpy(c, actx=ctx)
-            return out
-        na = np.asarray(arr)
-        self._check_ndofs(na.size)
-        return self._unflatten_flat_dof(
-            ctx, self.density_discr,
-            cla.to_device(ctx.queue, np.ascontiguousarray(na.ravel())),
-        )
+
+        def _one(item: Any) -> Any:
+            na = np.asarray(item)
+            self._check_ndofs(na.size)
+            return self._unflatten_flat_dof(
+                ctx,
+                self.density_discr,
+                cla.to_device(ctx.queue, np.ascontiguousarray(na.ravel())),
+            )
+
+        return _h._map_obj_array(arr, _one)
 
     def to_numpy(
         self, dof: Any, actx: PyOpenCLArrayContext | None = None
@@ -553,6 +551,32 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         if isinstance(dof, np.ndarray):
             return np.asarray(dof).ravel()
         return np.asarray(ctx.to_numpy(flatten(dof, ctx))).ravel()
+
+    def make_wideband_far_field_evaluator(
+        self,
+        k: complex,
+        *,
+        tol: float | None = None,
+        include_near_field: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Build a reusable 2D/3D wideband Helmholtz far-field adapter.
+
+        Lazily delegates to ``make_wideband_far_field_evaluator`` in
+        :mod:`volumential.fmm.wideband_helmholtz_2d` or
+        :mod:`volumential.fmm.wideband_helmholtz_3d`, binding this source's
+        boxtree quadrature nodes and weights directly.
+        """
+        factory = _ev._load_wideband_far_field_factory(self.ambient_dim)
+        eff_tol = self._dmk_eps if tol is None else float(tol)
+        return factory(
+            np.ascontiguousarray(self._q_points_host.T),
+            weights=self._q_weights_host,
+            k=k,
+            tol=eff_tol,
+            include_near_field=include_near_field,
+            **kwargs,
+        )
 
     def evaluate(
         self, kernel: Kernel, density: Any, *,

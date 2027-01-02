@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DMK_EPS = 1e-9
 _FMM_ORDER_BACKENDS = frozenset({"auto", "sumpy", "fmmlib"})
 _DMK_EPS_BACKENDS = frozenset({
-    "dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk", "flatiron_bdmk", "bdmk",
+    "dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk", "flatiron_bdmk",
+    "bdmk", "wideband_helmholtz", "wideband",
 })
 _SUPPORTED_BACKENDS = _FMM_ORDER_BACKENDS | _DMK_EPS_BACKENDS
 _SUMPY_EK = frozenset({"expansion_factory", "list1_extra_kwargs",
@@ -35,14 +36,67 @@ _SUMPY_EK = frozenset({"expansion_factory", "list1_extra_kwargs",
 _PYDMK_EK = frozenset({"eval_path", "gpu_device_id", "reuse_tree", "tree_api",
                        "rescale_to_unit_box", "backend", "backend_scale"})
 _BDMK_EK = frozenset({"lib_path", "backend", "backend_scale", "ipoly"})
+_WIDEBAND_EK = frozenset({
+    "tol", "ncrit", "max_level", "crossover_kh", "use_native_c",
+    "num_threads", "points_layout", "dtype", "include_near_field",
+})
 _BACKEND_EXTRA_KWARGS: dict[str, frozenset[str]] = {
     "auto": _SUMPY_EK, "sumpy": _SUMPY_EK,
     "fmmlib": frozenset({"expansion_factory"}),
     "flatiron": frozenset({"backend", "backend_scale"}), "dmk": frozenset(),
     "box_dmk": frozenset(), "pydmk": _PYDMK_EK, "flatiron_pdmk": _PYDMK_EK,
     "flatiron_bdmk": _BDMK_EK, "bdmk": _BDMK_EK,
+    "wideband_helmholtz": _WIDEBAND_EK, "wideband": _WIDEBAND_EK,
 }
 _AXIS_SUFFIXES = ("Dx", "Dy", "Dz")
+
+
+def _cast_device_array(queue: cl.CommandQueue, arr: cla.Array, dt: np.dtype[Any]):
+    """Return *arr* with dtype *dt*, handling ``bool_`` arrays safely on host."""
+    if np.dtype(arr.dtype) == dt:
+        return arr
+    if np.dtype(arr.dtype) == np.bool_:
+        from volumential._runtime.device import to_host
+
+        return cla.to_device(queue, np.ascontiguousarray(to_host(queue, arr), dt))
+    return arr.astype(dt, queue=queue)
+
+
+def _upload_coord_obj_array(
+    queue: cl.CommandQueue, coords: np.ndarray, dtype: np.dtype[Any] | type
+) -> Any:
+    """Upload a ``(dim, N)`` host coordinate array to a 1D device object array."""
+    from pytools.obj_array import new_1d as obj_array_1d
+
+    return obj_array_1d([
+        cla.to_device(queue, np.ascontiguousarray(coords[a], dtype=dtype))
+        for a in range(int(coords.shape[0]))
+    ])
+
+
+def _map_obj_array(arr: Any, fn: Any) -> Any:
+    """Apply *fn* component-wise to a NumPy object array, or directly to *arr*."""
+    if isinstance(arr, np.ndarray) and arr.dtype == object:
+        out = np.empty(arr.shape, dtype=object)
+        for i, item in enumerate(arr.flat):
+            out.flat[i] = fn(item)
+        return out
+    return fn(arr)
+
+
+def _extract_helmholtz_wavenumber(
+    sargs: Mapping[str, Any], knl: Any, *, err: str = "Helmholtz backend"
+) -> complex:
+    """Extract and validate a nonzero complex wavenumber ``k`` for *knl*."""
+    pname = str(getattr(knl, "helmholtz_k_name", "k"))
+    if pname not in sargs:
+        raise ValueError(f"Missing kernel argument {pname!r} for {err}")
+    k_val = complex(_scalar_kernel_arg_value(sargs[pname]))
+    if not (math.isfinite(k_val.real) and math.isfinite(k_val.imag)) or k_val == 0.0:
+        raise ValueError(
+            f"{err} requires a finite nonzero wavenumber, got {k_val!r}"
+        )
+    return k_val
 
 def _extract_real_kernel_param(sargs, pname: str, err: str,
                                real_desc: str = "real positive") -> float:

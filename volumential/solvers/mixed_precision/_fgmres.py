@@ -258,6 +258,79 @@ def _solve_tri(hm, g, k: int):
             pass
     return np.linalg.lstsq(rm, rhs, rcond=None)[0]
 
+def _resolve_solver_precision_budget(
+    precision_budget: Any | None,
+    b: Any,
+    *,
+    rtol: float,
+    dtype: np.dtype[Any] | type | None = None,
+) -> tuple[np.dtype[Any] | type | None, dict[str, Any] | None]:
+    """Resolve optional precision budget via ``volumential._runtime.precision``."""
+    if precision_budget is None:
+        return dtype, None
+    from volumential._runtime.precision import (
+        BoxCodePrecisionModel,
+        PrecisionPolicy,
+        PrecisionReport,
+        resolve_precision,
+    )
+
+    is_dev = _is_cl_array(b)
+    ref_dt = np.dtype(b.dtype if dtype is None else dtype)
+    is_c = ref_dt.kind == "c"
+    host_vals = None if is_dev else np.asarray(b)
+    extra_meta: dict[str, Any] = {}
+    if isinstance(precision_budget, PrecisionReport):
+        rep = precision_budget
+    elif isinstance(precision_budget, PrecisionPolicy):
+        rep = precision_budget.select(
+            rtol, precision="auto", is_complex=is_c, values=host_vals
+        )
+    elif isinstance(precision_budget, BoxCodePrecisionModel):
+        rep = resolve_precision(
+            "auto", eps=rtol, is_complex=is_c, model=precision_budget,
+            values=host_vals,
+        )
+    elif isinstance(precision_budget, str):
+        rep = resolve_precision(
+            precision_budget, eps=rtol, is_complex=is_c, values=host_vals
+        )
+    elif hasattr(precision_budget, "target_tol") and hasattr(
+        precision_budget, "input_formats"
+    ):
+        # Duck-typed ``loopty.verify.precision.budget.PrecisionBudget``
+        eff_tol = (
+            float(precision_budget.target_tol)
+            if precision_budget.target_tol is not None
+            else float(rtol)
+        )
+        fmts = getattr(precision_budget, "input_formats", None) or {}
+        fmt_vals = {str(v).strip().lower() for v in fmts.values()} if isinstance(
+            fmts, Mapping
+        ) else set()
+        req = next(iter(fmt_vals)) if len(fmt_vals) == 1 else "auto"
+        if req not in ("auto", "fp64", "fp32", "fp16", "fp16_mixed", "mixed"):
+            req = "auto"
+        rep = resolve_precision(
+            req, eps=eff_tol, is_complex=is_c, values=host_vals
+        )
+        extra_meta["loopty_budget"] = True
+        extra_meta["target_tol"] = eff_tol
+    else:
+        raise TypeError(
+            "precision_budget must be None, a precision tier string, "
+            "PrecisionPolicy, PrecisionReport, BoxCodePrecisionModel, or "
+            f"loopty PrecisionBudget; got {type(precision_budget).__name__}"
+        )
+    eff_dt = (
+        dtype
+        if dtype is not None
+        else (rep.work_complex_dtype if is_c else rep.work_real_dtype)
+    )
+    info = {**rep.to_dict(), **extra_meta}
+    return eff_dt, info
+
+
 def fgmres(
     matvec: Callable[[Any], Any] | Any, b: Any, *, x0: Any | None = None,
     M: Callable[[Any], Any] | Any | None = None,  # noqa: N803
@@ -265,18 +338,27 @@ def fgmres(
     restart: int | None = None, dgks_eta: float = 0.7071067811865476,
     callback: Callable[[int, float], None] | None = None, queue: Any | None = None,
     dtype: np.dtype[Any] | type | None = None,
+    precision_budget: Any | None = None,
     inner_precision_label: str | None = None, verify_true_residual: bool = False,
 ) -> Any:
     """Solve :math:`A x = b` via right-preconditioned Flexible GMRES (Saad 1993)."""
     if min(rtol, atol, maxiter) < 0 or (restart is not None and restart < 1):
         raise ValueError("Invalid rtol, atol, maxiter, or restart")
+    eff_dt, pb_info = _resolve_solver_precision_budget(
+        precision_budget, b, rtol=rtol, dtype=dtype
+    )
     a_op, m_op = _as_mv(matvec), None if M is None else _as_mv(M)
     has_ad = m_op is not None and hasattr(M, "apply_step")
-    ops = _VectorOps.from_array(b, queue=queue, dtype=dtype)
-    prec = inner_precision_label or ("none" if m_op is None else "custom")
+    ops = _VectorOps.from_array(b, queue=queue, dtype=eff_dt)
+    prec = inner_precision_label or (
+        pb_info["tier"] if pb_info is not None
+        else ("none" if m_op is None else "custom")
+    )
     outer = _OuterOpTimer(ops, a_op)
     bv, bn, x, r, rn, rel, th, early = outer.prepare(b, x0, rtol, atol, prec)
     if early is not None:
+        if pb_info is not None:
+            early.speedup_breakdown["precision_budget"] = pb_info
         return early
     h_dt = np.complex128 if ops.is_complex else np.float64
     hist, in_c, in_t, iters, rest, conv, nf = [rel], 0, 0.0, 0, 0, False, False
@@ -363,8 +445,9 @@ def fgmres(
         conv = math.isfinite(tr) and (rn <= th)
     in_mv = (int(M.inner_matvecs)
              if (has_ad and M is not None and hasattr(M, "inner_matvecs")) else in_c)
+    extra_pb = {"precision_budget": pb_info} if pb_info is not None else None
     return outer.result(x, conv, prec, rel, hist, inner_mv=in_mv, inner_t=in_t,
-                        iters=iters, restarts=rest, true_rel=tr)
+                        iters=iters, restarts=rest, true_rel=tr, extra=extra_pb)
 
 def _norm_tiers(a_low, a64, prec: str, fb: bool):
     if isinstance(a_low, Mapping):
