@@ -9,6 +9,7 @@ from collections.abc import Callable
 import numpy as np
 from scipy.linalg import lu_solve
 
+from ..recursive_3d_rcip import _loopty_bundle as _lb
 from . import _dd_linalg as _dd, basis as _bs, geometry as _g, operator as _op
 
 
@@ -174,6 +175,34 @@ def _evaluate_panel_potential_and_grad(
             gxo[m] += kx @ wv
             gyo[m] += ky @ wv
 
+    use_lp = pn == "laplace" and not delta_laplace
+    is_dir = kind == "dirichlet"
+
+    def _acc_pts(m, yz, yc_a, yoff, ny, wv, dp_fallback=None):
+        if use_lp and len(yz) > 0:
+            res_lp = _lb.accum_panel_2d_laplace_loopty(
+                za[m], ct[m], ot[m], yz, yc_a, yoff, ny, wv,
+                is_dirichlet=is_dir, compute_grad=compute_gradient,
+            )
+            if res_lp is not None:
+                p_add, gx_add, gy_add = res_lp
+                pot[m] += p_add
+                if gxo is not None and gyo is not None:
+                    assert gx_add is not None and gy_add is not None
+                    gxo[m] += gx_add
+                    gyo[m] += gy_add
+                return
+        dp = (
+            dp_fallback
+            if dp_fallback is not None
+            else np.where(
+                ct[m, None] == yc_a[None, :],
+                ot[m, None] - yoff[None, :],
+                za[m, None] - yz[None, :],
+            )
+        )
+        _acc(m, dp, ny[None, :], wv)
+
     sl_all = slice(None)
     for npo, grp in _g._group_by_panel_order(panels).items():
         gx, gw, _ = _dd._gauss_legendre_rule(npo)
@@ -195,9 +224,10 @@ def _evaluate_panel_potential_and_grad(
             if np.any(af := np.all(fm, axis=0)):
                 fc = np.nonzero(af)[0]
                 ni = (fc[:, None] * npo + np.arange(npo)[None, :]).ravel()
-                _acc(
-                    sl_all, dq[:, fc, :].reshape(nt, len(fc) * npo),
-                    yc.normal[ni][None, :], cvals[ni] * wc[ni],
+                _acc_pts(
+                    sl_all, yc.z[ni], yc.corner[ni], yc.offset[ni], yc.normal[ni],
+                    cvals[ni] * wc[ni],
+                    dp_fallback=dq[:, fc, :].reshape(nt, len(fc) * npo),
                 )
             for col in np.nonzero(~af)[0]:
                 pan, vals = ch[int(col)]
@@ -205,7 +235,10 @@ def _evaluate_panel_potential_and_grad(
                 cp0, bp0 = pan.corner, pan.branch
                 if np.any(far):
                     yf = bp(dom, cp0, bp0, pan.map_r(gx))
-                    _acc(far, _disp(far, yf), yf.normal[None], vals * gw * 0.5 * lp)
+                    _acc_pts(
+                        far, yf.z, yf.corner, yf.offset, yf.normal,
+                        vals * gw * 0.5 * lp,
+                    )
                 stack = [(-1.0, 1.0, np.nonzero(~far)[0])]
                 while stack:
                     ax, bx, ixs = stack.pop()
@@ -219,8 +252,8 @@ def _evaluate_panel_potential_and_grad(
                         xev = 0.5 * (ax + bx) + 0.5 * (bx - ax) * xe
                         yev = bp(dom, cp0, bp0, pan.map_r(xev))
                         wv = (_dd._legendre_interp_matrix(npo, xev) @ vals) * we
-                        _acc(
-                            ixs[ok], _disp(ixs[ok], yev), yev.normal[None],
+                        _acc_pts(
+                            ixs[ok], yev.z, yev.corner, yev.offset, yev.normal,
                             wv * 0.5 * slen,
                         )
                     if np.any(~ok):
@@ -272,15 +305,28 @@ def _far_dirichlet_diff_action(
     for yg, wg, vg in fgrps:
         if not np.any(ds := yg.side != ts):
             continue
-        d0 = np.where(yg.corner == ci, -yg.offset, vj - yg.z)[None, :]
-        sd0, sd = np.where(ds[None], d0, 1.0), np.where(ds[None], d0 + dz, 1.0)
-        dk = np.where(
-            ds[None], np.imag(yg.tangent[None] * dz / (sd * sd0)) / math.pi, 0.0,
+        d0_1d = np.where(yg.corner == ci, -yg.offset, vj - yg.z)
+        res_lp = _lb.eval_far_dirichlet_diff_2d_loopty(
+            xp.offset, d0_1d[ds], yg.tangent[ds], (wg * (vg - b_shift))[ds],
         )
-        out += dk @ (wg * (vg - b_shift))
-        if pde != "laplace":
-            dkp = _delta_dirichlet_kernel_diff(sd0, dz, yg.normal[None], pde, param)
-            out += np.where(ds[None], dkp, 0.0) @ (wg * vg)
+        if res_lp is not None:
+            out += res_lp
+        if res_lp is None or pde != "laplace":
+            d0 = d0_1d[None, :]
+            sd0 = np.where(ds[None], d0, 1.0)
+            sd = np.where(ds[None], d0 + dz, 1.0)
+            if res_lp is None:
+                dk = np.where(
+                    ds[None],
+                    np.imag(yg.tangent[None] * dz / (sd * sd0)) / math.pi,
+                    0.0,
+                )
+                out += dk @ (wg * (vg - b_shift))
+            if pde != "laplace":
+                dkp = _delta_dirichlet_kernel_diff(
+                    sd0, dz, yg.normal[None], pde, param,
+                )
+                out += np.where(ds[None], dkp, 0.0) @ (wg * vg)
     if pde != "laplace" and lopp is not None and b_loc != 0.0:
         yo, wo = lopp[1 - br]
         dkl = _eval_kernel_block(

@@ -9,6 +9,7 @@ import time
 import numpy as np
 
 from . import (
+    _loopty_bundle as _lb,
     corner_2d as _c2,
     edge_geometry as _eg,
     primitives as _pr,
@@ -61,11 +62,16 @@ def _assemble_axi_panel_modes(
             if hp < math.pi - 1e-12:
                 dpo, wpo = _pr.sinh_quad_1d(hp, math.pi, 0.0, hp, 36)
                 rs, zs, nrs, nzs, js = lens.eval_meridian(cap_s, us_n)
-                kv = _dlp_axi_3d(
-                    rt, zt, rs[None, :], zs[None, :], nrs[None, :], nzs[None, :],
-                    dpo[:, None], pde, param,
+                w2 = _lb.eval_dlp_axi_3d_loopty(
+                    rt, zt, rs, zs, nrs, nzs, js, wus, dpo, wpo,
+                    pde, param, scale=2.0,
                 )
-                w2 = 2.0 * kv * js[None, :] * wpo[:, None] * wus[None, :]
+                if w2 is None:
+                    kv = _dlp_axi_3d(
+                        rt, zt, rs[None, :], zs[None, :], nrs[None, :],
+                        nzs[None, :], dpo[:, None], pde, param,
+                    )
+                    w2 = 2.0 * kv * js[None, :] * wpo[:, None] * wus[None, :]
                 k_mat[:, ia, :] += np.cos(modes[:, None] * dpo[None, :]) @ w2
         else:
             u_cl = float(np.clip(uat, ua, ub))
@@ -87,11 +93,15 @@ def _assemble_axi_panel_modes(
             else:
                 uq, wuq, lu = us_n, wus, None
             rs, zs, nrs, nzs, js = lens.eval_meridian(cap_s, uq)
-            kv = _dlp_axi_3d(
-                rt, zt, rs[None, :], zs[None, :], nrs[None, :], nzs[None, :],
-                dp[:, None], pde, param,
+            w2 = _lb.eval_dlp_axi_3d_loopty(
+                rt, zt, rs, zs, nrs, nzs, js, wuq, dp, wp, pde, param, scale=2.0,
             )
-            w2 = 2.0 * kv * js[None, :] * wp[:, None] * wuq[None, :]
+            if w2 is None:
+                kv = _dlp_axi_3d(
+                    rt, zt, rs[None, :], zs[None, :], nrs[None, :], nzs[None, :],
+                    dp[:, None], pde, param,
+                )
+                w2 = 2.0 * kv * js[None, :] * wp[:, None] * wuq[None, :]
             c_m = np.cos(modes[:, None] * dp[None, :]) @ w2
             k_mat[:, ia, :] += c_m if lu is None else (c_m @ lu)
     return k_mat
@@ -287,11 +297,17 @@ def _solve_3d_lens_recursive_rcip(
                 else:
                     uq, wuq, sq = un, wn, lp @ spu
                 rs, zs, nrs, nzs, js = lens.eval_meridian(cap, uq)
-                kv = _dlp_axi_3d(
-                    rt, zt, rs[None, :], zs[None, :], nrs[None, :], nzs[None, :],
-                    dphi[:, None], pde, param,
+                wkv = _lb.eval_dlp_axi_3d_loopty(
+                    rt, zt, rs, zs, nrs, nzs, js, wuq, dphi, wphi,
+                    pde, param, scale=1.0,
                 )
-                val += np.sum(kv * js[None, :] * sq * wphi[:, None] * wuq[None, :])
+                if wkv is None:
+                    kv = _dlp_axi_3d(
+                        rt, zt, rs[None, :], zs[None, :], nrs[None, :],
+                        nzs[None, :], dphi[:, None], pde, param,
+                    )
+                    wkv = kv * js[None, :] * wphi[:, None] * wuq[None, :]
+                val += np.sum(wkv * sq)
         return val
 
     p0, rn = 0.65, lens.radius - near_edge_distance

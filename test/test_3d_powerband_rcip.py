@@ -687,3 +687,30 @@ def test_3d_vertex_power_band_beats_dyadic_rcip_near_vertex(
         assert res_pb.err_interior < 2e-6
         del dom, res_rc, res_pb
         gc.collect()
+
+
+def test_3d_powerband_rcip_matrix_free_parity() -> None:
+    """3D power-band vertex RCIP matches dense solve under matrix_free=True."""
+    cube = r3d.make_recursive_cube_domain(p_coarse=6, near_vertex_distance=1e-4)
+    res_dense = r3d.solve_3d_vertex_recursive_rcip(
+        cube,
+        p_shell=3,
+        n_sub=8,
+        basis="power_band",
+        power_tol=1e-6,
+        power_outer_shells=1,
+        matrix_free=False,
+    )
+    res_mf = r3d.solve_3d_vertex_recursive_rcip(
+        cube,
+        p_shell=3,
+        n_sub=8,
+        basis="power_band",
+        power_tol=1e-6,
+        power_outer_shells=1,
+        matrix_free=True,
+    )
+    assert res_mf.gmres_iters == res_dense.gmres_iters
+    assert abs(res_mf.err_interior - res_dense.err_interior) < 1e-12
+    assert abs(res_mf.err_near_vertex - res_dense.err_near_vertex) < 1e-12
+    gc.collect()

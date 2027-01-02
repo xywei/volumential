@@ -921,3 +921,104 @@ def test_corner_power_band_pde_validation() -> None:
             lambda pts: np.ones(len(pts)),
             options=cpb.CornerOptions(pde="yukawa", param=0.0),
         )
+
+
+def _make_star_polygon_domain(
+    n_tips: int, r_in: float = 0.45, r_out: float = 1.0,
+) -> cpb.PolygonDomain2D:
+    """Construct a CCW multi-corner star polygon with ``2 * n_tips`` corners."""
+    ang = np.linspace(0.0, 2.0 * np.pi, 2 * n_tips, endpoint=False)
+    rad = np.where(np.arange(2 * n_tips) % 2 == 0, r_out, r_in)
+    return cpb.PolygonDomain2D(f"star_{n_tips}", rad * np.exp(1j * ang))
+
+
+@pytest.mark.parametrize(
+    ("geom", "kind", "max_pre_iters"),
+    [
+        ("L", "dirichlet", 18),
+        ("L", "neumann", 22),
+        ("T", "dirichlet", 18),
+        ("H", "dirichlet", 22),
+        ("lens", "dirichlet", 14),
+        ("star_5", "dirichlet", 20),
+        ("star_8", "dirichlet", 25),
+    ],
+)
+def test_corner_block_preconditioner_and_matrix_free_gmres(
+    geom: str, kind: str, max_pre_iters: int,
+) -> None:
+    """Block-diagonal corner preconditioner bounds GMRES iters & keeps <1e-12."""
+    dom = (
+        _make_star_polygon_domain(int(geom.split("_")[1]))
+        if geom.startswith("star_")
+        else cpb.make_benchmark_polygon(geom)
+    )
+    z_src = 2.3 + 1.9j
+
+    def _bdata(pts: cpb.BoundaryPoints2D) -> np.ndarray:
+        return np.real(1.0 / (pts.z - z_src))
+
+    opts = cpb.CornerOptions(kind=kind, power_tol=1e-10)
+    sol_u, info_u = cpb.solve_polygon_laplace_power_band(
+        dom, _bdata, options=opts, precondition=False,
+    )
+    sol_p, info_p = cpb.solve_polygon_laplace_power_band(
+        dom, _bdata, options=opts, precondition=True,
+    )
+    sol_mf, info_mf = cpb.solve_polygon_laplace_power_band(
+        dom, _bdata, options=opts, precondition=True, matrix_free=True,
+    )
+
+    assert info_p["solver"] == "gmres"
+    assert info_mf["solver"] == "gmres"
+    assert info_p["matrix_free"] is False
+    assert info_mf["matrix_free"] is True
+    assert info_p["gmres_iters"] <= max_pre_iters
+    assert info_mf["gmres_iters"] <= max_pre_iters
+    if info_u["solver"] == "gmres":
+        assert info_p["gmres_iters"] < info_u["gmres_iters"]
+    else:
+        # Unpreconditioned GMRES failed to converge on multi-corner star
+        assert geom.startswith("star_")
+
+    zt = (
+        np.array([0.05 + 0.05j])
+        if geom.startswith("star_")
+        else (
+            np.array([0.1 + 0.05j, -0.1 - 0.05j])
+            if geom == "lens"
+            else _interior_points(dom, count=4)
+        )
+    )
+    u_u = sol_u.evaluate_field(zt)
+    u_p = sol_p.evaluate_field(zt)
+    u_mf = sol_mf.evaluate_field(zt)
+    scale = max(float(np.max(np.abs(u_u))), 1.0)
+    assert float(np.max(np.abs(u_p - u_u)) / scale) < 1e-12
+    assert float(np.max(np.abs(u_mf - u_u)) / scale) < 1e-12
+
+
+def test_corner_block_preconditioner_api_and_compressed_mode() -> None:
+    """Direct and compressed-coarse preconditioner APIs expose LinearOperators."""
+    dom = cpb.make_benchmark_polygon("L")
+    opts = cpb.CornerOptions(kind="dirichlet", power_tol=1e-10)
+    pre_d = cpb.build_corner_block_preconditioner(dom, options=opts)
+    op_d = pre_d.as_linear_operator()
+    assert op_d.shape == (pre_d.n_total, pre_d.n_total)
+    v = np.ones(pre_d.n_total, dtype=float)
+    assert np.allclose(op_d @ v, pre_d.apply(v), rtol=1e-14, atol=1e-14)
+
+    linop, pre2, meta = cpb.build_corner_bie_linear_operator(
+        dom, options=opts, preconditioner=pre_d, right_preconditioned=True,
+    )
+    assert pre2 is pre_d
+    assert linop.shape == (meta["n_total"], meta["n_total"])
+    assert np.all(np.isfinite(linop @ v))
+
+    pre_c = cpb.build_corner_block_preconditioner(
+        dom, options=opts, use_compressed_coarse=True,
+    )
+    assert pre_c.mode == "compressed_coarse"
+    op_c = pre_c.as_linear_operator()
+    assert op_c.shape == (pre_c.n_total, pre_c.n_total)
+    assert np.all(np.isfinite(op_c @ np.ones(pre_c.n_total)))

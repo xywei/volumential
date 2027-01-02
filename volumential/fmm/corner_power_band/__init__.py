@@ -15,6 +15,11 @@ from . import (
     operator as _op,
     solver as _so,
 )
+from ._precond import (
+    CornerBlockPreconditioner,
+    build_corner_bie_linear_operator,
+    build_corner_block_preconditioner,
+)
 from .basis import (
     PowerBandCornerBasis,
     PowerBandTable,
@@ -68,9 +73,11 @@ for _mod, _names in (
         globals()[_n] = getattr(_mod, _n)
 
 __all__ = [
-    "BoundaryPoints2D", "CornerBVPSolution", "CornerBlock", "CornerOptions",
+    "BoundaryPoints2D", "CornerBVPSolution", "CornerBlock",
+    "CornerBlockPreconditioner", "CornerOptions",
     "MixedCornerBVPSolution", "PolygonDomain2D", "PowerBandCornerBasis",
     "PowerBandTable", "ShiftedChebyshevSideFit",
+    "build_corner_bie_linear_operator", "build_corner_block_preconditioner",
     "build_dyadic_rcip_corner_operator", "build_power_band_basis",
     "build_power_band_corner_operator", "generate_power_band_table",
     "get_power_band_table", "make_benchmark_polygon",

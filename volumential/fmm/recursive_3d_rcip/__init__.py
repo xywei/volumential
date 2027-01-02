@@ -17,6 +17,11 @@ from . import (
     ridge_chebyshev as _rc,
     vertex_domains as _vd,
 )
+from ._precond import (
+    VertexBlockPreconditioner,
+    build_vertex_bie_linear_operator,
+    build_vertex_block_preconditioner,
+)
 from ._vertex_compress import compute_adaptive_vertex_depth
 from ._vertex_polyhedra import (
     TARGET_DISTANCE_BANDS,
@@ -155,11 +160,13 @@ __all__ = [
     "RecursiveRCIP3DEdgeResult", "RecursiveRCIP3DVertexResult",
     "RecursiveVertexDomain3D", "RedhefferScattering", "RidgeChebyshevRCIPOperator",
     "SmoothCoarsePatch3D", "SphericalLens3D", "VariableDihedralRidge3D",
-    "VertexCluster3D", "VertexConfig", "VertexFace3D", "WedgeRCIPBlock",
+    "VertexBlockPreconditioner", "VertexCluster3D", "VertexConfig",
+    "VertexFace3D", "WedgeRCIPBlock",
     "barycentric_lagrange_batch", "barycentric_lagrange_matrix",
     "benchmark_redheffer_doubling_2d", "build_2d_wedge_rcip_block",
     "build_3d_ridge_chebyshev_rcip_operator", "build_chebyshev_wedge_rcip_table",
     "build_orthogonal_kite_polyhedron_domain", "build_rcip_redheffer_step",
+    "build_vertex_bie_linear_operator", "build_vertex_block_preconditioner",
     "compare_unmatched_vs_matched_skewed_vertex", "composite_polar_sinh_quad",
     "compute_adaptive_vertex_depth", "compute_equivalent_fine_matvecs",
     "compute_localized_window_sparsity", "compute_midpoint_matched_edge_cuts",

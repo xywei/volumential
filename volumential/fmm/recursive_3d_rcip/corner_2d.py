@@ -444,17 +444,20 @@ def solve_2d_corner_recursive_rcip(
             assert comp.a_lap is not None
             nu = min(comp.n_deep, max(0, max_unw - comp.n_outer))
             rad = 0.25 * (2.0 ** (-comp.n_outer))
+            r_bot = _rh.redheffer_apply_level(
+                comp.n_deep - nu, comp.r_base, comp.q_pows,
+            )
+            r_chain = [r_bot]
+            q1 = comp.q_pows[0]
+            for _ in range(nu):
+                r_chain.append(_rh.redheffer_apply(q1, r_chain[-1]))
             for st in range(nu):
-                rm = _rh.redheffer_apply_level(
-                    comp.n_deep - st, comp.r_base, comp.q_pows,
-                )
+                rm = r_chain[nu - st]
                 so = (rm @ tc)[n_sh:]
                 shs.append((2.0 * rad, 4.0 * rad, so))
                 tc = p2 @ tc[:n_sh] - comp.a_lap @ so
                 rad *= 0.5
-            sr = _rh.redheffer_apply_level(
-                comp.n_deep - nu, comp.r_base, comp.q_pows,
-            ) @ tc
+            sr = r_bot @ tc
             shs.extend([(2 * rad, 4 * rad, sr[n_sh:]), (0.0, 2 * rad, sr[:n_sh])])
         else:
             h0 = 2.0 ** (-n_sub)

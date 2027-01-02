@@ -45,6 +45,7 @@ class VertexFace3D:
     flat_geom: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     plane_info: tuple[np.ndarray, np.ndarray] | None = None
     at_origin: Callable[[], VertexFace3D] | None = None
+    bilinear_geom: np.ndarray | None = None
 
 @dataclass(frozen=True)
 class VertexCluster3D:
@@ -128,9 +129,14 @@ def _make_flat_vertex_face(origin, e1, e2, normal, plane_id: int) -> VertexFace3
         pos = ov + ub[..., None] * e1v + vb[..., None] * e2v
         return pos, np.broadcast_to(nv, pos.shape).copy(), np.full(ub.shape, jv)
 
+    geom = np.ascontiguousarray(
+        np.vstack([ov, e1v, e2v, np.zeros(3, float), nv]), dtype=np.float64,
+    )
+    geom.setflags(write=False)
     return VertexFace3D(
         _ev, plane_id, (ov, e1v, e2v, nv), (ov, nv),
         lambda: _make_flat_vertex_face(np.zeros(3), e1v, e2v, nv, plane_id),
+        geom,
     )
 
 def _make_bilinear_flat_face(
@@ -146,9 +152,16 @@ def _make_bilinear_flat_face(
         ub, vb = np.broadcast_arrays(np.asarray(u, float), np.asarray(v, float))
         pos = p00 + ub[..., None] * e1 + vb[..., None] * e2
         pos = pos + (ub * vb)[..., None] * d12
-        j = np.linalg.norm(
-            np.cross(e1 + vb[..., None] * d12, e2 + ub[..., None] * d12), axis=-1,
-        )
+        t1x = e1[0] + vb * d12[0]
+        t1y = e1[1] + vb * d12[1]
+        t1z = e1[2] + vb * d12[2]
+        t2x = e2[0] + ub * d12[0]
+        t2y = e2[1] + ub * d12[1]
+        t2z = e2[2] + ub * d12[2]
+        cx = t1y * t2z - t1z * t2y
+        cy = t1z * t2x - t1x * t2z
+        cz = t1x * t2y - t1y * t2x
+        j = np.sqrt(cx * cx + cy * cy + cz * cz)
         return pos, np.broadcast_to(nv, pos.shape).copy(), j
 
     def _at0():
@@ -158,7 +171,11 @@ def _make_bilinear_flat_face(
         )
 
     fg = (p00, e1, e2, nv) if is_p else None
-    return VertexFace3D(_ev, plane_id, fg, (p00, nv), _at0)
+    geom = np.ascontiguousarray(
+        np.vstack([p00, e1, e2, d12, nv]), dtype=np.float64,
+    )
+    geom.setflags(write=False)
+    return VertexFace3D(_ev, plane_id, fg, (p00, nv), _at0, geom)
 
 def _make_flat_bilinear_face(p00, p10, p01, p11, normal, plane_id: int):
     return _make_bilinear_flat_face(
