@@ -27,6 +27,7 @@ from volumential.fmm.list1_factored_table._types import (
 )
 from volumential.fmm.list1_fold import FoldPattern, List1FoldPlan
 from volumential.tables import orbits as _orb
+from volumential.tables.list1._orbits import _prepare_list1_host_geometry
 
 
 @lru_cache(maxsize=64)
@@ -158,6 +159,12 @@ def modal_fold_list1_blocks_3d(
     )
 
 
+def _key_qtr_vec(key: Any, symmetrize: bool) -> tuple[int, int, int] | None:
+    if symmetrize and isinstance(key, tuple) and len(key) >= 3:
+        return (int(key[-3]), int(key[-2]), int(key[-1]))
+    return None
+
+
 class GradedDenseFold:
     """Exact folded List 1 evaluator for plain dense 3D tables on any 2:1 tree."""
 
@@ -201,20 +208,13 @@ class GradedDenseFold:
                     f"expected {len(self.pattern_keys)} blocks, got {len(mats)}"
                 )
             seq = list(mats)
-        out: list[np.ndarray] = []
-        for key, raw in zip(self.pattern_keys, seq, strict=True):
-            qv = (
-                (int(key[-3]), int(key[-2]), int(key[-1]))
-                if symmetrize and isinstance(key, tuple) and len(key) >= 3
-                else None
+        return tuple(
+            modal_fold_list1_block_3d(
+                raw, self.quad_order, qtr_vec=(qv := _key_qtr_vec(key, symmetrize)),
+                symmetrize=(qv is not None), dtype=self.dtype,
             )
-            out.append(
-                modal_fold_list1_block_3d(
-                    raw, self.quad_order, qtr_vec=qv,
-                    symmetrize=(qv is not None), dtype=self.dtype,
-                )
-            )
-        return tuple(out)
+            for key, raw in zip(self.pattern_keys, seq, strict=True)
+        )
 
     def pack_dense_blocks(
         self,
@@ -287,12 +287,10 @@ class GradedDenseFold:
             key, tbox, sbox, code = grp[:4]
             sc = np.ones(len(tbox)) if len(grp) == 4 else grp[4]
             if key not in mcache:
-                m = np.ascontiguousarray(mats[key], dtype=dt)
-                if symmetrize and isinstance(key, tuple) and len(key) >= 3:
-                    m = symmetrize_list1_block_3d(
-                        m, q, (int(key[-3]), int(key[-2]), int(key[-1]))
-                    )
-                mcache[key] = shell.modal_fold(m).astype(dt, copy=False)
+                qv = _key_qtr_vec(key, symmetrize)
+                mcache[key] = modal_fold_list1_block_3d(
+                    mats[key], q, qtr_vec=qv, symmetrize=(qv is not None), dtype=dt
+                )
             pats.append(FoldPattern(
                 mcache[key], np.asarray(tbox, np.int64), np.asarray(sbox, np.int64),
                 np.asarray(code, np.int64), np.asarray(sc, np.float64),
@@ -329,58 +327,29 @@ class GradedDenseFold:
         dt = np.dtype(
             orbit_data.canonical_matrices.dtype if dtype is None else dtype
         )
-        tboxes = np.asarray(target_boxes, np.int32)
-        starts = np.asarray(neighbor_source_boxes_starts, np.int64)
-        lists = np.asarray(neighbor_source_boxes_lists, np.int32)
-        cnts = np.asarray(box_target_counts, np.int32)
-        if tboxes.size == 0:
-            return cls._empty(q, shell, dt)
-        tc = cnts[tboxes]
-        if np.any((tc != 0) & (tc != n_q)):
-            return None
-        ne = tc == n_q
-        ne_tb = tboxes[ne]
-        n_tb = int(ne_tb.size)
-        if n_tb == 0:
-            return cls._empty(q, shell, dt)
-        if np.all(ne):
-            p_t = np.repeat(np.arange(n_tb, dtype=np.int32), np.diff(starts))
-            p_s = lists
-        else:
-            sp = [
-                (tp, int(starts[i]), int(starts[i + 1]))
-                for tp, i in enumerate(np.flatnonzero(ne))
-            ]
-            t_p = [np.full(b - a, tp, np.int32) for tp, a, b in sp if b > a]
-            s_p = [lists[a:b] for _, a, b in sp if b > a]
-            p_t = np.concatenate(t_p) if t_p else np.empty(0, np.int32)
-            p_s = np.concatenate(s_p) if s_p else np.empty(0, np.int32)
-        if p_s.size:
-            sc = cnts[p_s]
-            if np.any((sc != 0) & (sc != n_q)):
-                return None
-            if not np.all(ks := sc == n_q):
-                p_t, p_s = p_t[ks], p_s[ks]
-        act = np.unique(np.concatenate([ne_tb, p_s]) if p_s.size else ne_tb)
-        n_act = int(act.size)
-        b2a = np.full(len(box_levels), -1, dtype=np.int32)
-        b2a[act] = np.arange(n_act, dtype=np.int32)
-        raw_i = (
-            np.asarray(box_target_starts, np.int64)[act, None]
-            + np.arange(n_q, dtype=np.int64)[None, :]
+        geom = _prepare_list1_host_geometry(
+            n_q=n_q, box_levels=box_levels, box_target_starts=box_target_starts,
+            box_target_counts=box_target_counts,
+            particle_local_ids=particle_local_ids, target_boxes=target_boxes,
+            neighbor_source_boxes_starts=neighbor_source_boxes_starts,
+            neighbor_source_boxes_lists=neighbor_source_boxes_lists,
+            root_extent=root_extent, table_root_extent=table_root_extent,
+            table_starting_level=table_starting_level, scaling_power=scaling_power,
+            per_level_tables=per_level_tables, n_tables=orbit_data.n_tables,
+            potential_kind=1,
         )
-        lids = np.asarray(particle_local_ids, np.int32)[raw_i]
-        if np.array_equal(lids[0], np.arange(n_q, dtype=np.int32)) and np.all(
-            lids == lids[0:1]
-        ):
-            gtbl = np.ascontiguousarray(raw_i, np.int64)
-        else:
-            gtbl = np.empty((n_act, n_q), np.int64)
-            gtbl[np.arange(n_act, dtype=np.int64)[:, None], lids] = raw_i
-        ggl = np.ascontiguousarray(gtbl[:, c2t])
-        gdt = np.int64 if (ggl.size and int(ggl.max()) >= 2**31) else np.int32
-        b_gi = np.ascontiguousarray(ggl, gdt)
-        t_gi = np.ascontiguousarray(ggl[b2a[ne_tb]], gdt)
+        if geom is None:
+            return None
+        if geom["empty"]:
+            return cls._empty(q, shell, dt)
+        ne_tb, n_tb, n_act = (
+            geom["nonempty_tboxes"], geom["n_tboxes"], geom["n_active"],
+        )
+        b2a, p_t, p_s = (
+            geom["box_to_active"], geom["pair_tgt_pos"], geom["pair_sbox"],
+        )
+        b_gi = np.ascontiguousarray(geom["box_gather_idx"][:, c2t])
+        t_gi = np.ascontiguousarray(geom["target_gather_idx"][:, c2t])
         if p_s.size == 0:
             return cls._empty(
                 q, shell, dt, n_sbox=n_act, n_tbox=n_tb, box_idx=b_gi, tgt_idx=t_gi

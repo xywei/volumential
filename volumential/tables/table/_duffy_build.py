@@ -41,18 +41,6 @@ def _c(arr, dt) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=dt)
 
 
-def _import_pyopencl():
-    """Import ``pyopencl`` with an actionable install hint."""
-    try:
-        import pyopencl as cl_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cl_mod
-
-
 def _strip_imag(vals: np.ndarray, dt: np.dtype, producer: str):
     """Strip roundoff imaginary parts for real *dt*, or raise."""
     if not (np.issubdtype(dt, np.floating) and np.iscomplexobj(vals)):
@@ -162,8 +150,7 @@ def _launch_opencl_chunk(queue, sched, ckw: dict[str, Any], is_c: bool):
     """Upload *ckw* to *queue*, launch *sched*, and read back chunk results."""
     from loopty import Rows
 
-    _import_pyopencl()
-    import pyopencl.array as cla
+    _, cla = _h._require_pyopencl()
 
     def _dev(v):
         if isinstance(v, Rows):
@@ -670,7 +657,7 @@ class _DuffyBuildMixin:
         ):
             raise ValueError("queue context does not match cl_ctx")
         if queue is None and cl_ctx is not None and self.integral_knl is not None:
-            queue = _import_pyopencl().CommandQueue(cl_ctx)
+            queue = _h._require_pyopencl()[0].CommandQueue(cl_ctx)
 
         merged = dict(kwargs)
         if kernel_extra_kwargs is not None:

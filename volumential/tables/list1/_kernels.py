@@ -515,15 +515,39 @@ def list1_implicit_b3_csr_batch(
 # {{{ Checked OpenCL schedule builders
 
 
-def _p2d_schedule(k: Any, transform_kind: str, wg_size: int, outer_wg_size: int) -> Schedule:
-    """Shared 2D ``(ti, t)`` OpenCL schedule builder."""
-    return parallel_2d(k, k.ti, k.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True)
+def _make_p2d_sched(kern: Any, default_tf: str = "cpu"):
+    @lru_cache(maxsize=64)
+    def _s(transform_kind: str = default_tf, wg_size: int = 0, outer_wg_size: int = 1) -> Schedule:
+        return parallel_2d(kern, kern.ti, kern.t, transform_kind, wg_size, outer_wg_size, allow_zero_wg=True)
+
+    _s.__doc__ = f"Build a checked OpenCL schedule for ``{kern.term.name}``."
+    return _s
 
 
-def _ti_k_t_batch_schedule(k: Any, transform_kind: str, wg_size: int) -> Schedule:
-    """Shared CPU/GPU OpenCL schedule over ``(ti, k, t)``."""
-    sched = Schedule(k, target="opencl")
-    return sched.split(k.t, max(1, int(wg_size))).on_groups(k.ti, axis=0).on_groups(k.k, axis=1).on_groups(k.t.outer, axis=2).on_items(k.t.inner, axis=0) if transform_kind == "gpu" else sched.on_groups(k.ti)
+def _make_batch_sched(kern: Any):
+    @lru_cache(maxsize=64)
+    def _s(transform_kind: str = "cpu", wg_size: int = 32) -> Schedule:
+        sched = Schedule(kern, target="opencl")
+        return sched.split(kern.t, max(1, int(wg_size))).on_groups(kern.ti, axis=0).on_groups(kern.k, axis=1).on_groups(kern.t.outer, axis=2).on_items(kern.t.inner, axis=0) if transform_kind == "gpu" else sched.on_groups(kern.ti)
+
+    _s.__doc__ = f"Build a checked OpenCL schedule for ``{kern.term.name}``."
+    return _s
+
+
+def _make_implicit_bd_sched(kern: Any, *, batched: bool):
+    if not batched:
+        @lru_cache(maxsize=64)
+        def _s(q_order: int, transform_kind: str = "cpu", wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:
+            del work_dtype
+            return _build_implicit_bd_schedule(kern, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed)
+    else:
+        @lru_cache(maxsize=64)
+        def _s(q_order: int, transform_kind: str = "cpu", tile_k: int = 4, wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:  # type: ignore[misc]
+            del work_dtype
+            return _build_implicit_bd_schedule(kern, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed, tile_k=tile_k)
+
+    _s.__doc__ = f"Build a checked OpenCL schedule for ``{kern.term.name}``."
+    return _s
 
 
 def _build_implicit_bd_schedule(
@@ -553,24 +577,6 @@ def list1_box_disp_mass_schedule() -> Schedule:
 
 
 @lru_cache(maxsize=64)
-def list1_zero_targets_schedule(transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_zero_targets``."""
-    return _p2d_schedule(list1_zero_targets, transform_kind, wg_size, outer_wg_size)
-
-
-@lru_cache(maxsize=64)
-def list1_add_disp_schedule(transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_add_disp``."""
-    return _p2d_schedule(list1_add_disp, transform_kind, wg_size, outer_wg_size)
-
-
-@lru_cache(maxsize=64)
-def list1_add_ext_schedule(transform_kind: str = "cpu", wg_size: int = 0, outer_wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_add_ext``."""
-    return _p2d_schedule(list1_add_ext, transform_kind, wg_size, outer_wg_size)
-
-
-@lru_cache(maxsize=64)
 def list1_canon_csr_cpu_staged_schedule(
     n_q: int, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64,
     res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, *, accumulate: bool = True,
@@ -586,12 +592,6 @@ def list1_canon_csr_cpu_staged_schedule(
 
 
 @lru_cache(maxsize=64)
-def list1_canon_csr_gpu_schedule(transform_kind: str = "gpu", wg_size: int = 0, outer_wg_size: int = 1) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_canon_csr_gpu``."""
-    return _p2d_schedule(list1_canon_csr_gpu, transform_kind, wg_size, outer_wg_size)
-
-
-@lru_cache(maxsize=64)
 def list1_canon_local_gpu_schedule(n_q_cap: int, wg_size: int = 64, work_dtype: np.dtype | type = np.float64, *, accumulate: bool = False) -> Schedule:
     """Build a checked cooperative ``__local`` OpenCL GPU schedule for List 1."""
     nq_cap, wg = int(n_q_cap), int(wg_size)
@@ -604,44 +604,12 @@ def list1_canon_local_gpu_schedule(n_q_cap: int, wg_size: int = 64, work_dtype: 
     return sched.assume(nat_size_handle(k, "n_q") <= nq_cap).set_memory(k.y_loc, "local").contract(k.x_loc, lambda bi, p, s: s, memory="local").on_groups(k.bi).split(k.t0, wg).split(k.ms, wg).split(k.t, wg).split(k.t_out, wg).on_items(k.t0.inner, k.ms.inner, k.t.inner, k.t_out.inner, axis=0)
 
 
-@lru_cache(maxsize=64)
-def list1_implicit_b2_csr_schedule(q_order: int, transform_kind: str = "cpu", wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_implicit_b2_csr``."""
-    del work_dtype
-    return _build_implicit_bd_schedule(list1_implicit_b2_csr, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed)
-
-
-@lru_cache(maxsize=64)
-def list1_implicit_b3_csr_schedule(q_order: int, transform_kind: str = "cpu", wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_implicit_b3_csr``."""
-    del work_dtype
-    return _build_implicit_bd_schedule(list1_implicit_b3_csr, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed)
-
-
-@lru_cache(maxsize=64)
-def list1_zero_targets_batch_schedule(transform_kind: str = "cpu", wg_size: int = 32) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_zero_targets_batch``."""
-    return _ti_k_t_batch_schedule(list1_zero_targets_batch, transform_kind, wg_size)
-
-
 @lru_cache(maxsize=16)
 def list1_box_disp_mass_batch_schedule(transform_kind: str = "cpu", wg_size: int = 32) -> Schedule:
     """Build a checked OpenCL schedule for ``list1_box_disp_mass_batch``."""
     k = list1_box_disp_mass_batch
     sched = Schedule(k, target="opencl")
     return sched.split(k.b, max(1, int(wg_size))).on_groups(k.b.outer, axis=0).on_groups(k.k, axis=1).on_items(k.b.inner, axis=0) if transform_kind == "gpu" else sched.on_groups(k.b)
-
-
-@lru_cache(maxsize=64)
-def list1_add_disp_batch_schedule(transform_kind: str = "cpu", wg_size: int = 32) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_add_disp_batch``."""
-    return _ti_k_t_batch_schedule(list1_add_disp_batch, transform_kind, wg_size)
-
-
-@lru_cache(maxsize=64)
-def list1_add_ext_batch_schedule(transform_kind: str = "cpu", wg_size: int = 32) -> Schedule:
-    """Build a checked OpenCL schedule for ``list1_add_ext_batch``."""
-    return _ti_k_t_batch_schedule(list1_add_ext_batch, transform_kind, wg_size)
 
 
 @lru_cache(maxsize=64)
@@ -656,18 +624,17 @@ def list1_canon_csr_batch_schedule(transform_kind: str = "cpu", tile_k: int = 4,
     return sched.split(k.t, max(1, int(wg_size))).on_groups(k.ti, axis=0).on_groups(k.kg, axis=1).on_groups(k.t.outer, axis=2).on_items(k.t.inner, axis=0) if transform_kind == "gpu" else sched.on_groups(k.ti, axis=0).on_groups(k.kg, axis=1)
 
 
-@lru_cache(maxsize=64)
-def list1_implicit_b2_csr_batch_schedule(q_order: int, transform_kind: str = "cpu", tile_k: int = 4, wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:
-    """Build a checked CPU/GPU OpenCL schedule for ``list1_implicit_b2_csr_batch``."""
-    del work_dtype
-    return _build_implicit_bd_schedule(list1_implicit_b2_csr_batch, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed, tile_k=tile_k)
-
-
-@lru_cache(maxsize=64)
-def list1_implicit_b3_csr_batch_schedule(q_order: int, transform_kind: str = "cpu", tile_k: int = 4, wg_size: int = 32, *, coef_dtype: np.dtype | type = np.float64, mat_dtype: np.dtype | type = np.float64, res_dtype: np.dtype | type = np.float64, work_dtype: np.dtype | type | None = None, accumulate: bool = False, transposed: bool = False) -> Schedule:
-    """Build a checked CPU/GPU OpenCL schedule for ``list1_implicit_b3_csr_batch``."""
-    del work_dtype
-    return _build_implicit_bd_schedule(list1_implicit_b3_csr_batch, q_order, transform_kind, wg_size, coef_dtype, mat_dtype, res_dtype, accumulate, transposed, tile_k=tile_k)
+list1_zero_targets_schedule = _make_p2d_sched(list1_zero_targets, "cpu")
+list1_add_disp_schedule = _make_p2d_sched(list1_add_disp, "cpu")
+list1_add_ext_schedule = _make_p2d_sched(list1_add_ext, "cpu")
+list1_canon_csr_gpu_schedule = _make_p2d_sched(list1_canon_csr_gpu, "gpu")
+list1_implicit_b2_csr_schedule = _make_implicit_bd_sched(list1_implicit_b2_csr, batched=False)
+list1_implicit_b3_csr_schedule = _make_implicit_bd_sched(list1_implicit_b3_csr, batched=False)
+list1_zero_targets_batch_schedule = _make_batch_sched(list1_zero_targets_batch)
+list1_add_disp_batch_schedule = _make_batch_sched(list1_add_disp_batch)
+list1_add_ext_batch_schedule = _make_batch_sched(list1_add_ext_batch)
+list1_implicit_b2_csr_batch_schedule = _make_implicit_bd_sched(list1_implicit_b2_csr_batch, batched=True)
+list1_implicit_b3_csr_batch_schedule = _make_implicit_bd_sched(list1_implicit_b3_csr_batch, batched=True)
 
 
 # }}}

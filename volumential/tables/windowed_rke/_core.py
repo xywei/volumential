@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import tempfile
 import zipfile
 from collections.abc import Callable
@@ -31,6 +32,9 @@ _EXPINT_CF_MAX_ITERATIONS, _REAL_TABLE_IMAG_REL_TOL = 500, 1.0e-12
 _CHANNEL_CACHE_FORMAT_VERSION = 2
 WINDOW_COVERAGE_RELATIVE_TOLERANCE = 1.0e-12
 MAX_AUTOMATIC_WINDOWED_ORDER, AUTOMATIC_WINDOW_THETA = 8, 16.0
+MAX_AUTO_MATCHED_WINDOW_THETA = 512.0
+MAX_AUTO_MATCHED_WINDOW_THETA_3D = 128.0
+_AUTO_WINDOW_THETAS = (16.0, 32.0, 64.0, 128.0, 256.0, 512.0)
 WINDOWED_PROVENANCE_METHOD = "windowed_rke"
 _DERIV_SUFFIX_MAP = {
     "Dx": (0, "target"), "Dy": (1, "target"), "Dz": (2, "target"),
@@ -71,19 +75,6 @@ def _req_int(
         raise ValueError(f"{name} must be an integer in range, got {value!r}")
     return ival
 
-
-def _require_integer(name: str, value: Any, *, minimum: int = 0) -> int:
-    return _req_int(name, value, minimum=minimum)
-
-
-def _require_dimension(dim: Any) -> int:
-    return _req_int("dim", dim, 2, 3)
-
-
-def _require_dim_q_order(dim: Any, q_order: Any) -> tuple[int, int]:
-    return _require_dimension(dim), _req_int("q_order", q_order, 1)
-
-
 def _req_pos(name: str, value: Any) -> float:
     if isinstance(value, (bool, np.bool_)) or not (
         np.isfinite(f := float(value)) and f > 0.0
@@ -91,20 +82,14 @@ def _req_pos(name: str, value: Any) -> float:
         raise ValueError(f"{name} must be finite positive, got {value!r}")
     return f
 
-
-_require_finite_positive = _req_pos
-
-
 def _box_extent(root_extent: float, source_box_level: int) -> float:
     return _req_pos("box_extent", float(root_extent) * 0.5**source_box_level)
-
 
 def _req_zeta(zeta: complex) -> complex:
     z = complex(zeta)
     if not (np.isfinite(z.real) and np.isfinite(z.imag)) or z == 0.0:
         raise ValueError("zeta must be finite and nonzero")
     return z
-
 
 def _req_deriv(
     dim: int, ax: Any = None, kind: Any = None
@@ -129,19 +114,17 @@ def _basis_l1_norms(table_or_q: Any, extent: float | None = None) -> np.ndarray:
         bw = barycentric_lagrange_weights(xi)
         gx, gw = np.polynomial.legendre.leggauss(max(16, 2 * q))
         cuts = np.concatenate(([0.0], xi, [h]))
-        hf = 0.5 * np.diff(cuts)[:, None]
-        md = 0.5 * (cuts[:-1] + cuts[1:])[:, None]
+        hf, md = 0.5 * np.diff(cuts)[:, None], 0.5 * (cuts[:-1] + cuts[1:])[:, None]
         pts, wts = (md + hf * gx[None, :]).ravel(), (hf * gw[None, :]).ravel()
         n1 = np.abs(evaluate_lagrange_basis_1d_all(xi, pts, weights=bw)) @ wts
-    if extent is not None:
-        return n1
-    return reduce(np.multiply.outer, [n1] * int(table_or_q.dim)).ravel()
+    return n1 if extent is not None else reduce(
+        np.multiply.outer, [n1] * int(table_or_q.dim)
+    ).ravel()
 
 
 def _generalized_exponential_integral_cf(order: float, x: np.ndarray) -> np.ndarray:
     order, x, tiny = float(order), np.asarray(x, dtype=np.float64), 1.0e-300
-    b = x + order
-    c, d = np.full_like(x, 1.0 / tiny), 1.0 / b
+    b, c, d = x + order, np.full_like(x, 1.0 / tiny), 1.0 / (x + order)
     val = d.copy()
     for it in range(1, _EXPINT_CF_MAX_ITERATIONS + 1):
         num, b = -it * (it + order - 1.0), b + 2.0
@@ -196,8 +179,7 @@ def windowed_channel_profile(
 ) -> _RadialProfile:
     """Radial profile ``chi_m(r)`` of the physical windowed channel."""
     dim, m = _req_int("dim", dim, 2, 3), _req_int("m", m, 0)
-    tw = _req_pos("window_scale", window_scale)
-    fac = tw**m
+    tw, fac = _req_pos("window_scale", window_scale), float(window_scale) ** m
 
     def profile(r: Any) -> Any:
         ra = np.asarray(r, dtype=np.float64)
@@ -215,8 +197,7 @@ def _selected_decay_root(zeta: complex) -> np.complex128:
 def _windowed_coefficients(scaled_zeta: complex, p_star: int) -> np.ndarray:
     coeffs, val = np.empty(p_star, dtype=np.complex128), np.complex128(1.0)
     for m in range(p_star):
-        coeffs[m] = val
-        val = val * (-complex(scaled_zeta)) / (m + 1)
+        coeffs[m], val = val, val * (-complex(scaled_zeta)) / (m + 1)
     return coeffs
 
 
@@ -253,7 +234,7 @@ def _small_x_deriv_series(
     def _done(d: np.ndarray, a: np.ndarray) -> bool:
         return float(np.max(np.abs(d))) <= 1e-17 * max(1.0, float(np.max(np.abs(a))))
 
-    def _sum_3d_pow(term: np.ndarray, ar2_s: np.ndarray, n0: int) -> np.ndarray:
+    def _sum_3d(term: np.ndarray, ar2_s: np.ndarray, n0: int) -> np.ndarray:
         sub = np.zeros(term.shape, dtype=np.complex128)
         for k in range(n_s):
             n = n0 + 2 * k
@@ -288,12 +269,11 @@ def _small_x_deriv_series(
         pf, sh = 1.0 / (8.0 * np.pi * tw), 1.0
     else:
         ar2 = (decay * ra) ** 2
-        odd0 = np.full(ra.shape, -(decay**3) / 6.0, np.complex128)
-        acc += _sum_3d_pow(odd0, ar2, 3)
+        acc += _sum_3d(np.full(ra.shape, -(decay**3) / 6.0, np.complex128), ar2, 3)
         if np.any(nz):
             n0 = 2 * p_star
-            even0 = (decay**n0) * (ra[nz] ** (n0 - 3)) / prod(range(2, n0 + 1))
-            acc[nz] += _sum_3d_pow(even0, ar2[nz], n0)
+            e0 = (decay**n0) * (ra[nz] ** (n0 - 3)) / prod(range(2, n0 + 1))
+            acc[nz] += _sum_3d(e0, ar2[nz], n0)
         pf, sh = 1.0 / (16.0 * np.pi * np.sqrt(np.pi) * (tw**1.5)), 1.5
     m_a, xj = np.arange(p_star, dtype=np.float64), np.ones(ra.shape)
     for j in range(n_s):
@@ -351,11 +331,8 @@ def _make_remainder(
 
 
 def windowed_remainder_profile(
-    dim: int,
-    zeta: complex,
-    kernel_radial: _RadialProfile,
-    window_scale: float,
-    p_star: int,
+    dim: int, zeta: complex, kernel_radial: _RadialProfile,
+    window_scale: float, p_star: int,
 ) -> _RadialProfile:
     """Radial profile of smooth windowed remainder ``R(r)`` with limit at 0."""
     return _make_remainder(
@@ -364,11 +341,8 @@ def windowed_remainder_profile(
 
 
 def windowed_deriv_remainder_profile(
-    dim: int,
-    zeta: complex,
-    kernel_deriv_radial: _RadialProfile,
-    window_scale: float,
-    p_star: int,
+    dim: int, zeta: complex, kernel_deriv_radial: _RadialProfile,
+    window_scale: float, p_star: int,
 ) -> _RadialProfile:
     """Radial factor ``S(r) = R'(r) / r`` of the smooth remainder derivative."""
     return _make_remainder(
@@ -414,17 +388,12 @@ def _radial_kernel(dim: int, kind: str, p: float | complex, deriv: bool):
 def _real_parameter_unit_kernel(
     dim: int, kernel_type: str, theta: float
 ) -> tuple[complex, Any, _RadialProfile]:
-    if kernel_type == "Yukawa":
+    if kernel_type in ("Yukawa", "Helmholtz"):
+        yuk = kernel_type == "Yukawa"
         return (
-            complex(theta * theta),
-            np.float64,
-            _radial_kernel(dim, "Yukawa", theta, False),
-        )
-    if kernel_type == "Helmholtz":
-        return (
-            complex(-(theta * theta)),
-            np.complex128,
-            _radial_kernel(dim, "Helmholtz", theta, False),
+            complex(theta * theta if yuk else -(theta * theta)),
+            np.float64 if yuk else np.complex128,
+            _radial_kernel(dim, kernel_type, theta, False),
         )
     raise ValueError(f"Unsupported kernel_type {kernel_type!r}")
 
@@ -443,17 +412,22 @@ def damped_kernel_deriv_radial(dim: int, zeta: complex) -> _RadialProfile:
     )
 
 
+def _lagrange_diff_matrix(nodes: np.ndarray, bary: np.ndarray) -> np.ndarray:
+    q = len(nodes)
+    if q <= 1:
+        return np.zeros((q, q), dtype=np.float64)
+    diffs = nodes[:, None] - nodes[None, :]
+    np.fill_diagonal(diffs, 1.0)
+    dmat = bary[None, :] / (bary[:, None] * diffs)
+    np.fill_diagonal(dmat, 0.0)
+    np.fill_diagonal(dmat, -dmat.sum(axis=1))
+    return dmat
+
 @lru_cache(maxsize=32)
 def _unit_gauss(q: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     nodes = 0.5 * (1.0 + np.polynomial.legendre.leggauss(q)[0])
-    if q == 1:
-        return nodes, np.ones(1), np.zeros((1, 1), dtype=np.float64)
-    w, diffs = barycentric_lagrange_weights(nodes), nodes[:, None] - nodes[None, :]
-    np.fill_diagonal(diffs, 1.0)
-    dmat = w[None, :] / (w[:, None] * diffs)
-    np.fill_diagonal(dmat, 0.0)
-    np.fill_diagonal(dmat, -dmat.sum(axis=1))
-    return nodes, w, dmat
+    w = barycentric_lagrange_weights(nodes) if q > 1 else np.ones(1)
+    return nodes, w, _lagrange_diff_matrix(nodes, w)
 
 
 def _gauss_cardinals_quad(nodes, bw, target, v, bounds, *, deriv: bool = False):
@@ -511,7 +485,7 @@ def _gauss_cardinals(nodes, target, v, bounds, bw):
             mom[j] = m + 2.0 * (j - 1) * (v * v) * mom[j - 2] if j > 1 else m
     mon = np.array([
         (Polynomial.fromroots(oth - t) if (oth := np.delete(nodes, i)).size
-         else Polynomial([1.0])).coef / prod(nodes[i] - oth)
+         else Polynomial([1.0])).coef / float(prod(nodes[i] - oth))
         for i in range(q)
     ])
     return mon @ mom
@@ -555,8 +529,7 @@ def _heat_s_grid(distances, theta, order):
     half = 0.5 * np.diff(cuts)[:, None]
     return (
         (cuts[:-1, None] + half * (1.0 + gl)).ravel(),
-        (half * gw).ravel(),
-        order * (len(cuts) - 1),
+        (half * gw).ravel(), order * (len(cuts) - 1),
     )
 
 
@@ -567,9 +540,7 @@ def _sep_setup(dim, q_order, h_in, theta_in, p_star, q_ord, d_ax, d_kind):
     if not (np.isfinite(h) and h > 0.0 and np.isfinite(theta) and theta > 0.0):
         raise ValueError("require finite positive source_box_extent, window_theta")
     if not np.isfinite(h / theta) or h / theta > 1.0e150:
-        raise ValueError(
-            "source_box_extent / window_theta is too large for window scale t_w"
-        )
+        raise ValueError("source_box_extent / window_theta overflows window scale")
     d_axis, dk = _req_deriv(dim, d_ax, d_kind)
     sc = (h / theta) ** 2 * (1.0 if dim == 2 else 1.0 / sqrt(np.pi))
     if d_axis is not None:
@@ -742,9 +713,6 @@ def _build_or_load_channel_family(
         return base, ids, sd
     keys = list(groups)
     tgts = np.asarray([base.find_target_point(t, c) for c, t in keys], dtype=float)
-    import sys
-
-    dk = None if d_axis is None else "target"
     pkg = sys.modules.get("volumential.tables.windowed_rke")
     batch_fn = getattr(
         pkg, "separable_windowed_channel_family_batch",
@@ -753,7 +721,7 @@ def _build_or_load_channel_family(
     batch = batch_fn(
         tgts, dim=dim, q_order=q, source_box_extent=float(base.source_box_extent),
         window_theta=w_th, p_star=p_s, quadrature_order=h_ord,
-        deriv_axis=d_axis, deriv_kind=dk,
+        deriv_axis=d_axis, deriv_kind=None if d_axis is None else "target",
     )
     modes = np.asarray(base._get_all_mode_axes(), dtype=np.int64)
     ch = np.empty((p_s, len(ids)), dtype=np.float64)
@@ -831,15 +799,13 @@ def _build_radial_ppoly(
 
 
 def _opt_bernstein_t(decay_exp: float, th_abs: float) -> float:
-    """Return ``t = log(rho)`` minimizing ``(decay_exp + 0.5*th*sinh(t))/t``."""
     if th_abs <= 0.0:
         return float("inf")
     rhs = 2.0 * decay_exp / th_abs
     t = (3.0 * rhs) ** (1.0 / 3.0) if rhs < 2.0 else float(np.arcsinh(rhs))
     for _ in range(12):
         sh = float(np.sinh(t))
-        df = t * sh
-        if df == 0.0:
+        if (df := t * sh) == 0.0:
             break
         dt = (t * float(np.cosh(t)) - sh - rhs) / df
         t = max(1.0e-12, t - dt)
@@ -852,7 +818,6 @@ def _far_target_quad_orders(
     tgts: np.ndarray, h: float, q: int, n_nodes: int,
     w_scale: float | None, th_abs: float, is_deriv: bool,
 ) -> np.ndarray:
-    """Return per-target Gauss orders accounting for box distance and ``t_w``."""
     orders = np.full(len(tgts), n_nodes, dtype=np.int64)
     if w_scale is None or len(tgts) == 0:
         return orders
@@ -863,22 +828,21 @@ def _far_target_quad_orders(
     u = tgts / h
     da = np.abs(u - np.clip(u, 0.0, 1.0))
     d2_u = np.sum(da * da, axis=1)
-    # Only outside the Gaussian window (r^2 > 160 * t_w, where psi_m < e^-40)
-    # does R(r) collapse to G(r) and allow distance-based order reduction.
     far = (d2_u * (h * h)) > 160.0 * w_scale
     if not np.any(far):
         return orders
     uf, daf, d2f = u[far], da[far], d2_u[far, None]
-    d_perp = np.sqrt(np.maximum(d2f - daf * daf, 0.0))
-    xi, eta = 2.0 * uf - 1.0, 2.0 * d_perp
+    xi, eta = 2.0 * uf - 1.0, 2.0 * np.sqrt(np.maximum(d2f - daf * daf, 0.0))
     a_ell = 0.5 * (np.hypot(xi - 1.0, eta) + np.hypot(xi + 1.0, eta))
     rho = np.min(a_ell + np.sqrt(np.maximum(a_ell * a_ell - 1.0, 0.0)), axis=1)
     t_max = np.log(np.maximum(rho, 1.0 + 1.0e-15))
     decay_exp = 48.0 if is_deriv else 44.0
     t_use = np.minimum(t_max, _opt_bernstein_t(decay_exp, th_abs))
     osc = 0.5 * th_abs * np.sinh(t_use) if th_abs > 0.0 else 0.0
-    n_req = np.ceil(0.5 * (q - 1 + (decay_exp + osc) / t_use)).astype(np.int64)
-    n_req = np.clip(n_req, n_min, n_nodes)
+    n_req = np.clip(
+        np.ceil(0.5 * (q - 1 + (decay_exp + osc) / t_use)).astype(np.int64),
+        n_min, n_nodes,
+    )
     buckets = np.empty_like(n_req)
     for idx, nv in enumerate(n_req.tolist()):
         if nv <= n_min:
@@ -894,26 +858,26 @@ def _far_target_quad_orders(
     return orders
 
 
-def _smooth_remainder_vals(
-    tbl: NearFieldInteractionTable, ids: np.ndarray, rem_rad: _RadialProfile,
-    n_nodes: int, w_scale: float | None = None, th_abs: float = 0.0,
-    d_axis: int | None = None, d_sign: float = 1.0,
-    *,
+def _smooth_remainder_entry_values(
+    table: NearFieldInteractionTable, entry_ids: np.ndarray,
+    remainder_radial: _RadialProfile, n_nodes: int, *,
+    window_scale: float | None = None, theta_abs: float = 0.0,
     gauss_rule: Callable[[int], tuple[np.ndarray, np.ndarray]] = (
         np.polynomial.legendre.leggauss
     ),
-    interpolate: bool = True,
+    interpolate: bool = True, deriv_axis: int | None = None,
+    deriv_sign: float = 1.0,
 ) -> np.ndarray:
-    dim, q, h = int(tbl.dim), int(tbl.quad_order), float(tbl.source_box_extent)
-    if ids.size == 0:
+    dim, q, h = int(table.dim), int(table.quad_order), float(table.source_box_extent)
+    if entry_ids.size == 0:
         return np.zeros(0, dtype=np.complex128)
-    _, groups = _entry_groups(tbl, ids)
-    m_ax = np.asarray(tbl._get_all_mode_axes(), dtype=np.int64)
+    _, groups = _entry_groups(table, entry_ids)
+    m_ax = np.asarray(table._get_all_mode_axes(), dtype=np.int64)
     keys = list(groups.keys())
-    tgts = np.asarray([tbl.find_target_point(t, c) for c, t in keys], dtype=float)
-    xi = np.asarray([p[dim - 1] for p in tbl.q_points[:q]]) if q > 1 else None
+    tgts = np.asarray([table.find_target_point(t, c) for c, t in keys], dtype=float)
+    xi = np.asarray([p[dim - 1] for p in table.q_points[:q]]) if q > 1 else None
     bw0 = barycentric_lagrange_weights(xi) if xi is not None else None
-    vals = np.zeros(len(ids), dtype=np.complex128)
+    vals = np.zeros(len(entry_ids), dtype=np.complex128)
 
     def _run(b_idx: np.ndarray, bn: int, efn: _RadialProfile) -> None:
         if b_idx.size == 0:
@@ -928,8 +892,7 @@ def _smooth_remainder_vals(
         bwt = np.ascontiguousarray(bw.T)
         grids = np.meshgrid(*([ax_n] * dim), indexing="ij")
         step = (
-            max(1, min(64, 524_288 // max(1, bn * bn)))
-            if dim == 2
+            max(1, min(64, 524_288 // max(1, bn * bn))) if dim == 2
             else max(1, min(16, 2_000_000 // max(1, bn**3)))
         )
         for lo in range(0, len(b_idx), step):
@@ -939,8 +902,8 @@ def _smooth_remainder_vals(
             for ax in range(dim):
                 df = grids[ax][None, ...] - tb[:, ax].reshape((bc,) + (1,) * dim)
                 r2 += df * df
-                if d_axis is not None and ax == d_axis:
-                    disp = (-d_sign) * df
+                if deriv_axis is not None and ax == deriv_axis:
+                    disp = (-deriv_sign) * df
             rv = np.asarray(efn(np.sqrt(r2)))
             rv = rv * disp if disp is not None else rv
             if dim == 2:
@@ -954,68 +917,36 @@ def _smooth_remainder_vals(
                 vals[pos] = mt[li][tuple(m_ax[sm].T)]
 
     orders = _far_target_quad_orders(
-        tgts, h, q, n_nodes, w_scale, th_abs, d_axis is not None
+        tgts, h, q, n_nodes, window_scale, theta_abs, deriv_axis is not None
     )
-    efn: _RadialProfile = rem_rad
+    efn: _RadialProfile = remainder_radial
     if interpolate and dim == 3 and int(np.sum(orders**3)) > 200_000:
         ax_hi = 0.5 * h * (gauss_rule(int(np.max(orders)))[0] + 1.0)
         md = np.min(np.abs(tgts[:, :, None] - ax_hi[None, None, :]), axis=2)
         xd = np.maximum(np.abs(tgts), np.abs(tgts - h))
-        r_min, r_max = (
-            float(np.min(np.linalg.norm(md, axis=1))),
-            float(np.max(np.linalg.norm(xd, axis=1))),
-        )
+        r_min = float(np.min(np.linalg.norm(md, axis=1)))
+        r_max = float(np.max(np.linalg.norm(xd, axis=1)))
         efn = _build_radial_ppoly(
-            rem_rad, r_min, r_max, 14.0 * sqrt(w_scale) if w_scale else 0.5 * r_max
+            remainder_radial, r_min, r_max,
+            14.0 * sqrt(window_scale) if window_scale else 0.5 * r_max,
         )
     for bn in np.unique(orders).tolist():
         _run(np.flatnonzero(orders == bn), int(bn), efn)
     return vals
 
 
-def _smooth_remainder_entry_values(
-    table: NearFieldInteractionTable,
-    entry_ids: np.ndarray,
-    remainder_radial: _RadialProfile,
-    n_nodes: int,
-    *,
-    window_scale: float | None = None,
-    theta_abs: float = 0.0,
-    gauss_rule: Callable[[int], tuple[np.ndarray, np.ndarray]] = (
-        np.polynomial.legendre.leggauss
-    ),
-    interpolate: bool = True,
-    deriv_axis: int | None = None,
-    deriv_sign: float = 1.0,
-) -> np.ndarray:
-    return _smooth_remainder_vals(
-        table, entry_ids, remainder_radial, n_nodes, window_scale, theta_abs,
-        deriv_axis, deriv_sign, gauss_rule=gauss_rule, interpolate=interpolate,
-    )
-
-
 def _finalize_assembled_table(
-    base: NearFieldInteractionTable,
-    entry_ids: np.ndarray,
-    values: np.ndarray,
-    result_dtype: Any,
-    *,
-    source_box_extent: float | None = None,
-    source_box_level: int = 0,
-    preserve_symmetry_kernel: bool = False,
+    base: NearFieldInteractionTable, entry_ids: np.ndarray, values: np.ndarray,
+    result_dtype: Any, *, source_box_extent: float | None = None,
+    source_box_level: int = 0, preserve_symmetry_kernel: bool = False,
 ) -> NearFieldInteractionTable:
-    ext = (
-        float(base.source_box_extent)
-        if source_box_extent is None
-        else float(source_box_extent)
+    ext = float(
+        base.source_box_extent if source_box_extent is None else source_box_extent
     )
     res = NearFieldInteractionTable(
-        dim=int(base.dim),
-        quad_order=int(base.quad_order),
-        dtype=result_dtype,
+        dim=int(base.dim), quad_order=int(base.quad_order), dtype=result_dtype,
         sumpy_kernel=base.integral_knl if preserve_symmetry_kernel else None,
-        derive_kernel_func=False,
-        source_box_extent=ext,
+        derive_kernel_func=False, source_box_extent=ext,
         precomputed_q_points=base.q_points * (ext / float(base.source_box_extent)),
         progress_bar=False,
     )
@@ -1026,18 +957,56 @@ def _finalize_assembled_table(
     return res
 
 
+def _window_theta_cap(
+    window_theta: float | str, *, dim: int | None = None
+) -> tuple[bool, float]:
+    if isinstance(window_theta, str):
+        if window_theta != "auto":
+            raise ValueError(
+                f"window_theta must be positive or 'auto', got {window_theta!r}"
+            )
+        return True, (
+            MAX_AUTO_MATCHED_WINDOW_THETA_3D
+            if dim == 3
+            else MAX_AUTO_MATCHED_WINDOW_THETA
+        )
+    return False, _req_pos("window_theta", window_theta)
+
+
+def resolve_window_theta(
+    theta: float, window_theta: float | str = AUTOMATIC_WINDOW_THETA,
+    *, dim: int | None = None,
+) -> float:
+    """Resolve numeric or ``"auto"`` *window_theta* covering *theta*."""
+    th = float(theta)
+    if not np.isfinite(th) or th < 0.0:
+        raise ValueError(f"theta must be finite non-negative, got {theta!r}")
+    is_auto, cap = _window_theta_cap(window_theta, dim=dim)
+    if is_auto:
+        for cand in _AUTO_WINDOW_THETAS:
+            if cand > cap:
+                break
+            if th <= cand * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
+                return cand
+        raise RKEWindowCoverageError(
+            f"theta={th:g} exceeds max auto window_theta={cap:g}"
+        )
+    if th > cap * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
+        raise RKEWindowCoverageError(f"theta={th:g} exceeds window_theta={cap:g}")
+    return cap
+
+
 def _assemble_unit(
-    cache_path: str | Path, dim: int, q: int, z_u: complex,
-    rad: _RadialProfile, phys_z: complex | None, r_dt: Any, lvl: int,
-    root_ext: float, w_th: float, p_s: int, sq_in: int | None, mc: float,
-    force: bool, h_ord: int, da: int | None, dk: str | None,
+    cache_path: str | Path, dim: int, q: int, z_u: complex, rad: _RadialProfile,
+    phys_z: complex | None, r_dt: Any, lvl: int, root_ext: float,
+    w_th_in: float | str, p_s: int, sq_in: int | None, mc: float, force: bool,
+    h_ord: int, da: int | None, dk: str | None,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
-    p_s, mc = _req_int("p_star", p_s, 1), _req_pos("max_condition", mc)
-    w_th, z_u = _req_pos("window_theta", w_th), _req_zeta(z_u)
+    p_s = _req_int("p_star", p_s, 1)
+    mc, z_u = _req_pos("max_condition", mc), _req_zeta(z_u)
     ext = _req_pos("box_extent", float(root_ext) * 0.5**lvl)
     th_a = float(np.sqrt(abs(z_u)))
-    if th_a > w_th * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
-        raise RKEWindowCoverageError(f"|zeta|**0.5*b={th_a:g} > {w_th:g}")
+    w_th = resolve_window_theta(th_a, w_th_in, dim=dim)
     sq = (
         max(16, 2 * q, int(np.ceil(th_a / 2)) + 16, int(np.ceil(1.25 * w_th)) + 8)
         if sq_in is None else _req_int("smooth_quad_order", sq_in, 1)
@@ -1051,7 +1020,10 @@ def _assemble_unit(
     coeffs = _windowed_coefficients(z_u * tw_u, p_s)
     ds = 1.0 if dk != "source" else -1.0
     rem_r = _make_remainder(dim, z_u, rad, tw_u, p_s, deriv=da is not None)
-    rem_v = _smooth_remainder_vals(ub, ids, rem_r, sq, tw_u, th_a, da, ds)
+    rem_v = _smooth_remainder_entry_values(
+        ub, ids, rem_r, sq, window_scale=tw_u, theta_abs=th_a,
+        deriv_axis=da, deriv_sign=ds,
+    )
     sc, area_sc = pref * coeffs, ext * ext
     esc = ext if da is not None else area_sc
     peaks = [
@@ -1069,7 +1041,7 @@ def _assemble_unit(
         raise RKEWindowConditioningError(f"ill-conditioned ({cond:.3e} > {mc:.1e})")
     m_im = float(np.max(np.abs(vals.imag))) if vals.size else 0.0
     if np.dtype(r_dt) == np.dtype(np.float64):
-        ref = max(float(np.max(np.abs(vals.real))), 1.0e-300)
+        ref = max(float(np.max(np.abs(vals.real))), 1e-300)
         if m_im > _REAL_TABLE_IMAG_REL_TOL * ref:
             raise RuntimeError(f"real table has imaginary part ({m_im:g})")
         vals = np.ascontiguousarray(vals.real)
@@ -1096,7 +1068,7 @@ def _assemble_unit(
 def assemble_windowed_parameterized_table(
     cache_path: str | Path, dim: int, kernel_type: str, q_order: int,
     parameter: float, *, source_box_level: int = 0, root_extent: float = 2.0,
-    window_theta: float = 16.0, p_star: int = 6,
+    window_theta: float | str = 16.0, p_star: int = 6,
     smooth_quad_order: int | None = None, max_condition: float = 1.0e6,
     force_channel_recompute: bool = False, heat_order: int = 16,
     deriv_axis: int | None = None, deriv_kind: str | None = None,
@@ -1115,11 +1087,9 @@ def assemble_windowed_parameterized_table(
     if fam not in ("Yukawa", "Helmholtz"):
         raise NotImplementedError("windowed RKE supports Helmholtz and Yukawa")
     lvl = _req_int("source_box_level", source_box_level, 0)
-    w_th = _req_pos("window_theta", window_theta)
     param = _req_pos("parameter", parameter)
     th = param * _req_pos("box_extent", float(root_extent) * 0.5**lvl)
-    if th > w_th * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
-        raise RKEWindowCoverageError(f"theta={th:g} exceeds window_theta={w_th:g}")
+    w_th = resolve_window_theta(th, window_theta, dim=dim)
     sgn = 1.0 if fam == "Yukawa" else -1.0
     try:
         pz = complex(sgn * param * param)
@@ -1141,7 +1111,7 @@ def assemble_windowed_parameterized_table(
 def assemble_windowed_damped_table(
     cache_path: str | Path, dim: int, q_order: int, zeta: complex, *,
     source_box_level: int = 0, root_extent: float = 2.0,
-    window_theta: float = 16.0, p_star: int = 6,
+    window_theta: float | str = 16.0, p_star: int = 6,
     smooth_quad_order: int | None = None, max_condition: float = 1.0e6,
     force_channel_recompute: bool = False, heat_order: int = 16,
     deriv_axis: int | None = None, deriv_kind: str | None = None,
@@ -1151,10 +1121,10 @@ def assemble_windowed_damped_table(
     da, dk = _req_deriv(dim, deriv_axis, deriv_kind)
     lvl, zc = _req_int("source_box_level", source_box_level, 0), _req_zeta(zeta)
     zu = zc * (_req_pos("box_extent", float(root_extent) * 0.5**lvl) ** 2)
-    rad = _radial_kernel(dim, "Damped", zu, da is not None)
     tbl, cert = _assemble_unit(
-        cache_path, dim, q_order, zu, rad, zc, np.complex128, lvl, root_extent,
-        window_theta, p_star, smooth_quad_order, max_condition,
+        cache_path, dim, q_order, zu,
+        _radial_kernel(dim, "Damped", zu, da is not None), zc, np.complex128,
+        lvl, root_extent, window_theta, p_star, smooth_quad_order, max_condition,
         force_channel_recompute, heat_order, da, dk,
     )
     cert.update(
@@ -1189,8 +1159,7 @@ class WindowedTable:
     @property
     def cache_name(self) -> str:
         """Cache ``kernel_type``, e.g. ``"Yukawa-Dx[lam=2.0]"``."""
-        tag = self.derivative_tag
-        pfx = f"{self.family}-{tag}" if tag else self.family
+        pfx = f"{self.family}-{t}" if (t := self.derivative_tag) else self.family
         return f"{pfx}[{self.parameter_name}={self.parameter!r}]"
 
     @property
@@ -1216,7 +1185,10 @@ class WindowedTable:
         """Return ``float64`` for Yukawa or ``complex128`` for Helmholtz."""
         return np.float64 if self.family == "Yukawa" else np.complex128
 
-    def limit_exceeded(self, q_order: int, box_extent: float) -> str | None:
+    def limit_exceeded(
+        self, q_order: int, box_extent: float, *,
+        window_theta: float | str = AUTOMATIC_WINDOW_THETA,
+    ) -> str | None:
         """Reason the automatic builder refuses this table, or *None*."""
         nm = "wavenumber k" if self.family == "Helmholtz" else "screening lam"
         val, th = complex(self.parameter), abs(self.parameter) * float(box_extent)
@@ -1231,10 +1203,11 @@ class WindowedTable:
             return f"the {nm} = {self.parameter!r} is not positive"
         if q_order > MAX_AUTOMATIC_WINDOWED_ORDER:
             return f"the order {q_order} is above {MAX_AUTOMATIC_WINDOWED_ORDER}"
-        if th > AUTOMATIC_WINDOW_THETA * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
+        cap = _window_theta_cap(window_theta, dim=self.dim)[1]
+        if th > cap * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
             return (
                 f"|{self.parameter_name}| times the box width is {th:g}, "
-                f"above {AUTOMATIC_WINDOW_THETA:g}"
+                f"above {cap:g}"
             )
         if th * th < np.finfo(np.float64).tiny:
             return f"the {nm} = {self.parameter!r} is too small for float64"
@@ -1292,8 +1265,7 @@ def find_windowed_table(kernel: Any, parameter: Any = None) -> WindowedTable | N
 
 
 def assemble_windowed_table(
-    cache_path: str | Path, spec: WindowedTable,
-    q_order: int, **options: Any,
+    cache_path: str | Path, spec: WindowedTable, q_order: int, **options: Any,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Assemble *spec*'s table: damped route for complex wavenumber, else real."""
     d_opts = (
@@ -1325,6 +1297,7 @@ def assemble_windowed_table(
 def build_windowed_table(
     cache_path: str | Path, spec: WindowedTable, q_order: int, *,
     kernel: Any = None, source_box_level: int = 0, root_extent: float = 1.0,
+    window_theta: float | str = AUTOMATIC_WINDOW_THETA,
     force_channel_recompute: bool = False,
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     """Build the table the manager's automatic builder caches for *spec*."""
@@ -1335,7 +1308,7 @@ def build_windowed_table(
 
     asm, cert = assemble_windowed_table(
         cache_path, spec, q_order, source_box_level=source_box_level,
-        root_extent=root_extent, window_theta=AUTOMATIC_WINDOW_THETA,
+        root_extent=root_extent, window_theta=window_theta,
         force_channel_recompute=force_channel_recompute,
     )
     tbl = NearFieldInteractionTable(
@@ -1378,13 +1351,15 @@ def build_windowed_table(
 
 __all__ = [
     "AUTOMATIC_WINDOW_THETA", "MAX_AUTOMATIC_WINDOWED_ORDER",
-    "WINDOWED_PROVENANCE_METHOD", "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
-    "RKEAssemblyError", "RKEWindowConditioningError", "RKEWindowCoverageError",
-    "WindowedTable", "assemble_windowed_damped_table",
-    "assemble_windowed_parameterized_table", "assemble_windowed_table",
-    "build_windowed_table", "damped_kernel_deriv_radial", "damped_kernel_radial",
-    "find_windowed_table", "get_windowed_channel_table", "kernel_parameter_name",
-    "scalar_kernel_parameter", "separable_windowed_channel_entries",
-    "separable_windowed_channel_family_batch", "windowed_channel_profile",
-    "windowed_deriv_remainder_profile", "windowed_remainder_profile",
+    "MAX_AUTO_MATCHED_WINDOW_THETA", "MAX_AUTO_MATCHED_WINDOW_THETA_3D",
+    "WINDOWED_PROVENANCE_METHOD",
+    "WINDOW_COVERAGE_RELATIVE_TOLERANCE", "RKEAssemblyError",
+    "RKEWindowConditioningError", "RKEWindowCoverageError", "WindowedTable",
+    "assemble_windowed_damped_table", "assemble_windowed_parameterized_table",
+    "assemble_windowed_table", "build_windowed_table", "damped_kernel_deriv_radial",
+    "damped_kernel_radial", "find_windowed_table", "get_windowed_channel_table",
+    "kernel_parameter_name", "resolve_window_theta", "scalar_kernel_parameter",
+    "separable_windowed_channel_entries", "separable_windowed_channel_family_batch",
+    "windowed_channel_profile", "windowed_deriv_remainder_profile",
+    "windowed_remainder_profile",
 ]

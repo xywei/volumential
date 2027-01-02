@@ -646,16 +646,11 @@ class List1FoldPlan:
         allocator: Any = None, wait_for: Any = None,
     ) -> Any:
         """Run on an OpenCL *queue* and return the final event."""
-        try:
-            import pyopencl as _cl  # noqa: F401
-        except ImportError as exc:
-            raise ImportError(
-                "Install volumential[gpu] for OpenCL support "
-                "(optional dependency 'pyopencl' is not installed)."
-            ) from exc
-
         from volumential._runtime.device import resolve_transform_kind
         from volumential.fmm._list1_fold_exec import OpenCLRunner
+        from volumential.tables.table._helpers import _require_pyopencl
+
+        _require_pyopencl()
 
         self._check_shapes(src, out)
         kind, wg = resolve_transform_kind(queue, transform)

@@ -14,6 +14,7 @@ from loopty.math import where
 from volumential._runtime import schedule as _sched
 from volumential.tables import orbits as _orbits
 from volumential.tables.orbits import OrbitStructure
+from volumential.tables.table._helpers import _require_pyopencl
 
 
 if TYPE_CHECKING:
@@ -33,17 +34,6 @@ _A3 = Arr[Fin[n_c], Fin[n_p], Fin[n_dim], I64]
 _AG = Arr[Fin[n_g], Fin[n_dim], I64]
 _B2 = Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], T_val]
 _B3 = Arr[Fin[n_boxes], Fin[q_ord], Fin[q_ord], Fin[q_ord], T_val]
-
-
-def _require_pyopencl_array() -> Any:
-    try:
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cla_mod
 
 
 def _code(s: Any, t: Any, st: Any, o: Any, q: Any) -> Any:
@@ -357,7 +347,7 @@ def orbit_kernel_tables(structure: OrbitStructure) -> OrbitKernelTables:
 
 
 def _to_dev(queue: cl.CommandQueue, ary: Any, dtype: Any = I64) -> Any:
-    cla = _require_pyopencl_array()
+    _, cla = _require_pyopencl()
     if isinstance(ary, cla.Array):
         return ary
     return cla.to_device(
@@ -371,7 +361,7 @@ def fold_on_queue(
     tables: OrbitKernelTables | None = None, transform_kind: str = "cpu",
 ) -> tuple[pyopencl.array.Array, pyopencl.array.Array, pyopencl.array.Array | None]:
     """Fold entries of *case_ids* over *n_window* pairs from *pair_start*."""
-    cla = _require_pyopencl_array()
+    _, cla = _require_pyopencl()
     n_pairs, start = int(structure.n_pairs), int(pair_start)
     window = n_pairs - start if n_window is None else int(n_window)
     if start < 0 or window < 0 or start + window > n_pairs:
@@ -422,7 +412,7 @@ def unfold_on_queue(
     vals = np.ascontiguousarray(values)
     if np.issubdtype(vals.dtype, np.complexfloating):
         raise TypeError("the device unfold takes real values; use the host copy")
-    cla, stored = _require_pyopencl_array(), np.ascontiguousarray(stored_ids, I64)
+    cla, stored = _require_pyopencl()[1], np.ascontiguousarray(stored_ids, I64)
     if np.any(stored[1:] <= stored[:-1]):
         raise ValueError("stored orbit IDs must be strictly ascending")
     if not np.array_equal(_orbits.canonicalize_entries(structure, stored)[0], stored):  # noqa: E501
@@ -472,7 +462,7 @@ def apply_bd_box_modes_on_queue(
     """Apply 1-byte :math:`B_d` ``b_codes`` to a batch of box tensors on *queue*."""
     if (d := int(dim)) not in (2, 3):
         raise ValueError(f"requires dim 2 or 3, got {dim!r}")
-    cla, x_dev = _require_pyopencl_array(), _to_dev(queue, x_boxes, dtype=None)
+    cla, x_dev = _require_pyopencl()[1], _to_dev(queue, x_boxes, dtype=None)
     orig, n_b = x_dev.shape, int(x_dev.shape[0])
     if len(orig) == 2:
         if (q_val := round(int(orig[1]) ** (1.0 / d))) ** d != int(orig[1]):

@@ -362,3 +362,16 @@ def _kernel_repr_cached(knl) -> str:
 def _orbit_cache_key_vecs(case_vecs) -> tuple[tuple[int, ...], ...]:
     """Convert ``interaction_case_vecs`` to a hashable nested integer tuple."""
     return tuple(tuple(int(c) for c in vec) for vec in case_vecs)
+
+
+def _require_pyopencl():
+    """Lazily import ``(pyopencl, pyopencl.array)`` with an install hint."""
+    try:
+        import pyopencl as cl_mod
+        import pyopencl.array as cla_mod
+    except ImportError as exc:
+        raise ImportError(
+            "Install volumential[gpu] for OpenCL support "
+            "(optional dependency 'pyopencl' is not installed)."
+        ) from exc
+    return cl_mod, cla_mod

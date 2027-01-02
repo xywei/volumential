@@ -20,24 +20,12 @@ from volumential.tables.table import (
     CovariantDerivativeTableSet,
     NearFieldInteractionTable,
 )
+from volumential.tables.table._helpers import _require_pyopencl
 
 
 if TYPE_CHECKING:
     import pyopencl as cl
     import pyopencl.array
-
-
-def _require_pyopencl() -> tuple[Any, Any]:
-    """Lazily import ``pyopencl`` and ``pyopencl.array`` for OpenCL List 1 execution."""
-    try:
-        import pyopencl as cl_mod
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cl_mod, cla_mod
 
 
 @dataclass(frozen=True)

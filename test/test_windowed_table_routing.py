@@ -595,6 +595,64 @@ def test_a_request_beyond_the_window_is_built_by_duffy_with_a_warning(
         assert recomputed
 
 
+@pytest.mark.parametrize(
+    ("theta", "expected_window"),
+    [(24.0, 32.0), (32.0, 32.0), (64.0, 64.0), (128.0, 128.0)],
+)
+def test_high_theta_auto_window_routing_in_manager(
+    tmp_path, theta, expected_window
+):
+    """Manager routes theta>16 to matched power-of-two windowed RKE when auto."""
+    with _manager(
+        tmp_path / f"auto_{int(theta)}.sqlite", window_theta="auto"
+    ) as mgr:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            tbl, recomputed = mgr.get_table(2, "Yukawa", 3, lam=theta)
+        assert recomputed
+        assert tbl.build_method == EXTERNAL_TABLE_BUILD_METHOD
+        assert tbl.provenance_method == "windowed_rke"
+        assert tbl.provenance_window_theta == expected_window
+        # Second fetch hits cache cleanly
+        loaded, recomputed2 = mgr.get_table(2, "Yukawa", 3, lam=theta)
+        assert not recomputed2
+        assert loaded.provenance_window_theta == expected_window
+        np.testing.assert_array_equal(
+            loaded.get_reduced_table_data()[1], tbl.get_reduced_table_data()[1]
+        )
+
+    # Per-request opt-in works on a default manager without affecting default refusal
+    with _manager(tmp_path / f"req_{int(theta)}.sqlite") as mgr:
+        req = TableRequest.from_args(2, "Yukawa", 3)
+        assert mgr._windowed_request(req, "auto", {"lam": theta})[0] is None
+        tbl, recomputed = mgr.get_table(
+            2, "Yukawa", 3, lam=theta, window_theta="auto"
+        )
+        assert recomputed
+        assert tbl.provenance_method == "windowed_rke"
+        assert tbl.provenance_window_theta == expected_window
+        # Above 512 still refuses cleanly in 2D, and above 128 in 3D
+        win_hi, why_hi = mgr._windowed_request(
+            req, "auto", {"lam": 600.0, "window_theta": "auto"}
+        )
+        assert win_hi is None and "above 512" in why_hi
+        req3 = TableRequest.from_args(3, "Yukawa", 3)
+        win_3d_hi, why_3d_hi = mgr._windowed_request(
+            req3, "auto", {"lam": 200.0, "window_theta": "auto"}
+        )
+        assert win_3d_hi is None and "above 128" in why_3d_hi
+
+
+def test_per_request_window_theta_preserves_identity_routing(tmp_path):
+    """Per-request window_theta='auto' is benign for identity-routed kernels."""
+    with _manager(tmp_path / "laplace_auto_wt.sqlite") as mgr:
+        tbl, recomputed = mgr.get_table(2, "Laplace", 3, window_theta="auto")
+        assert recomputed
+        assert tbl.build_method == EXTERNAL_TABLE_BUILD_METHOD
+        assert getattr(tbl, "provenance_method", None) != "windowed_rke"
+
+
+
 # }}}
 
 

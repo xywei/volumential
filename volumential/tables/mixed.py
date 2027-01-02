@@ -429,14 +429,10 @@ def _mixed_table(
         gradient_table.q_points, expected, rtol=0, atol=tol_g
     ) or not np.all((nodes > 0) & (nodes < extent)):
         raise ValueError("expected an interior tensor grid in Cartesian order")
+    from volumential.tables.windowed_rke._core import _lagrange_diff_matrix
+
     bary = barycentric_lagrange_weights(nodes) if q > 1 else np.ones(1)
-    deriv = np.zeros((q, q), dtype=np.float64)
-    if q > 1:
-        diffs = nodes[:, None] - nodes[None, :]
-        np.fill_diagonal(diffs, 1.0)
-        deriv = bary[None, :] / (bary[:, None] * diffs)
-        np.fill_diagonal(deriv, 0.0)
-        np.fill_diagonal(deriv, -deriv.sum(axis=1))
+    deriv = _lagrange_diff_matrix(nodes, bary)
     ids = np.asarray(table._get_invariant_entry_ids(), dtype=np.int64)
     n_q, n_pairs = int(table.n_q_points), int(table.n_pairs)
     cases, rem = np.divmod(ids, n_pairs)

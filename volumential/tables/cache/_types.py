@@ -19,10 +19,13 @@ _TABLE_BUILD_METHOD = "DuffyRadial"
 _ACCEPTED_BUILD_METHODS = (_TABLE_BUILD_METHOD, EXTERNAL_TABLE_BUILD_METHOD)
 _VALID_BUILDERS = ("auto", "identity", "duffy")
 _IDENTITY_BENIGN_TABLE_KWARGS = frozenset(
-    {"progress_bar", "queue", "cl_ctx", "verbose"}
+    {"progress_bar", "queue", "cl_ctx", "verbose", "window_theta"}
 )
 _IDENTITY_AUTO_REQUEST_KWARGS = frozenset(
-    {"dtype", "identity_config", "sumpy_knl", "kernel_extra_kwargs"}
+    {
+        "dtype", "identity_config", "sumpy_knl", "kernel_extra_kwargs",
+        "window_theta",
+    }
 )
 _IDENTITY_CAST_DTYPES = (np.float32, np.complex64)
 TABLE_CACHE_SCHEMA_VERSION, PAYLOAD_CHUNK_BYTES = "5.0", 1 << 28
@@ -133,6 +136,7 @@ class _WindowedRequest:
     table: Any
     kernel: Any
     options: dict[str, Any]
+    window_theta: float = 16.0
 
 class UnverifiedBuildRoutingError(RuntimeError):
     """Raised when ``VOLUMENTIAL_DUFFY_NO_FALLBACK`` rejects a cached table."""

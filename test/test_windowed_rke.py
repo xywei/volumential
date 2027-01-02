@@ -13,10 +13,12 @@ from volumential.mesh.lagrange import (
     evaluate_lagrange_basis_1d_all,
 )
 from volumential.tables.windowed_rke import (
+    MAX_AUTO_MATCHED_WINDOW_THETA,
     RKEWindowCoverageError,
     assemble_windowed_damped_table,
     assemble_windowed_parameterized_table,
     get_windowed_channel_table,
+    resolve_window_theta,
     windowed_channel_profile,
 )
 from volumential.tables.duffy import box_quad_duffy_radial
@@ -566,3 +568,93 @@ def test_wide_window_close_outside_targets_match_direct_quadrature(
         ])
         ref_modes = _tensor_gauss_reference(full_tbl, krad, c_face, 12, n_gauss=180)
         np.testing.assert_allclose(got_modes, ref_modes, rtol=1e-12, atol=1e-13)
+
+
+def test_resolve_window_theta_auto_ladder_and_refusals(tmp_path):
+    """Auto window_theta escalates by powers of two and caps 3D at 128."""
+    assert resolve_window_theta(0.5, "auto") == 16.0
+    assert resolve_window_theta(16.0, "auto") == 16.0
+    assert resolve_window_theta(24.0, "auto") == 32.0
+    assert resolve_window_theta(32.0, "auto") == 32.0
+    assert resolve_window_theta(64.0, "auto") == 64.0
+    assert resolve_window_theta(128.0, "auto") == 128.0
+    assert resolve_window_theta(256.0, "auto") == 256.0
+    assert resolve_window_theta(512.0, "auto") == MAX_AUTO_MATCHED_WINDOW_THETA
+    assert resolve_window_theta(128.0, "auto", dim=3) == 128.0
+    with pytest.raises(RKEWindowCoverageError):
+        resolve_window_theta(129.0, "auto", dim=3)
+    assert resolve_window_theta(256.0, 256.0, dim=3) == 256.0
+    with pytest.raises(RKEWindowCoverageError, match="128"):
+        assemble_windowed_parameterized_table(
+            tmp_path / "hi3d.sqlite", 3, "Yukawa", 3, 200.0,
+            root_extent=1.0, window_theta="auto",
+        )
+    with pytest.raises(RKEWindowCoverageError, match="128"):
+        assemble_windowed_damped_table(
+            tmp_path / "hi3d_damped.sqlite", 3, 3, complex(200.0**2),
+            root_extent=1.0, window_theta="auto",
+        )
+    with pytest.raises(RKEWindowCoverageError):
+        resolve_window_theta(512.5, "auto")
+    with pytest.raises(RKEWindowCoverageError):
+        resolve_window_theta(24.0, 16.0)
+    with pytest.raises(ValueError, match="window_theta"):
+        resolve_window_theta(24.0, "invalid")
+
+
+@pytest.mark.parametrize(
+    ("dim", "kernel_type", "q_order", "theta", "expected_w"),
+    [
+        (2, "Yukawa", 4, 24.0, 32.0),
+        (2, "Helmholtz", 4, 32.0, 32.0),
+        (2, "Yukawa", 4, 64.0, 64.0),
+        (2, "Helmholtz", 4, 128.0, 128.0),
+        (3, "Yukawa", 3, 24.0, 32.0),
+        (3, "Helmholtz", 3, 32.0, 32.0),
+    ],
+)
+def test_high_theta_auto_matched_window_accuracy(
+    tmp_path, dim, kernel_type, q_order, theta, expected_w
+):
+    """Auto-matched power-of-two window_theta delivers <1e-10 accuracy for theta>16."""
+    cache = tmp_path / f"hi_{dim}_{kernel_type}_{int(theta)}.sqlite"
+    tbl, cert = assemble_windowed_parameterized_table(
+        cache, dim, kernel_type, q_order, theta,
+        root_extent=1.0, window_theta="auto",
+    )
+    assert cert["window_theta"] == expected_w
+    assert cert["theta"] == pytest.approx(theta)
+
+    if dim == 2:
+        krad = (
+            (lambda r: sps.kn(0, theta * r) / (2.0 * np.pi))
+            if kernel_type == "Yukawa"
+            else (lambda r: (0.25j) * sps.hankel1(0, theta * r))
+        )
+        c_face = int(tbl.case_indices[tbl.case_encode([4, 0])])
+        n_ref = max(120, int(2 * theta) + 40)
+        tpts = [0, tbl.n_q_points // 2, tbl.n_q_points - 1]
+    else:
+        krad = (
+            (lambda r: np.exp(-theta * r) / (4.0 * np.pi * r))
+            if kernel_type == "Yukawa"
+            else (lambda r: np.exp(1j * theta * r) / (4.0 * np.pi * r))
+        )
+        c_face = int(tbl.case_indices[tbl.case_encode([4, 0, 0])])
+        n_ref = 64
+        tpts = [0, tbl.n_q_points - 1]
+
+    max_err, max_ref = 0.0, 0.0
+    for tpt in tpts:
+        got = np.array([
+            tbl.get_entry_data(
+                c_face * tbl.n_pairs + sm * tbl.n_q_points + tpt
+            )
+            for sm in range(tbl.n_q_points)
+        ])
+        ref = _tensor_gauss_reference(tbl, krad, c_face, tpt, n_gauss=n_ref)
+        max_err = max(max_err, float(np.max(np.abs(got - ref))))
+        max_ref = max(max_ref, float(np.max(np.abs(ref))))
+    rel_err = max_err / max(max_ref, 1e-300)
+    assert rel_err < 1.0e-10, f"rel_err={rel_err:.3e}"
+
