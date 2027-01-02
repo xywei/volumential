@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: MIT
-# pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false, reportGeneralTypeIssues=false, reportUndefinedVariable=false
+# ruff: noqa: F821
+# pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportGeneralTypeIssues=false, reportUndefinedVariable=false
 """CPU AVX-512 Loopty ``@kernel`` definitions for Wave-11 :mod:`taylor_m2l`."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 from loopty import (
@@ -32,70 +37,104 @@ from volumential.fmm.taylor_m2l.kernels import (
 
 
 (
-    _n_boxes_c,
-    _n_g_c,
-    _n_src_c,
-    _n_tgt_c,
-    _n_slabs_c,
-    _n_merge_k_c,
-    _n_exp_c,
-    _n_cids_c,
-    _n_quad_c,
-    _n_rank_c,
-    _n_in_c,
-    _n_out_c,
-    _n_lam_c,
-    _n_m_c,
-    _n_m_ev_c,
-    _n_m_od_c,
-    _n_ch_p_c,
-    _n_ch_ev_c,
-    _n_ch_od_c,
-    _n_rad_c,
-    _k_sparse_c,
-    _n_ch_re_c,
-    _n_ch_im_c,
-    _n_modes_c,
-    _n_ev_c,
-    _n_od_c,
-    _n_bw_c,
-    _n_par_c,
-    _n_par_box_c,
-    _n_ch_box_c,
-    _n_act_ch_c,
-    _n_mc_c,
-    _n_mid_c,
-    _n_mp_c,
-    _n_q_c,
-    _n_pts_c,
+    _n_boxes_c, _n_g_c, _n_src_c, _n_tgt_c, _n_slabs_c, _n_merge_k_c, _n_exp_c,
+    _n_cids_c, _n_quad_c, _n_rank_c, _n_in_c, _n_out_c, _n_lam_c, _n_m_c,
+    _n_m_ev_c, _n_m_od_c, _n_ch_p_c, _n_ch_ev_c, _n_ch_od_c, _n_rad_c,
+    _k_sparse_c, _n_ch_re_c, _n_ch_im_c, _n_modes_c, _n_ev_c, _n_od_c, _n_bw_c,
+    _n_par_c, _n_par_box_c, _n_ch_box_c, _n_act_ch_c, _n_mc_c, _n_mid_c, _n_mp_c,
+    _n_q_c, _n_pts_c,
 ) = dims(
     "n_boxes_c n_g_c n_src_c n_tgt_c n_slabs_c n_merge_k_c n_exp_c n_cids_c "
     "n_quad_c n_rank_c n_in_c n_out_c n_lam_c n_m_c n_m_ev_c n_m_od_c "
-    "n_ch_p_c n_ch_ev_c n_ch_od_c n_rad_c k_sparse_c n_ch_re_c "
-    "n_ch_im_c n_modes_c n_ev_c n_od_c n_bw_c n_par_c n_par_box_c n_ch_box_c "
+    "n_ch_p_c n_ch_ev_c n_ch_od_c n_rad_c k_sparse_c n_ch_re_c n_ch_im_c "
+    "n_modes_c n_ev_c n_od_c n_bw_c n_par_c n_par_box_c n_ch_box_c "
     "n_act_ch_c n_mc_c n_mid_c n_mp_c n_q_c n_pts_c"
 )
-
-_pairs_c = Ragged("pairs_c")
-_ring_modes_c = Ragged("ring_modes_c")
-_rad_ev_c = Ragged("rad_ev_c")
-_rad_od_c = Ragged("rad_od_c")
-_rsr_t1_c = Ragged("rsr_t1_c")
-_rsr_t2_c = Ragged("rsr_t2_c")
-_rsr_t3_c = Ragged("rsr_t3_c")
-_rsr_wm_c = Ragged("rsr_wm_c")
-_rsr_wp_c = Ragged("rsr_wp_c")
-_rsr_t1e_c = Ragged("rsr_t1e_c")
-_rsr_t1o_c = Ragged("rsr_t1o_c")
-_rsr_t2e_c = Ragged("rsr_t2e_c")
-_rsr_t2o_c = Ragged("rsr_t2o_c")
-_rsr_t3e_c = Ragged("rsr_t3e_c")
-_rsr_t3o_c = Ragged("rsr_t3o_c")
-_rsr_oct_ch_c = Ragged("rsr_oct_ch_c")
-
+(
+    _pairs_c, _ring_modes_c, _rad_ev_c, _rad_od_c, _rsr_t1_c, _rsr_t2_c,
+    _rsr_t3_c, _rsr_wm_c, _rsr_wp_c, _rsr_t1e_c, _rsr_t1o_c, _rsr_t2e_c,
+    _rsr_t2o_c, _rsr_t3e_c, _rsr_t3o_c, _rsr_oct_ch_c,
+) = (
+    Ragged(s) for s in (
+        "pairs_c", "ring_modes_c", "rad_ev_c", "rad_od_c", "rsr_t1_c",
+        "rsr_t2_c", "rsr_t3_c", "rsr_wm_c", "rsr_wp_c", "rsr_t1e_c", "rsr_t1o_c",
+        "rsr_t2e_c", "rsr_t2o_c", "rsr_t3e_c", "rsr_t3o_c", "rsr_oct_ch_c",
+    )
+)
 _T_val_c = DType("T_val_c", default=Real, kind="floating")
 _T_mat_c = DType("T_mat_c", default=Real, kind="floating")
 _T_out_c = DType("T_out_c", default=Real, kind="floating")
+
+
+def _emit_rsr_csr(
+    col: Any, val: Any, src: Any, dst: Any, pfx: tuple[Any, ...], g_dom: Any, *,
+    pz: Any = None,
+) -> None:
+    for r in col.dom:
+        for bi0 in g_dom:
+            dst[(*pfx, r, bi0)] = 0.0
+        for j in col.dom[r]:
+            c, w = col[r, j], let(val[r, j])
+            s_pfx = (*pfx, pz[r], c) if pz is not None else (*pfx, c)
+            for bi in g_dom:
+                dst[(*pfx, r, bi)] += w * src[(*s_pfx, bi)]
+
+
+def _emit_rsr_eo_fold(
+    sz: Any, src: Any, dst: Any, s_pfx: tuple[Any, ...], d_pfx: tuple[Any, ...],
+    g_dom: Any,
+) -> None:
+    for r in sz.dom:
+        sz_v = let(sz[r])
+        for bi in g_dom:
+            up, un = src[(*s_pfx, 0, r, bi)], sz_v * src[(*s_pfx, 1, r, bi)]
+            dst[(*d_pfx, 0, r, bi)] = up + un
+            dst[(*d_pfx, 1, r, bi)] = up - un
+
+
+def _emit_rsr_eo_split(
+    sz: Any, te_c: Any, te_v: Any, to_c: Any, to_v: Any, src: Any, dst: Any,
+    s_pfx: tuple[Any, ...], d0_pfx: tuple[Any, ...], d1_pfx: tuple[Any, ...],
+    g_dom: Any,
+) -> None:
+    for r in sz.dom:
+        sz_v = let(sz[r])
+        for bi0 in g_dom:
+            dst[(*d0_pfx, r, bi0)], dst[(*d1_pfx, r, bi0)] = 0.0, 0.0
+        for tc, tv, sgn in ((te_c, te_v, 1.0), (to_c, to_v, -1.0)):
+            for jj in tc.dom[r]:
+                cc, ww = tc[r, jj], let(tv[r, jj])
+                for bi in g_dom:
+                    vv = ww * src[(*s_pfx, cc, bi)]
+                    dst[(*d0_pfx, r, bi)] += vv
+                    if sgn > 0.0:
+                        dst[(*d1_pfx, r, bi)] += sz_v * vv
+                    else:
+                        dst[(*d1_pfx, r, bi)] -= sz_v * vv
+
+
+def _emit_e2e_precomp(
+    v_re: Any, v_im: Any, pair_sbox: Any, pair_cid: Any, zero: Any,
+    pair_body: Callable[[Any, Any, Any, Any], None],
+) -> None:
+    for t in v_re.dom:
+        for mu0 in v_re.dom[t]:
+            v_re[t, mu0], v_im[t, mu0] = zero, zero
+        for j in pair_sbox.dom[t]:
+            pair_body(t, pair_sbox[t, j], pair_cid[t, j], v_re.dom[t])
+
+
+def _emit_bessel_e2l_store(
+    loc_out: Any, loc_part: Any, mode_flat: Any, scale: Any,
+    g: Any, g_dom: Any, accumulate: bool,
+) -> None:
+    for i_o in mode_flat.dom:
+        s_o = mode_flat[i_o]
+        for bi_o in g_dom:
+            if accumulate:
+                loc_out[g, bi_o, s_o] += scale * loc_part[i_o, bi_o]
+            else:
+                loc_out[g, bi_o, s_o] = scale * loc_part[i_o, bi_o]
 
 
 @kernel
@@ -105,21 +144,17 @@ def taylor_sparse_apply_cpu_kernel(
     w_col: Arr[Fin[_k_sparse_c], Fin[_n_out_c], Fin[_n_in_c]],
     scale: _T_mat_c,
     out: Arr[Fin[_n_boxes_c], Fin[_n_out_c], _T_out_c],
-    *,
-    accumulate: Const[bool] = False,
-    has_scale: Const[bool] = True,
+    *, accumulate: Const[bool] = False, has_scale: Const[bool] = True,
 ):
-    """Unit-stride AVX-512 AXPY sparse block apply (axis swaps, C2F, F2C, Wigner)."""
+    """Unit-stride AVX-512 AXPY sparse block apply (axis swaps, C2F, F2C)."""
     for b in out.dom:
         if not accumulate:
             for r0 in out.dom[b]:
                 out[b, r0] = 0.0
         for k in w_val.dom:
             for r in out.dom[b]:
-                if has_scale:
-                    out[b, r] += (scale * w_val[k, r]) * inp[b, w_col[k, r]]
-                else:
-                    out[b, r] += w_val[k, r] * inp[b, w_col[k, r]]
+                w = (scale * w_val[k, r]) if has_scale else w_val[k, r]
+                out[b, r] += w * inp[b, w_col[k, r]]
 
 
 #: Unit-stride AVX-512 AXPY block-diagonal axis rotation for SO(3) Bessel.
@@ -142,8 +177,7 @@ def taylor_t2e_radial_cpu_kernel(
         for j in c_pos.dom[b]:
             l2 = let(lam2[j])
             for c0 in c_pos.dom[b, j]:
-                c_pos[b, j, c0] = 0.0
-                c_neg[b, j, c0] = 0.0
+                c_pos[b, j, c0], c_neg[b, j, c0] = 0.0, 0.0
             for r in f_buf.dom[b, 0]:
                 for c1 in c_pos.dom[b, j]:
                     ev = t2e_lm[j, c1] * f_buf[b, 0, r, c1]
@@ -166,109 +200,31 @@ def taylor_e2t_radial_cpu_kernel(
     for b in f_loc.dom:
         for r in e2t_w0.dom:
             for m0 in f_loc.dom[b, 0, r, 0]:
-                f_loc[b, 0, r, 0, m0] = 0.0
-                f_loc[b, 1, r, 0, m0] = 0.0
-                f_loc[b, 0, r, 1, m0] = 0.0
-                f_loc[b, 1, r, 1, m0] = 0.0
+                for g0 in (0, 1):
+                    for cs0 in (0, 1):
+                        f_loc[b, g0, r, cs0, m0] = 0.0
             for j in e2t_w0.dom[r]:
                 for mi in e2t_w0.dom[r, j]:
-                    w0 = e2t_w0[r, j, mi]
-                    w1 = e2t_w1[r, j, mi]
-                    dpc = d_pos[b, 0, j, mi]
-                    dnc = d_neg[b, 0, j, mi]
-                    dps = d_pos[b, 1, j, mi]
-                    dns = d_neg[b, 1, j, mi]
-                    f_loc[b, 0, r, 0, mi] += w0 * (dpc + dnc)
-                    f_loc[b, 1, r, 0, mi] += w1 * (dnc - dpc)
-                    f_loc[b, 0, r, 1, mi] += w0 * (dps + dns)
-                    f_loc[b, 1, r, 1, mi] += w1 * (dns - dps)
-
-
-@kernel
-def taylor_t2e_azimuthal_ring_cpu_kernel(
-    c_flat: Arr[Fin[_n_boxes_c], Fin[_n_lam_c], Fin[_n_ch_p_c], _T_val_c],
-    ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
-    even_ch_idx: Arr[Fin[_n_ch_ev_c], Fin[_n_ch_p_c]],
-    odd_ch_idx: Arr[Fin[_n_ch_od_c], Fin[_n_ch_p_c]],
-    az_ev: Arr[Fin[_n_ch_ev_c], Fin[_n_exp_c], _T_mat_c],
-    az_od: Arr[Fin[_n_ch_od_c], Fin[_n_exp_c], _T_mat_c],
-    w_re: Arr[Fin[_n_boxes_c], Fin[_n_exp_c], _T_out_c],
-    w_im: Arr[Fin[_n_boxes_c], Fin[_n_exp_c], _T_out_c],
-):
-    """Parity-packed unit-stride AVX-512 ring-contiguous azimuthal T2E."""
-    for b in w_re.dom:
-        for j in ring_mode_idx.dom:
-            for r0 in ring_mode_idx.dom[j]:
-                mu0 = ring_mode_idx[j, r0]
-                w_re[b, mu0] = 0.0
-                w_im[b, mu0] = 0.0
-            for ce in even_ch_idx.dom:
-                cv = let(c_flat[b, j, even_ch_idx[ce]])
-                for r in ring_mode_idx.dom[j]:
-                    mu = ring_mode_idx[j, r]
-                    w_re[b, mu] += cv * az_ev[ce, mu]
-            for co in odd_ch_idx.dom:
-                cv = let(c_flat[b, j, odd_ch_idx[co]])
-                for r2 in ring_mode_idx.dom[j]:
-                    mu2 = ring_mode_idx[j, r2]
-                    w_im[b, mu2] += cv * az_od[co, mu2]
-
-
-@kernel
-def taylor_e2t_azimuthal_ring_cpu_kernel(
-    v_re: Arr[Fin[_n_boxes_c], Fin[_n_exp_c], _T_val_c],
-    v_im: Arr[Fin[_n_boxes_c], Fin[_n_exp_c], _T_val_c],
-    ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
-    even_m_idx: Arr[Fin[_n_m_ev_c], Fin[_n_m_c]],
-    odd_m_idx: Arr[Fin[_n_m_od_c], Fin[_n_m_c]],
-    az_c_ev: Arr[Fin[_n_m_ev_c], Fin[_n_exp_c], _T_mat_c],
-    az_s_ev: Arr[Fin[_n_m_ev_c], Fin[_n_exp_c], _T_mat_c],
-    az_c_od: Arr[Fin[_n_m_od_c], Fin[_n_exp_c], _T_mat_c],
-    az_s_od: Arr[Fin[_n_m_od_c], Fin[_n_exp_c], _T_mat_c],
-    d_out: Arr[Fin[_n_boxes_c], Fin[2], Fin[_n_lam_c], Fin[_n_m_c], _T_out_c],
-):
-    """Parity-packed unit-stride AVX-512 ring-contiguous adjoint azimuthal E2T."""
-    for b in d_out.dom:
-        for j in ring_mode_idx.dom:
-            for m0 in d_out.dom[b, 0, j]:
-                d_out[b, 0, j, m0] = 0.0
-                d_out[b, 1, j, m0] = 0.0
-            for me in even_m_idx.dom:
-                m_e = even_m_idx[me]
-                d_out[b, 0, j, m_e] += reduce_sum(
-                    az_c_ev[me, ring_mode_idx[j, r]] * v_re[b, ring_mode_idx[j, r]]
-                    for r in ring_mode_idx.dom[j]
-                )
-                d_out[b, 1, j, m_e] += reduce_sum(
-                    az_s_ev[me, ring_mode_idx[j, r]] * v_re[b, ring_mode_idx[j, r]]
-                    for r in ring_mode_idx.dom[j]
-                )
-            for mo in odd_m_idx.dom:
-                m_o = odd_m_idx[mo]
-                d_out[b, 0, j, m_o] += reduce_sum(
-                    az_c_od[mo, ring_mode_idx[j, r]] * v_im[b, ring_mode_idx[j, r]]
-                    for r in ring_mode_idx.dom[j]
-                )
-                d_out[b, 1, j, m_o] += reduce_sum(
-                    az_s_od[mo, ring_mode_idx[j, r]] * v_im[b, ring_mode_idx[j, r]]
-                    for r in ring_mode_idx.dom[j]
-                )
+                    w0, w1 = e2t_w0[r, j, mi], e2t_w1[r, j, mi]
+                    for cs in (0, 1):
+                        dp, dn = d_pos[b, cs, j, mi], d_neg[b, cs, j, mi]
+                        f_loc[b, 0, r, cs, mi] += w0 * (dp + dn)
+                        f_loc[b, 1, r, cs, mi] += w1 * (dn - dp)
 
 
 @kernel
 def taylor_t2e_azimuthal_tiled_cpu_kernel(
     c_flat: Arr[
-        Fin[_n_g_c], Fin[tile_b], Fin[_n_lam_c], Fin[_n_ch_p_c], _T_val_c  # noqa: F821
+        Fin[_n_g_c], Fin[tile_b], Fin[_n_lam_c], Fin[_n_ch_p_c], _T_val_c
     ],
     ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
     even_ch_idx: Arr[Fin[_n_ch_ev_c], Fin[_n_ch_p_c]],
     odd_ch_idx: Arr[Fin[_n_ch_od_c], Fin[_n_ch_p_c]],
     az_ev_t: Arr[Fin[_n_exp_c], Fin[_n_ch_ev_c], _T_mat_c],
     az_od_t: Arr[Fin[_n_exp_c], Fin[_n_ch_od_c], _T_mat_c],
-    w_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],  # noqa: F821
-    w_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],  # noqa: F821
-    *,
-    tile_b: Const[int] = 8,
+    w_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],
+    w_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],
+    *, tile_b: Const[int] = 8,
 ):
     """Box-tiled AVX-512 parity-packed azimuthal T2E (8x az-table reuse)."""
     c_ev_t = Arr.zeros(
@@ -281,21 +237,17 @@ def taylor_t2e_azimuthal_tiled_cpu_kernel(
     )
     for g in w_re.dom:
         for j in ring_mode_idx.dom:
-            for ce0 in even_ch_idx.dom:
-                ec0 = even_ch_idx[ce0]
-                for bi_p in w_re.dom[g]:
-                    c_ev_t[g, j, ce0, bi_p] = c_flat[g, bi_p, j, ec0]
-            for co0 in odd_ch_idx.dom:
-                oc0 = odd_ch_idx[co0]
-                for bi_q in w_re.dom[g]:
-                    c_od_t[g, j, co0, bi_q] = c_flat[g, bi_q, j, oc0]
+            for idx_p, dst_p in ((even_ch_idx, c_ev_t), (odd_ch_idx, c_od_t)):
+                for c0 in idx_p.dom:
+                    ci0 = idx_p[c0]
+                    for bi_p in w_re.dom[g]:
+                        dst_p[g, j, c0, bi_p] = c_flat[g, bi_p, j, ci0]
             for r in ring_mode_idx.dom[j]:
                 mu = ring_mode_idx[j, r]
                 acc_re = scratch(Fin[tile_b], dtype=_T_out_c)
                 acc_im = scratch(Fin[tile_b], dtype=_T_out_c)
                 for bi0 in acc_re.dom:
-                    acc_re[bi0] = 0.0
-                    acc_im[bi0] = 0.0
+                    acc_re[bi0], acc_im[bi0] = 0.0, 0.0
                 for ce in even_ch_idx.dom:
                     ae = let(az_ev_t[mu, ce])
                     for bi in acc_re.dom:
@@ -305,14 +257,18 @@ def taylor_t2e_azimuthal_tiled_cpu_kernel(
                     for bi2 in acc_im.dom:
                         acc_im[bi2] += ao * c_od_t[g, j, co, bi2]
                 for bi_o in acc_re.dom:
-                    w_re[g, bi_o, mu] = acc_re[bi_o]
-                    w_im[g, bi_o, mu] = acc_im[bi_o]
+                    w_re[g, bi_o, mu], w_im[g, bi_o, mu] = acc_re[bi_o], acc_im[bi_o]
+
+
+taylor_t2e_azimuthal_ring_cpu_kernel = (
+    taylor_t2e_azimuthal_tiled_cpu_kernel.specialize(tile_b=1)
+)
 
 
 @kernel
 def taylor_e2t_azimuthal_tiled_cpu_kernel(
-    v_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],  # noqa: F821
-    v_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],  # noqa: F821
+    v_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],
+    v_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],
     ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
     even_m_idx: Arr[Fin[_n_m_ev_c], Fin[_n_m_c]],
     odd_m_idx: Arr[Fin[_n_m_od_c], Fin[_n_m_c]],
@@ -321,11 +277,9 @@ def taylor_e2t_azimuthal_tiled_cpu_kernel(
     az_c_od_t: Arr[Fin[_n_exp_c], Fin[_n_m_od_c], _T_mat_c],
     az_s_od_t: Arr[Fin[_n_exp_c], Fin[_n_m_od_c], _T_mat_c],
     d_out: Arr[
-        Fin[_n_g_c], Fin[tile_b], Fin[2], Fin[_n_lam_c], Fin[_n_m_c], _T_out_c  # noqa: F821
+        Fin[_n_g_c], Fin[tile_b], Fin[2], Fin[_n_lam_c], Fin[_n_m_c], _T_out_c
     ],
-    *,
-    tile_b: Const[int] = 8,
-    max_m: Const[int] = 32,
+    *, tile_b: Const[int] = 8, max_m: Const[int] = 32,
 ):
     """Box-tiled AVX-512 parity-packed adjoint azimuthal E2T (8x reuse)."""
     for g in d_out.dom:
@@ -335,45 +289,44 @@ def taylor_e2t_azimuthal_tiled_cpu_kernel(
                 ds_ev = scratch((max_m, tile_b), dtype=_T_out_c)
                 dc_od = scratch((max_m, tile_b), dtype=_T_out_c)
                 ds_od = scratch((max_m, tile_b), dtype=_T_out_c)
-                for me0 in even_m_idx.dom:
-                    for bi0 in d_out.dom[g]:
-                        dc_ev[me0, bi0] = 0.0
-                        ds_ev[me0, bi0] = 0.0
-                for mo0 in odd_m_idx.dom:
-                    for bi1 in d_out.dom[g]:
-                        dc_od[mo0, bi1] = 0.0
-                        ds_od[mo0, bi1] = 0.0
+                for idx_z, dc_z, ds_z in (
+                    (even_m_idx, dc_ev, ds_ev), (odd_m_idx, dc_od, ds_od)
+                ):
+                    for m_z in idx_z.dom:
+                        for bi_z0 in d_out.dom[g]:
+                            dc_z[m_z, bi_z0], ds_z[m_z, bi_z0] = 0.0, 0.0
                 for r in ring_mode_idx.dom[j]:
                     mu = ring_mode_idx[j, r]
                     vr = scratch(Fin[tile_b], dtype=_T_val_c)
                     vi = scratch(Fin[tile_b], dtype=_T_val_c)
                     for bi_l in vr.dom:
-                        vr[bi_l] = v_re[g, bi_l, mu]
-                        vi[bi_l] = v_im[g, bi_l, mu]
+                        vr[bi_l], vi[bi_l] = v_re[g, bi_l, mu], v_im[g, bi_l, mu]
                     for me in even_m_idx.dom:
-                        ac = let(az_c_ev_t[mu, me])
-                        as_ = let(az_s_ev_t[mu, me])
+                        ac, as_ = let(az_c_ev_t[mu, me]), let(az_s_ev_t[mu, me])
                         for bi in vr.dom:
                             dc_ev[me, bi] += ac * vr[bi]
                             ds_ev[me, bi] += as_ * vr[bi]
                     for mo in odd_m_idx.dom:
-                        ac_o = let(az_c_od_t[mu, mo])
-                        as_o = let(az_s_od_t[mu, mo])
+                        aco, aso = let(az_c_od_t[mu, mo]), let(az_s_od_t[mu, mo])
                         for bi2 in vi.dom:
-                            dc_od[mo, bi2] += ac_o * vi[bi2]
-                            ds_od[mo, bi2] += as_o * vi[bi2]
+                            dc_od[mo, bi2] += aco * vi[bi2]
+                            ds_od[mo, bi2] += aso * vi[bi2]
                 for bi_z in d_out.dom[g]:
                     for m0 in d_out.dom[g, bi_z, 0, j]:
                         d_out[g, bi_z, 0, j, m0] = 0.0
                         d_out[g, bi_z, 1, j, m0] = 0.0
-                    for me_o in even_m_idx.dom:
-                        m_e = even_m_idx[me_o]
-                        d_out[g, bi_z, 0, j, m_e] += dc_ev[me_o, bi_z]
-                        d_out[g, bi_z, 1, j, m_e] += ds_ev[me_o, bi_z]
-                    for mo_o in odd_m_idx.dom:
-                        m_o = odd_m_idx[mo_o]
-                        d_out[g, bi_z, 0, j, m_o] += dc_od[mo_o, bi_z]
-                        d_out[g, bi_z, 1, j, m_o] += ds_od[mo_o, bi_z]
+                    for idx_o, dc_o, ds_o in (
+                        (even_m_idx, dc_ev, ds_ev), (odd_m_idx, dc_od, ds_od)
+                    ):
+                        for mi_o in idx_o.dom:
+                            m_o = idx_o[mi_o]
+                            d_out[g, bi_z, 0, j, m_o] += dc_o[mi_o, bi_z]
+                            d_out[g, bi_z, 1, j, m_o] += ds_o[mi_o, bi_z]
+
+
+taylor_e2t_azimuthal_ring_cpu_kernel = (
+    taylor_e2t_azimuthal_tiled_cpu_kernel.specialize(tile_b=1)
+)
 
 
 @kernel
@@ -388,20 +341,13 @@ def taylor_e2e_precomp_csr_cpu_kernel(
     v_im: Arr[Fin[_n_tgt_c], Fin[_n_exp_c], _T_out_c],
 ):
     """Unit-stride AVX-512 precomputed-shift diagonal E2E shift & accumulate."""
-    for t in v_re.dom:
-        for mu0 in v_re.dom[t]:
-            v_re[t, mu0] = 0.0
-            v_im[t, mu0] = 0.0
-        for j in pair_sbox.dom[t]:
-            s = pair_sbox[t, j]
-            c = pair_cid[t, j]
-            for mu in v_re.dom[t]:
-                pr = phi_re[c, mu]
-                pi = phi_im[c, mu]
-                wr = w_re[s, mu]
-                wi = w_im[s, mu]
-                v_re[t, mu] += pr * wr - pi * wi
-                v_im[t, mu] += pr * wi + pi * wr
+    def _body(t: Any, s: Any, c: Any, mu_dom: Any) -> None:
+        for mu in mu_dom:
+            pr, pi, wr, wi = phi_re[c, mu], phi_im[c, mu], w_re[s, mu], w_im[s, mu]
+            v_re[t, mu] += pr * wr - pi * wi
+            v_im[t, mu] += pr * wi + pi * wr
+
+    _emit_e2e_precomp(v_re, v_im, pair_sbox, pair_cid, 0.0, _body)
 
 
 @kernel
@@ -418,22 +364,16 @@ def taylor_e2e_precomp_fp16_csr_cpu_kernel(
     v_im: Arr[Fin[_n_tgt_c], Fin[_n_exp_c], np.float32],
 ):
     """Unit-stride AVX-512 FP16-storage precomputed-shift E2E."""
-    for t in v_re.dom:
-        for mu0 in v_re.dom[t]:
-            v_re[t, mu0] = np.float32(0.0)
-            v_im[t, mu0] = np.float32(0.0)
-        for j in pair_sbox.dom[t]:
-            s = pair_sbox[t, j]
-            c = pair_cid[t, j]
-            sr = let(w_re_scales[s])
-            si = let(w_im_scales[s])
-            for mu in v_re.dom[t]:
-                pr = phi_re[c, mu]
-                pi = phi_im[c, mu]
-                wr = _unpack_fp16_expr(w_re_bits[s, mu], sr)
-                wi = _unpack_fp16_expr(w_im_bits[s, mu], si)
-                v_re[t, mu] += pr * wr - pi * wi
-                v_im[t, mu] += pr * wi + pi * wr
+    def _body(t: Any, s: Any, c: Any, mu_dom: Any) -> None:
+        sr, si = let(w_re_scales[s]), let(w_im_scales[s])
+        for mu in mu_dom:
+            pr, pi = phi_re[c, mu], phi_im[c, mu]
+            wr = _unpack_fp16_expr(w_re_bits[s, mu], sr)
+            wi = _unpack_fp16_expr(w_im_bits[s, mu], si)
+            v_re[t, mu] += pr * wr - pi * wi
+            v_im[t, mu] += pr * wi + pi * wr
+
+    _emit_e2e_precomp(v_re, v_im, pair_sbox, pair_cid, np.float32(0.0), _body)
 
 
 @kernel
@@ -456,22 +396,15 @@ def taylor_e2e_biharmonic_precomp_csr_cpu_kernel(
     """Unit-stride AVX-512 2-channel Biharmonic precomputed-shift E2E."""
     for t in v0_re.dom:
         for mu0 in v0_re.dom[t]:
-            v0_re[t, mu0] = 0.0
-            v0_im[t, mu0] = 0.0
-            v1_re[t, mu0] = 0.0
-            v1_im[t, mu0] = 0.0
+            v0_re[t, mu0], v0_im[t, mu0] = 0.0, 0.0
+            v1_re[t, mu0], v1_im[t, mu0] = 0.0, 0.0
         for j in pair_sbox.dom[t]:
-            s = pair_sbox[t, j]
-            c = pair_cid[t, j]
+            s, c = pair_sbox[t, j], pair_cid[t, j]
             di = cid_dd_idx[c]
             for mu in v0_re.dom[t]:
-                fd = f_dd_pow[di, mu]
-                pr = phi_re[c, mu]
-                pi = phi_im[c, mu]
-                w0r = w0_re[s, mu]
-                w0i = w0_im[s, mu]
-                c0r = fd * w0r + w1_re[s, mu]
-                c0i = fd * w0i + w1_im[s, mu]
+                fd, pr, pi = f_dd_pow[di, mu], phi_re[c, mu], phi_im[c, mu]
+                w0r, w0i = w0_re[s, mu], w0_im[s, mu]
+                c0r, c0i = fd * w0r + w1_re[s, mu], fd * w0i + w1_im[s, mu]
                 v0_re[t, mu] += pr * c0r - pi * c0i
                 v0_im[t, mu] += pr * c0i + pi * c0r
                 v1_re[t, mu] += pr * w0r - pi * w0i
@@ -514,12 +447,10 @@ def taylor_e2t_azimuthal_cpu_kernel(
     for b in d_out.dom:
         for j in ring_mode_idx.dom:
             for m0 in d_out.dom[b, 0, j]:
-                d_out[b, 0, j, m0] = 0.0
-                d_out[b, 1, j, m0] = 0.0
+                d_out[b, 0, j, m0], d_out[b, 1, j, m0] = 0.0, 0.0
             for r in ring_mode_idx.dom[j]:
                 mu = ring_mode_idx[j, r]
-                vr = let(v_re[b, mu])
-                vi = let(v_im[b, mu])
+                vr, vi = let(v_re[b, mu]), let(v_im[b, mu])
                 for m in d_out.dom[b, 0, j]:
                     d_out[b, 0, j, m] += (
                         az_cos_re[mu, m] * vr + az_cos_im[mu, m] * vi
@@ -529,7 +460,6 @@ def taylor_e2t_azimuthal_cpu_kernel(
                     )
 
 
-# Canonical target-agnostic kernels shared directly with taylor_m2l.kernels
 taylor_e2e_sep_csr_cpu_kernel = taylor_e2e_sep_csr_kernel
 taylor_e2e_sep_fp16_csr_cpu_kernel = taylor_e2e_sep_fp16_csr_kernel
 taylor_e2e_biharmonic_sep_csr_cpu_kernel = taylor_e2e_biharmonic_sep_csr_kernel
@@ -557,10 +487,8 @@ def taylor_svd_m2l_csr_cpu_kernel(
         for ro0 in v_out.dom[t]:
             v_out[t, ro0] = 0.0
         for j in pair_sbox.dom[t]:
-            s = pair_sbox[t, j]
-            c = pair_cid[t, j]
-            q = cid_qid[c]
-            fxy = cid_fxy[c]
+            s, c = pair_sbox[t, j], pair_cid[t, j]
+            q, fxy = cid_qid[c], cid_fxy[c]
             for ri in c_quad_t.dom[q]:
                 ws = let(v_sgn_lut[fxy, ri] * w_src[s, ri])
                 for ro in v_out.dom[t]:
@@ -585,28 +513,23 @@ def taylor_svd_m2l_complex_csr_cpu_kernel(
     """Unit-stride AVX-512 parity-compressed 32-quadrant complex SVD M2L."""
     for t in v_re.dom:
         for ro0 in v_re.dom[t]:
-            v_re[t, ro0] = 0.0
-            v_im[t, ro0] = 0.0
+            v_re[t, ro0], v_im[t, ro0] = 0.0, 0.0
         for j in pair_sbox.dom[t]:
-            s = pair_sbox[t, j]
-            c = pair_cid[t, j]
-            q = cid_qid[c]
-            fxy = cid_fxy[c]
+            s, c = pair_sbox[t, j], pair_cid[t, j]
+            q, fxy = cid_qid[c], cid_fxy[c]
             for ri in c_re_t.dom[q]:
                 vs = let(v_sgn_lut[fxy, ri])
-                wr = let(vs * w_re[s, ri])
-                wi = let(vs * w_im[s, ri])
+                wr, wi = let(vs * w_re[s, ri]), let(vs * w_im[s, ri])
                 for ro in v_re.dom[t]:
                     us = u_sgn_lut[fxy, ro]
-                    cr = c_re_t[q, ri, ro]
-                    ci = c_im_t[q, ri, ro]
+                    cr, ci = c_re_t[q, ri, ro], c_im_t[q, ri, ro]
                     v_re[t, ro] += us * (cr * wr - ci * wi)
                     v_im[t, ro] += us * (cr * wi + ci * wr)
 
 
 @kernel
 def taylor_bessel_m2e_radial_tiled_cpu_kernel(
-    mpole: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_modes_c], _T_val_c],  # noqa: F821
+    mpole: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_modes_c], _T_val_c],
     ev_id: Arr[Fin[_n_ch_p_c], _rad_ev_c, Fin[_n_ev_c]],
     od_id: Arr[Fin[_n_ch_p_c], _rad_od_c, Fin[_n_od_c]],
     ev_mode_flat: Arr[Fin[_n_ev_c], Fin[_n_modes_c]],
@@ -614,43 +537,36 @@ def taylor_bessel_m2e_radial_tiled_cpu_kernel(
     rad_ev_val: Arr[Fin[_n_lam_c], Fin[_n_ev_c], _T_mat_c],
     rad_od_val: Arr[Fin[_n_lam_c], Fin[_n_od_c], _T_mat_c],
     c_pos_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c
     ],
     c_neg_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c
     ],
-    *,
-    tile_b: Const[int] = 8,
+    *, tile_b: Const[int] = 8,
 ):
-    """Box-tiled gather-free AVX-512 parity-split radial T2E (8x table reuse)."""
+    """Box-tiled gather-free AVX-512 parity-split radial T2E (8x reuse)."""
     for g in mpole.dom:
-        mp_ev_t = scratch((ev_mode_flat.dom, Fin[tile_b]), dtype=_T_val_c)
-        mp_od_t = scratch((od_mode_flat.dom, Fin[tile_b]), dtype=_T_val_c)
-        for ie0 in ev_mode_flat.dom:
-            se0 = ev_mode_flat[ie0]
-            for bi_p in mpole.dom[g]:
-                mp_ev_t[ie0, bi_p] = mpole[g, bi_p, se0]
-        for io0 in od_mode_flat.dom:
-            so0 = od_mode_flat[io0]
-            for bi_q in mpole.dom[g]:
-                mp_od_t[io0, bi_q] = mpole[g, bi_q, so0]
+        mp_ev = scratch((ev_mode_flat.dom, Fin[tile_b]), dtype=_T_val_c)
+        mp_od = scratch((od_mode_flat.dom, Fin[tile_b]), dtype=_T_val_c)
+        for idx_f, dst_m in ((ev_mode_flat, mp_ev), (od_mode_flat, mp_od)):
+            for i0 in idx_f.dom:
+                s0 = idx_f[i0]
+                for bi_p in mpole.dom[g]:
+                    dst_m[i0, bi_p] = mpole[g, bi_p, s0]
         for j in c_pos_t.dom[g]:
             for c in c_pos_t.dom[g, j]:
                 acc_ev = scratch((Fin[tile_b],), dtype=_T_out_c)
                 acc_od = scratch((Fin[tile_b],), dtype=_T_out_c)
                 for bi0 in acc_ev.dom:
-                    acc_ev[bi0] = 0.0
-                    acc_od[bi0] = 0.0
+                    acc_ev[bi0], acc_od[bi0] = 0.0, 0.0
                 for re in ev_id.dom[c]:
-                    ie = ev_id[c, re]
-                    w_e = let(rad_ev_val[j, ie])
+                    ie, we = ev_id[c, re], let(rad_ev_val[j, ev_id[c, re]])
                     for bi in acc_ev.dom:
-                        acc_ev[bi] += w_e * mp_ev_t[ie, bi]
+                        acc_ev[bi] += we * mp_ev[ie, bi]
                 for ro in od_id.dom[c]:
-                    io = od_id[c, ro]
-                    w_o = let(rad_od_val[j, io])
+                    io, wo = od_id[c, ro], let(rad_od_val[j, od_id[c, ro]])
                     for bi2 in acc_od.dom:
-                        acc_od[bi2] += w_o * mp_od_t[io, bi2]
+                        acc_od[bi2] += wo * mp_od[io, bi2]
                 for bi_o in acc_ev.dom:
                     c_pos_t[g, j, c, bi_o] = acc_ev[bi_o] + acc_od[bi_o]
                     c_neg_t[g, j, c, bi_o] = acc_ev[bi_o] - acc_od[bi_o]
@@ -659,18 +575,16 @@ def taylor_bessel_m2e_radial_tiled_cpu_kernel(
 @kernel
 def taylor_bessel_m2e_azimuthal_tiled_cpu_kernel(
     c_ring_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c
     ],
     ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
     ch_re_idx: Arr[Fin[_n_ch_re_c], Fin[_n_ch_p_c]],
     ch_im_idx: Arr[Fin[_n_ch_im_c], Fin[_n_ch_p_c]],
     az_re_t: Arr[Fin[_n_exp_c], Fin[_n_ch_re_c], _T_mat_c],
     az_im_t: Arr[Fin[_n_exp_c], Fin[_n_ch_im_c], _T_mat_c],
-    w_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],  # noqa: F821
-    w_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],  # noqa: F821
-    *,
-    tile_b: Const[int] = 8,
-    use_l1_pack: Const[bool] = False,
+    w_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],
+    w_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_out_c],
+    *, tile_b: Const[int] = 8, use_l1_pack: Const[bool] = False,
 ):
     """Box-tiled AVX-512 parity-packed azimuthal T2E/M2E (optional L1 pack)."""
     for g in w_re.dom:
@@ -679,21 +593,19 @@ def taylor_bessel_m2e_azimuthal_tiled_cpu_kernel(
             c_im_loc = scratch((ch_im_idx.dom, Fin[tile_b]), dtype=_T_val_c)
         for j in ring_mode_idx.dom:
             if use_l1_pack:
-                for ce0 in ch_re_idx.dom:
-                    c_e0 = ch_re_idx[ce0]
-                    for bi_l0 in w_re.dom[g]:
-                        c_re_loc[ce0, bi_l0] = c_ring_t[g, j, c_e0, bi_l0]
-                for co0 in ch_im_idx.dom:
-                    c_o0 = ch_im_idx[co0]
-                    for bi_l1 in w_re.dom[g]:
-                        c_im_loc[co0, bi_l1] = c_ring_t[g, j, c_o0, bi_l1]
+                for idx_c, loc_c in (
+                    (ch_re_idx, c_re_loc), (ch_im_idx, c_im_loc)
+                ):
+                    for c0 in idx_c.dom:
+                        ci0 = idx_c[c0]
+                        for bi_l in w_re.dom[g]:
+                            loc_c[c0, bi_l] = c_ring_t[g, j, ci0, bi_l]
             for r in ring_mode_idx.dom[j]:
                 mu = ring_mode_idx[j, r]
                 acc_re = scratch((Fin[tile_b],), dtype=_T_out_c)
                 acc_im = scratch((Fin[tile_b],), dtype=_T_out_c)
                 for bi0 in acc_re.dom:
-                    acc_re[bi0] = 0.0
-                    acc_im[bi0] = 0.0
+                    acc_re[bi0], acc_im[bi0] = 0.0, 0.0
                 for ce in ch_re_idx.dom:
                     ae = let(az_re_t[mu, ce])
                     if use_l1_pack:
@@ -713,24 +625,22 @@ def taylor_bessel_m2e_azimuthal_tiled_cpu_kernel(
                         for bi2 in acc_im.dom:
                             acc_im[bi2] += ao * c_ring_t[g, j, c_o, bi2]
                 for bi_o in acc_re.dom:
-                    w_re[g, bi_o, mu] = acc_re[bi_o]
-                    w_im[g, bi_o, mu] = acc_im[bi_o]
+                    w_re[g, bi_o, mu], w_im[g, bi_o, mu] = acc_re[bi_o], acc_im[bi_o]
 
 
 @kernel
 def taylor_bessel_e2l_azimuthal_tiled_cpu_kernel(
-    v_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],  # noqa: F821
-    v_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],  # noqa: F821
+    v_re: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],
+    v_im: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_exp_c], _T_val_c],
     ring_mode_idx: Arr[Fin[_n_lam_c], _ring_modes_c, Distinct[Fin[_n_exp_c]]],
     ch_re_idx: Arr[Fin[_n_ch_re_c], Distinct[Fin[_n_ch_p_c]]],
     ch_im_idx: Arr[Fin[_n_ch_im_c], Distinct[Fin[_n_ch_p_c]]],
     az_adj_re_t: Arr[Fin[_n_exp_c], Fin[_n_ch_re_c], _T_mat_c],
     az_adj_im_t: Arr[Fin[_n_exp_c], Fin[_n_ch_im_c], _T_mat_c],
     d_ring_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_out_c
     ],
-    *,
-    tile_b: Const[int] = 8,
+    *, tile_b: Const[int] = 8,
 ):
     """Box-tiled AVX-512 parity-packed adjoint azimuthal E2T (zero transpose)."""
     for g in d_ring_t.dom:
@@ -743,16 +653,13 @@ def taylor_bessel_e2l_azimuthal_tiled_cpu_kernel(
                 vr = scratch((Fin[tile_b],), dtype=_T_val_c)
                 vi = scratch((Fin[tile_b],), dtype=_T_val_c)
                 for bi_l in vr.dom:
-                    vr[bi_l] = v_re[g, bi_l, mu]
-                    vi[bi_l] = v_im[g, bi_l, mu]
+                    vr[bi_l], vi[bi_l] = v_re[g, bi_l, mu], v_im[g, bi_l, mu]
                 for ce in ch_re_idx.dom:
-                    c_e = ch_re_idx[ce]
-                    ae = let(az_adj_re_t[mu, ce])
+                    c_e, ae = ch_re_idx[ce], let(az_adj_re_t[mu, ce])
                     for bi in vr.dom:
                         d_ring_t[g, j, c_e, bi] += ae * vr[bi]
                 for co in ch_im_idx.dom:
-                    c_o = ch_im_idx[co]
-                    ao = let(az_adj_im_t[mu, co])
+                    c_o, ao = ch_im_idx[co], let(az_adj_im_t[mu, co])
                     for bi2 in vi.dom:
                         d_ring_t[g, j, c_o, bi2] += ao * vi[bi2]
 
@@ -760,10 +667,10 @@ def taylor_bessel_e2l_azimuthal_tiled_cpu_kernel(
 @kernel
 def taylor_bessel_e2l_radial_tiled_cpu_kernel(
     d_pos_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c
     ],
     d_neg_t: Arr[
-        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c  # noqa: F821
+        Fin[_n_g_c], Fin[_n_lam_c], Fin[_n_ch_p_c], Fin[tile_b], _T_val_c
     ],
     ev_id: Arr[Fin[_n_ch_p_c], _rad_ev_c, Fin[_n_ev_c]],
     od_id: Arr[Fin[_n_ch_p_c], _rad_od_c, Fin[_n_od_c]],
@@ -772,70 +679,51 @@ def taylor_bessel_e2l_radial_tiled_cpu_kernel(
     ev_mode_flat: Arr[Fin[_n_ev_c], Distinct[Fin[_n_modes_c]]],
     od_mode_flat: Arr[Fin[_n_od_c], Distinct[Fin[_n_modes_c]]],
     scale: _T_mat_c,
-    loc_out: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_modes_c], _T_out_c],  # noqa: F821
-    *,
-    tile_b: Const[int] = 8,
-    accumulate: Const[bool] = False,
+    loc_out: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_modes_c], _T_out_c],
+    *, tile_b: Const[int] = 8, accumulate: Const[bool] = False,
     neg_odd: Const[bool] = True,
 ):
     """Box-tiled gather-free AVX-512 parity-split radial E2T/E2L (8x reuse)."""
     for g in loc_out.dom:
-        loc_ev_t = scratch((ev_mode_flat.dom, Fin[tile_b]), dtype=_T_out_c)
-        loc_od_t = scratch((od_mode_flat.dom, Fin[tile_b]), dtype=_T_out_c)
-        for ie0 in ev_mode_flat.dom:
-            for bi0 in loc_out.dom[g]:
-                loc_ev_t[ie0, bi0] = 0.0
-        for io0 in od_mode_flat.dom:
-            for bi1 in loc_out.dom[g]:
-                loc_od_t[io0, bi1] = 0.0
+        loc_ev = scratch((ev_mode_flat.dom, Fin[tile_b]), dtype=_T_out_c)
+        loc_od = scratch((od_mode_flat.dom, Fin[tile_b]), dtype=_T_out_c)
+        for idx_z, loc_z in ((ev_mode_flat, loc_ev), (od_mode_flat, loc_od)):
+            for i0 in idx_z.dom:
+                for bi0 in loc_out.dom[g]:
+                    loc_z[i0, bi0] = 0.0
         for j in d_pos_t.dom[g]:
             for c in d_pos_t.dom[g, j]:
                 d_sum = scratch((Fin[tile_b],), dtype=_T_val_c)
                 d_diff = scratch((Fin[tile_b],), dtype=_T_val_c)
                 for bi_d in d_sum.dom:
-                    dp = d_pos_t[g, j, c, bi_d]
-                    dn = d_neg_t[g, j, c, bi_d]
+                    dp, dn = d_pos_t[g, j, c, bi_d], d_neg_t[g, j, c, bi_d]
                     d_sum[bi_d] = dp + dn
                     d_diff[bi_d] = (dn - dp) if neg_odd else (dp - dn)
                 for re in ev_id.dom[c]:
-                    ie = ev_id[c, re]
-                    w_e = let(rad_e2t_ev[j, ie])
+                    ie, we = ev_id[c, re], let(rad_e2t_ev[j, ev_id[c, re]])
                     for bi in d_sum.dom:
-                        loc_ev_t[ie, bi] += w_e * d_sum[bi]
+                        loc_ev[ie, bi] += we * d_sum[bi]
                 for ro in od_id.dom[c]:
-                    io = od_id[c, ro]
-                    w_o = let(rad_e2t_od[j, io])
+                    io, wo = od_id[c, ro], let(rad_e2t_od[j, od_id[c, ro]])
                     for bi2 in d_diff.dom:
-                        loc_od_t[io, bi2] += w_o * d_diff[bi2]
-        for ie_o in ev_mode_flat.dom:
-            se = ev_mode_flat[ie_o]
-            for bi_e in loc_out.dom[g]:
-                if accumulate:
-                    loc_out[g, bi_e, se] += scale * loc_ev_t[ie_o, bi_e]
-                else:
-                    loc_out[g, bi_e, se] = scale * loc_ev_t[ie_o, bi_e]
-        for io_o in od_mode_flat.dom:
-            so = od_mode_flat[io_o]
-            for bi_o in loc_out.dom[g]:
-                if accumulate:
-                    loc_out[g, bi_o, so] += scale * loc_od_t[io_o, bi_o]
-                else:
-                    loc_out[g, bi_o, so] = scale * loc_od_t[io_o, bi_o]
+                        loc_od[io, bi2] += wo * d_diff[bi2]
+        for lp, mf in ((loc_ev, ev_mode_flat), (loc_od, od_mode_flat)):
+            _emit_bessel_e2l_store(
+                loc_out, lp, mf, scale, g, loc_out.dom[g], accumulate
+            )
 
 
 @kernel
 def taylor_rsr_cyclic_m2m_cpu_kernel(
     mpole_child: Arr[Fin[_n_ch_box_c], Fin[_n_mc_c], _T_val_c],
     child_ids: Arr[
-        Fin[_n_g_c], Fin[tile_p], Fin[2], Fin[2], Fin[2], Fin[_n_ch_box_c]  # noqa: F821
+        Fin[_n_g_c], Fin[tile_p], Fin[2], Fin[2], Fin[2], Fin[_n_ch_box_c]
     ],
     child_valid: Arr[
-        Fin[_n_g_c], Fin[tile_p], Fin[2], Fin[2], Fin[2], _T_mat_c  # noqa: F821
+        Fin[_n_g_c], Fin[tile_p], Fin[2], Fin[2], Fin[2], _T_mat_c
     ],
-    ch_sz: Arr[Fin[_n_mc_c], _T_mat_c],
-    mid_sz: Arr[Fin[_n_mid_c], _T_mat_c],
-    mid_pz: Arr[Fin[_n_mid_c], Fin[2]],
-    par_pz: Arr[Fin[_n_mp_c], Fin[2]],
+    ch_sz: Arr[Fin[_n_mc_c], _T_mat_c], mid_sz: Arr[Fin[_n_mid_c], _T_mat_c],
+    mid_pz: Arr[Fin[_n_mid_c], Fin[2]], par_pz: Arr[Fin[_n_mp_c], Fin[2]],
     t1_col: Arr[Fin[_n_mid_c], _rsr_t1_c, Fin[_n_mc_c]],
     t1_val: Arr[Fin[_n_mid_c], _rsr_t1_c, _T_mat_c],
     t2_col: Arr[Fin[_n_mid_c], _rsr_t2_c, Fin[_n_mid_c]],
@@ -846,17 +734,16 @@ def taylor_rsr_cyclic_m2m_cpu_kernel(
     wm_t_val: Arr[Fin[_n_mid_c], _rsr_wm_c, _T_mat_c],
     wp_t_col: Arr[Fin[_n_mp_c], _rsr_wp_c, Fin[_n_mp_c]],
     wp_t_val: Arr[Fin[_n_mp_c], _rsr_wp_c, _T_mat_c],
-    dst_parent: Arr[
-        Fin[_n_g_c], Fin[tile_p], Distinct[Fin[_n_par_box_c]]  # noqa: F821
-    ],
+    dst_parent: Arr[Fin[_n_g_c], Fin[tile_p], Distinct[Fin[_n_par_box_c]]],
     mpole_parent: Arr[Fin[_n_par_box_c], Fin[_n_mp_c], _T_out_c],
-    *,
-    tile_p: Const[int] = 8,
+    *, tile_p: Const[int] = 8,
 ):
     """Parent-tiled AVX-512 Fused Cyclic ``8 -> 4 -> 2 -> 1`` RSR M2M."""
     for g in child_ids.dom:
+        gd = child_ids.dom[g]
         eo_ch = scratch(
-            (Fin[2], Fin[2], Fin[2], mpole_child.dom[0], Fin[tile_p]), dtype=_T_out_c
+            (Fin[2], Fin[2], Fin[2], mpole_child.dom[0], Fin[tile_p]),
+            dtype=_T_out_c,
         )
         u1 = scratch((Fin[2], Fin[2], mid_pz.dom, Fin[tile_p]), dtype=_T_out_c)
         w1 = scratch((Fin[2], Fin[2], mid_pz.dom, Fin[tile_p]), dtype=_T_out_c)
@@ -865,94 +752,31 @@ def taylor_rsr_cyclic_m2m_cpu_kernel(
         t2 = scratch((Fin[2], mid_pz.dom, Fin[tile_p]), dtype=_T_out_c)
         ux = scratch((Fin[2], mid_pz.dom, Fin[tile_p]), dtype=_T_out_c)
         par_t = scratch((par_pz.dom, Fin[tile_p]), dtype=_T_out_c)
-
         for sx in ux.dom:
             for sy in w1.dom[sx]:
                 for mu0 in mpole_child.dom[0]:
                     sz_c = let(ch_sz[mu0])
-                    for bi0 in child_ids.dom[g]:
+                    for bi0 in gd:
                         mp0 = (
                             child_valid[g, bi0, 0, sy, sx]
                             * mpole_child[child_ids[g, bi0, 0, sy, sx], mu0]
                         )
                         mn0 = (
-                            sz_c
-                            * child_valid[g, bi0, 1, sy, sx]
+                            sz_c * child_valid[g, bi0, 1, sy, sx]
                             * mpole_child[child_ids[g, bi0, 1, sy, sx], mu0]
                         )
                         eo_ch[sx, sy, 0, mu0, bi0] = mp0 + mn0
                         eo_ch[sx, sy, 1, mu0, bi0] = mp0 - mn0
-
-                for r0 in mid_pz.dom:
-                    p0 = mid_pz[r0]
-                    for bi_z0 in u1.dom[sx, sy, r0]:
-                        u1[sx, sy, r0, bi_z0] = 0.0
-                    for j0 in t1_col.dom[r0]:
-                        c0 = t1_col[r0, j0]
-                        w0 = let(t1_val[r0, j0])
-                        for bi_t0 in u1.dom[sx, sy, r0]:
-                            u1[sx, sy, r0, bi_t0] += (
-                                w0 * eo_ch[sx, sy, p0, c0, bi_t0]
-                            )
-
-                for r1 in mid_pz.dom:
-                    for bi_z1 in w1.dom[sx, sy, r1]:
-                        w1[sx, sy, r1, bi_z1] = 0.0
-                    for j1 in wm_t_col.dom[r1]:
-                        c1 = wm_t_col[r1, j1]
-                        w1v = let(wm_t_val[r1, j1])
-                        for bi_w1 in w1.dom[sx, sy, r1]:
-                            w1[sx, sy, r1, bi_w1] += w1v * u1[sx, sy, c1, bi_w1]
-
-            for r2e in mid_pz.dom:
-                sz_m2 = let(mid_sz[r2e])
-                for bi_e2 in child_ids.dom[g]:
-                    up2 = w1[sx, 0, r2e, bi_e2]
-                    un2 = sz_m2 * w1[sx, 1, r2e, bi_e2]
-                    eo_m[sx, 0, r2e, bi_e2] = up2 + un2
-                    eo_m[sx, 1, r2e, bi_e2] = up2 - un2
-
-            for r2 in mid_pz.dom:
-                p2 = mid_pz[r2]
-                for bi_z2 in t2.dom[sx, r2]:
-                    t2[sx, r2, bi_z2] = 0.0
-                for j2 in t2_col.dom[r2]:
-                    c2 = t2_col[r2, j2]
-                    w2 = let(t2_val[r2, j2])
-                    for bi_t2 in t2.dom[sx, r2]:
-                        t2[sx, r2, bi_t2] += w2 * eo_m[sx, p2, c2, bi_t2]
-
-            for r3 in mid_pz.dom:
-                for bi_z3 in ux.dom[sx, r3]:
-                    ux[sx, r3, bi_z3] = 0.0
-                for j3 in wm_t_col.dom[r3]:
-                    c3 = wm_t_col[r3, j3]
-                    w3 = let(wm_t_val[r3, j3])
-                    for bi_w3 in ux.dom[sx, r3]:
-                        ux[sx, r3, bi_w3] += w3 * t2[sx, c3, bi_w3]
-
-        for r4e in mid_pz.dom:
-            sz_m4 = let(mid_sz[r4e])
-            for bi_e4 in child_ids.dom[g]:
-                up4 = ux[0, r4e, bi_e4]
-                un4 = sz_m4 * ux[1, r4e, bi_e4]
-                eo_x[0, r4e, bi_e4] = up4 + un4
-                eo_x[1, r4e, bi_e4] = up4 - un4
-
-        for r4 in par_pz.dom:
-            p4 = par_pz[r4]
-            for bi_z4 in par_t.dom[r4]:
-                par_t[r4, bi_z4] = 0.0
-            for j4 in t3_col.dom[r4]:
-                c4 = t3_col[r4, j4]
-                w4 = let(t3_val[r4, j4])
-                for bi_t4 in par_t.dom[r4]:
-                    par_t[r4, bi_t4] += w4 * eo_x[p4, c4, bi_t4]
-
+                _emit_rsr_csr(t1_col, t1_val, eo_ch, u1, (sx, sy), gd, pz=mid_pz)
+                _emit_rsr_csr(wm_t_col, wm_t_val, u1, w1, (sx, sy), gd)
+            _emit_rsr_eo_fold(mid_sz, w1, eo_m, (sx,), (sx,), gd)
+            _emit_rsr_csr(t2_col, t2_val, eo_m, t2, (sx,), gd, pz=mid_pz)
+            _emit_rsr_csr(wm_t_col, wm_t_val, t2, ux, (sx,), gd)
+        _emit_rsr_eo_fold(mid_sz, ux, eo_x, (), (), gd)
+        _emit_rsr_csr(t3_col, t3_val, eo_x, par_t, (), gd, pz=par_pz)
         for r5 in par_pz.dom:
             for j5 in wp_t_col.dom[r5]:
-                c5 = wp_t_col[r5, j5]
-                w5 = let(wp_t_val[r5, j5])
+                c5, w5 = wp_t_col[r5, j5], let(wp_t_val[r5, j5])
                 for bi_w5 in par_t.dom[r5]:
                     mpole_parent[dst_parent[g, bi_w5], r5] += w5 * par_t[c5, bi_w5]
 
@@ -960,9 +784,8 @@ def taylor_rsr_cyclic_m2m_cpu_kernel(
 @kernel
 def taylor_rsr_cyclic_l2l_cpu_kernel(
     loc_parent: Arr[Fin[_n_par_box_c], Fin[_n_mp_c], _T_val_c],
-    src_parent: Arr[Fin[_n_g_c], Fin[tile_p], Fin[_n_par_box_c]],  # noqa: F821
-    ch_sz: Arr[Fin[_n_mc_c], _T_mat_c],
-    mid_sz: Arr[Fin[_n_mid_c], _T_mat_c],
+    src_parent: Arr[Fin[_n_g_c], Fin[tile_p], Fin[_n_par_box_c]],
+    ch_sz: Arr[Fin[_n_mc_c], _T_mat_c], mid_sz: Arr[Fin[_n_mid_c], _T_mat_c],
     wp_col: Arr[Fin[_n_mp_c], _rsr_wp_c, Fin[_n_mp_c]],
     wp_val: Arr[Fin[_n_mp_c], _rsr_wp_c, _T_mat_c],
     wm_col: Arr[Fin[_n_mid_c], _rsr_wm_c, Fin[_n_mid_c]],
@@ -980,14 +803,14 @@ def taylor_rsr_cyclic_l2l_cpu_kernel(
     t1o_col: Arr[Fin[_n_mc_c], _rsr_t1o_c, Fin[_n_mid_c]],
     t1o_val: Arr[Fin[_n_mc_c], _rsr_t1o_c, _T_mat_c],
     grp_child_dst: Arr[Fin[_n_g_c], _rsr_oct_ch_c, Distinct[Fin[_n_ch_box_c]]],
-    grp_child_bi: Arr[Fin[_n_g_c], _rsr_oct_ch_c, Fin[tile_p]],  # noqa: F821
+    grp_child_bi: Arr[Fin[_n_g_c], _rsr_oct_ch_c, Fin[tile_p]],
     grp_child_oct: Arr[Fin[_n_g_c], _rsr_oct_ch_c, Fin[8]],
     loc_child: Arr[Fin[_n_ch_box_c], Fin[_n_mc_c], _T_out_c],
-    *,
-    tile_p: Const[int] = 8,
+    *, tile_p: Const[int] = 8,
 ):
     """Parent-tiled AVX-512 Fused Cyclic ``1 -> 2 -> 4 -> 8`` RSR L2L."""
     for g in src_parent.dom:
+        gd = src_parent.dom[g]
         lp_t = scratch((loc_parent.dom[0], Fin[tile_p]), dtype=_T_out_c)
         v0 = scratch((loc_parent.dom[0], Fin[tile_p]), dtype=_T_out_c)
         vx = scratch((Fin[2], mid_sz.dom, Fin[tile_p]), dtype=_T_out_c)
@@ -995,105 +818,30 @@ def taylor_rsr_cyclic_l2l_cpu_kernel(
         vy = scratch((Fin[2], Fin[2], mid_sz.dom, Fin[tile_p]), dtype=_T_out_c)
         vz_in = scratch((Fin[2], Fin[2], mid_sz.dom, Fin[tile_p]), dtype=_T_out_c)
         vc_all = scratch((Fin[8], ch_sz.dom, Fin[tile_p]), dtype=_T_out_c)
-
         for r_in in loc_parent.dom[0]:
-            for bi_in in src_parent.dom[g]:
+            for bi_in in gd:
                 lp_t[r_in, bi_in] = loc_parent[src_parent[g, bi_in], r_in]
-        for r0 in wp_col.dom:
-            for bi_z0 in v0.dom[r0]:
-                v0[r0, bi_z0] = 0.0
-            for j0 in wp_col.dom[r0]:
-                c0 = wp_col[r0, j0]
-                w0 = let(wp_val[r0, j0])
-                for bi_w0 in v0.dom[r0]:
-                    v0[r0, bi_w0] += w0 * lp_t[c0, bi_w0]
-
-        for r1 in mid_sz.dom:
-            sz_m1 = let(mid_sz[r1])
-            for bi_z1 in vx.dom[0, r1]:
-                vx[0, r1, bi_z1] = 0.0
-                vx[1, r1, bi_z1] = 0.0
-            for j1e in t3e_col.dom[r1]:
-                c1e = t3e_col[r1, j1e]
-                w1e = let(t3e_val[r1, j1e])
-                for bi_e1 in vx.dom[0, r1]:
-                    ve1 = w1e * v0[c1e, bi_e1]
-                    vx[0, r1, bi_e1] += ve1
-                    vx[1, r1, bi_e1] += sz_m1 * ve1
-            for j1o in t3o_col.dom[r1]:
-                c1o = t3o_col[r1, j1o]
-                w1o = let(t3o_val[r1, j1o])
-                for bi_o1 in vx.dom[0, r1]:
-                    vo1 = w1o * v0[c1o, bi_o1]
-                    vx[0, r1, bi_o1] += vo1
-                    vx[1, r1, bi_o1] -= sz_m1 * vo1
-
+        _emit_rsr_csr(wp_col, wp_val, lp_t, v0, (), gd)
+        _emit_rsr_eo_split(
+            mid_sz, t3e_col, t3e_val, t3o_col, t3o_val, v0, vx, (), (0,), (1,), gd
+        )
         for sx in vx.dom:
-            for r2 in wm_col.dom:
-                for bi_z2 in vy_in.dom[sx, r2]:
-                    vy_in[sx, r2, bi_z2] = 0.0
-                for j2 in wm_col.dom[r2]:
-                    c2 = wm_col[r2, j2]
-                    w2 = let(wm_val[r2, j2])
-                    for bi_w2 in vy_in.dom[sx, r2]:
-                        vy_in[sx, r2, bi_w2] += w2 * vx[sx, c2, bi_w2]
-
-            for r3 in mid_sz.dom:
-                sz_m3 = let(mid_sz[r3])
-                for bi_z3 in vy.dom[sx, 0, r3]:
-                    vy[sx, 0, r3, bi_z3] = 0.0
-                    vy[sx, 1, r3, bi_z3] = 0.0
-                for j3e in t2e_col.dom[r3]:
-                    c3e = t2e_col[r3, j3e]
-                    w3e = let(t2e_val[r3, j3e])
-                    for bi_e3 in vy.dom[sx, 0, r3]:
-                        ve3 = w3e * vy_in[sx, c3e, bi_e3]
-                        vy[sx, 0, r3, bi_e3] += ve3
-                        vy[sx, 1, r3, bi_e3] += sz_m3 * ve3
-                for j3o in t2o_col.dom[r3]:
-                    c3o = t2o_col[r3, j3o]
-                    w3o = let(t2o_val[r3, j3o])
-                    for bi_o3 in vy.dom[sx, 0, r3]:
-                        vo3 = w3o * vy_in[sx, c3o, bi_o3]
-                        vy[sx, 0, r3, bi_o3] += vo3
-                        vy[sx, 1, r3, bi_o3] -= sz_m3 * vo3
-
+            _emit_rsr_csr(wm_col, wm_val, vx, vy_in, (sx,), gd)
+            _emit_rsr_eo_split(
+                mid_sz, t2e_col, t2e_val, t2o_col, t2o_val,
+                vy_in, vy, (sx,), (sx, 0), (sx, 1), gd,
+            )
             for sy in vy.dom[sx]:
-                for r4 in wm_col.dom:
-                    for bi_z4 in vz_in.dom[sx, sy, r4]:
-                        vz_in[sx, sy, r4, bi_z4] = 0.0
-                    for j4 in wm_col.dom[r4]:
-                        c4 = wm_col[r4, j4]
-                        w4 = let(wm_val[r4, j4])
-                        for bi_w4 in vz_in.dom[sx, sy, r4]:
-                            vz_in[sx, sy, r4, bi_w4] += w4 * vy[sx, sy, c4, bi_w4]
-
-                for r5 in ch_sz.dom:
-                    sz_c5 = let(ch_sz[r5])
-                    oc_p = sx + sy * 2
-                    oc_n = oc_p + 4
-                    for bi_z5 in vc_all.dom[0, r5]:
-                        vc_all[oc_p, r5, bi_z5] = 0.0
-                        vc_all[oc_n, r5, bi_z5] = 0.0
-                    for j5e in t1e_col.dom[r5]:
-                        c5e = t1e_col[r5, j5e]
-                        w5e = let(t1e_val[r5, j5e])
-                        for bi_e5 in vc_all.dom[0, r5]:
-                            ve5 = w5e * vz_in[sx, sy, c5e, bi_e5]
-                            vc_all[oc_p, r5, bi_e5] += ve5
-                            vc_all[oc_n, r5, bi_e5] += sz_c5 * ve5
-                    for j5o in t1o_col.dom[r5]:
-                        c5o = t1o_col[r5, j5o]
-                        w5o = let(t1o_val[r5, j5o])
-                        for bi_o5 in vc_all.dom[0, r5]:
-                            vo5 = w5o * vz_in[sx, sy, c5o, bi_o5]
-                            vc_all[oc_p, r5, bi_o5] += vo5
-                            vc_all[oc_n, r5, bi_o5] -= sz_c5 * vo5
-
+                _emit_rsr_csr(wm_col, wm_val, vy, vz_in, (sx, sy), gd)
+                oc_p = sx + sy * 2
+                _emit_rsr_eo_split(
+                    ch_sz, t1e_col, t1e_val, t1o_col, t1o_val,
+                    vz_in, vc_all, (sx, sy), (oc_p,), (oc_p + 4,), gd,
+                )
         for ic in grp_child_dst.dom[g]:
-            dst = grp_child_dst[g, ic]
-            bi_sc = grp_child_bi[g, ic]
-            oc_sc = grp_child_oct[g, ic]
+            dst, bi_sc, oc_sc = (
+                grp_child_dst[g, ic], grp_child_bi[g, ic], grp_child_oct[g, ic]
+            )
             for mu_out in ch_sz.dom:
                 loc_child[dst, mu_out] += vc_all[oc_sc, mu_out, bi_sc]
 
@@ -1104,9 +852,7 @@ def taylor_l2p_contig_cpu_kernel(
     src_idx: Arr[Fin[_n_boxes_c], Fin[_n_src_c]],
     l2p_mat_t: Arr[Fin[_n_q_c], Fin[_n_modes_c], _T_mat_c],
     box_gidx: Arr[Fin[_n_boxes_c], Fin[_n_q_c], Distinct[Fin[_n_pts_c]]],
-    pot: Arr[Fin[_n_pts_c], _T_out_c],
-    *,
-    accumulate: Const[bool] = False,
+    pot: Arr[Fin[_n_pts_c], _T_out_c], *, accumulate: Const[bool] = False,
 ):
     """Unit-stride AVX-512 volume ``L2P`` with transposed ``l2p_mat_t``."""
     for b in src_idx.dom:

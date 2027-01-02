@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     import pyopencl as cl
     import pyopencl.array
 
+_C = np.ascontiguousarray
+
 
 class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     """Self-contained leaf-stage accelerator attached to an
@@ -99,21 +101,15 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         parsed_srcs: list[_ParsedPDEKernel] = []
         for sk in src_knls:
             ps = _parse_pde_kernel(sk, kkw)
-            if (
-                ps is None
-                or ps.base_kernel != ref0.base_kernel
-                or ps.tgt_deriv_order != 0
-            ):
+            if ps is None or ps.base_kernel != ref0.base_kernel or ps.tgt_deriv_order:
                 return False, f"unsupported expansion source kernel {sk!r}"
             parsed_srcs.append(ps)
         su = getattr(wrangler.tree_indep, "strength_usage", None)
         if su is not None and (
             len(su) != len(parsed_srcs)
             or any(
-                isinstance(u, bool)
-                or not isinstance(u, (int, np.integer))
-                or int(u) < 0
-                for u in su
+                isinstance(u, bool) or not isinstance(u, (int, np.integer))
+                or int(u) < 0 for u in su
             )
         ):
             return False, f"unsupported strength_usage={su!r}"
@@ -122,10 +118,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             mismatch = (
                 sorted(pk.src_axes) != sorted(parsed_srcs[0].src_axes)
                 if len(parsed_srcs) == 1
-                else (
-                    pk.src_deriv_order != 0
-                    and tuple(sorted(pk.src_axes)) not in allowed
-                )
+                else (pk.src_deriv_order != 0 and tuple(sorted(pk.src_axes)) not in allowed)
             )
             if mismatch:
                 src_lbl = src_knls[0] if len(parsed_srcs) == 1 else src_knls
@@ -137,29 +130,16 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         for o in sorted({int(v) for v in wrangler.level_orders}):
             mp = wrangler.tree_indep.multipole_expansion(o)
             loc = wrangler.tree_indep.local_expansion(o)
-            if not isinstance(
-                mp, sem.LinearPDEConformingVolumeTaylorMultipoleExpansion
-            ):
-                return (
-                    False,
-                    f"multipole expansion {type(mp).__name__} is not "
-                    "LinearPDEConforming",
-                )
-            if not isinstance(
-                loc, sel.LinearPDEConformingVolumeTaylorLocalExpansion
-            ):
-                return (
-                    False,
-                    f"local expansion {type(loc).__name__} is not "
-                    "LinearPDEConforming",
-                )
+            if not isinstance(mp, sem.LinearPDEConformingVolumeTaylorMultipoleExpansion):
+                return False, f"multipole expansion {type(mp).__name__} is not LinearPDEConforming"
+            if not isinstance(loc, sel.LinearPDEConformingVolumeTaylorLocalExpansion):
+                return False, f"local expansion {type(loc).__name__} is not LinearPDEConforming"
         return True, "ok"
 
     def _probe_e2p(
         self, loc_exp: Any, out_knl: Any, pts_c_unit: np.ndarray,
         b_ext: float, rscale: float, col_indices: list[int] | None = None,
     ) -> np.ndarray:
-        """Probe Sumpy ``E2PFromSingleBox(loc_exp, [out_knl])`` at *b_ext*."""
         return self._probe_sumpy_e2p_basis(
             self.wrangler._actx, loc_exp, out_knl, pts_c_unit, b_ext, rscale,
             dim=int(self.wrangler.tree.dimensions), col_indices=col_indices,
@@ -171,37 +151,26 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self, mp_exp: Any, source_kernels: list[Any], pts_c_unit: np.ndarray,
         w_c_unit: np.ndarray, V_src: np.ndarray, b_ext: float, rscale: float,
     ) -> np.ndarray:
-        """Probe Sumpy ``P2EFromSingleBox(mp_exp, source_kernels)`` at *b_ext*."""
         from sumpy.p2e import P2EFromSingleBox
 
         actx, dim = self.wrangler._actx, int(self.wrangler.tree.dimensions)
         n_q, n_src = V_src.shape
         str_dt = np.complex128 if self.dtype.kind == "c" else np.float64
-        str_p = np.ascontiguousarray(
-            ((b_ext**dim) * w_c_unit[:, None] * V_src).T.ravel(), dtype=str_dt
-        )
-        starts = _compact_index_array(
-            np.arange(n_src + 1, dtype=np.int64) * int(n_q)
-        )
-        mp_dev = _unwrap_single(
-            P2EFromSingleBox(mp_exp, source_kernels)(
-                actx,
-                centers=actx.from_numpy(np.zeros((dim, n_src), dtype=np.float64)),
-                sources=actx.from_numpy(np.tile(b_ext * pts_c_unit, (1, n_src))),
-                source_boxes=actx.from_numpy(np.arange(n_src, dtype=np.int32)),
-                box_source_starts=actx.from_numpy(starts),
-                box_source_counts_nonchild=actx.from_numpy(
-                    np.full(n_src, n_q, dtype=np.int32)
-                ),
-                strengths=[actx.from_numpy(str_p)], rscale=float(rscale),
-                nboxes=n_src, tgt_base_ibox=0,
-                **(self.wrangler.kernel_extra_kwargs or {}),
-            )
-        )
-        return np.ascontiguousarray(actx.to_numpy(mp_dev).T, dtype=self.dtype)
+        str_p = _C(((b_ext**dim) * w_c_unit[:, None] * V_src).T.ravel(), str_dt)
+        starts = _compact_index_array(np.arange(n_src + 1, dtype=np.int64) * int(n_q))
+        mp_dev = _unwrap_single(P2EFromSingleBox(mp_exp, source_kernels)(
+            actx, centers=actx.from_numpy(np.zeros((dim, n_src), np.float64)),
+            sources=actx.from_numpy(np.tile(b_ext * pts_c_unit, (1, n_src))),
+            source_boxes=actx.from_numpy(np.arange(n_src, dtype=np.int32)),
+            box_source_starts=actx.from_numpy(starts),
+            box_source_counts_nonchild=actx.from_numpy(np.full(n_src, n_q, np.int32)),
+            strengths=[actx.from_numpy(str_p)], rscale=float(rscale),
+            nboxes=n_src, tgt_base_ibox=0,
+            **(self.wrangler.kernel_extra_kwargs or {}),
+        ))
+        return _C(actx.to_numpy(mp_dev).T, dtype=self.dtype)
 
     def _ensure_setup(self) -> None:
-        """Build shared List 1 tables, Sumpy Chebyshev P2M, and fused L2P."""
         if self._setup_done:
             return
         _, cla = _require_pyopencl()
@@ -216,22 +185,19 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         assert len(parsed_srcs) == len(src_knls)
         raw_su = getattr(w.tree_indep, "strength_usage", None)
         strength_usage = (
-            tuple(int(u) for u in raw_su)
-            if raw_su is not None else tuple(range(len(parsed_srcs)))
+            tuple(int(u) for u in raw_su) if raw_su is not None
+            else tuple(range(len(parsed_srcs)))
         )
 
         def _probe_basis(
             loc_H: Any, base_knl: Any, pts_u: np.ndarray, deg_H: int,
             n_tgt_H: int, b_l: float | None, lv: int | None,
         ) -> np.ndarray:
-            """Probe Sumpy conforming Taylor basis on unit or level *lv* box."""
             if lv is None or b_l is None:
                 return self._probe_e2p(loc_H, base_knl, pts_u, 1.0, 1.0)
             ord_lv = int(w.level_orders[lv])
             loc_lv = w.tree_indep.local_expansion(ord_lv)
-            use_rs = bool(
-                getattr(loc_lv, "use_rscale", getattr(loc_H, "use_rscale", True))
-            )
+            use_rs = bool(getattr(loc_lv, "use_rscale", getattr(loc_H, "use_rscale", True)))
             rs_l = float(w.level_to_rscale(lv)) if use_rs else 1.0
             if ord_lv >= deg_H:
                 return self._probe_e2p(
@@ -250,8 +216,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         )
         c = self._setup_common(
             device_tree=tree, root_extent=float(tree.root_extent),
-            nsources=int(tree.nsources), dim=dim, dtype=dtype,
-            inv_scale_factor=1.0,
+            nsources=int(tree.nsources), dim=dim, dtype=dtype, inv_scale_factor=1.0,
             raw_counts=tree.box_target_counts_nonchild.get(queue),
             box_centers_host=tree.box_centers.get(queue),
             box_levels_host=tree.box_levels.get(queue).astype(np.int32),
@@ -289,26 +254,18 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                     (pack_p2m(mp, sk, 1.0, 1.0), ps.src_deriv_order)
                     for sk, ps in zip(src_knls, parsed_srcs, strict=True)
                 ]
-                self._p2m_by_order[ov] = (
-                    pmats, degs, bool(getattr(mp, "use_rscale", True))
-                )
+                self._p2m_by_order[ov] = (pmats, degs, bool(getattr(mp, "use_rscale", True)))
         else:
             for lv in self._active_src_levels:
                 mp = w.tree_indep.multipole_expansion(int(w.level_orders[lv]))
                 b_l = float(tree.root_extent) * (0.5**lv)
-                rs_l = (
-                    float(w.level_to_rscale(lv))
-                    if bool(getattr(mp, "use_rscale", True)) else 1.0
-                )
-                self._p2m_by_lev[lv] = [
-                    pack_p2m(mp, sk, b_l, rs_l) for sk in src_knls
-                ]
+                rs_l = float(w.level_to_rscale(lv)) if bool(getattr(mp, "use_rscale", True)) else 1.0
+                self._p2m_by_lev[lv] = [pack_p2m(mp, sk, b_l, rs_l) for sk in src_knls]
 
         def _tail_oct(
             loc_exp: Any, out_knl: Any, b_e: float, r_s: float,
             cols: list[int], pf: int, loc_ids: list[Any],
         ) -> _ParitySparseMatrixDev | None:
-            """Probe and fold high-order local tail columns into octant format."""
             if cfg.truncate_l2p or not cols:
                 return None
             mt = self._probe_e2p(loc_exp, out_knl, pts_u, b_e, r_s, col_indices=cols)
@@ -317,7 +274,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             )
 
         def _pack_mq(m_mat: np.ndarray | None, nc: int) -> Any:
-            """Pack optional basis-change matrix ``M_H_to_Q`` into parity CSR."""
             if m_mat is None:
                 return None
             dm = _mask_cross_parity(m_mat[:, :nc], h_par, h_par_raw[:nc])
@@ -352,35 +308,25 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                         if ov not in uc:
                             uc[ov] = (
                                 _pack_mq(c["m_h_to_q_unit"], n_copy),
-                                _tail_oct(
-                                    loc_exp, out_knl, 1.0, 1.0, t_cols, 0, l_ids
-                                ),
+                                _tail_oct(loc_exp, out_knl, 1.0, 1.0, t_cols, 0, l_ids),
                             )
                         d_pmat, tail_oct = uc[ov]
                         h_sc = ((b_l / rs_l) ** l_degs[:n_copy]).astype(far_dt)
                         t_sc = ((b_l / rs_l) ** l_degs[n_raw_H:]).astype(far_dt)
                     else:
                         d_pmat = _pack_mq(c["m_h_to_q_by_lev"].get(lv), n_copy)
-                        tail_oct = _tail_oct(
-                            loc_exp, out_knl, b_l, rs_l, t_cols, 0, l_ids
-                        )
+                        tail_oct = _tail_oct(loc_exp, out_knl, b_l, rs_l, t_cols, 0, l_ids)
                         h_sc = np.ones(n_copy, dtype=far_dt)
                         t_sc = np.ones(max(n_loc - n_raw_H, 0), dtype=far_dt)
                     is_da, t_off = d_pmat is None, n_raw_H
-                    t_sc_d = (
-                        cla.to_device(queue, t_sc) if tail_oct is not None else None
-                    )
                 else:
                     mdeg = deg_H + t_ord if self.is_homogeneous else deg_H
                     ccols = [i for i, d in enumerate(l_degs.tolist()) if d <= mdeg]
                     n_copy = len(ccols)
                     assert ccols == list(range(n_copy)), (
-                        "Expected ascending total-degree ordering in "
-                        "Sumpy local expansion"
+                        "Expected ascending total-degree ordering in Sumpy local expansion"
                     )
-                    cpars = [
-                        _mode_parity(l_ids[i]) ^ pk.tgt_parity_flip for i in ccols
-                    ]
+                    cpars = [_mode_parity(l_ids[i]) ^ pk.tgt_parity_flip for i in ccols]
                     is_da = False
                     if self.is_homogeneous:
                         if ov not in uc:
@@ -402,16 +348,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                             )
                         d_pmat, tail_oct = uc[ov]
                         fac = b_l ** (-t_ord)
-                        h_sc = (fac * ((b_l / rs_l) ** l_degs[:n_copy])).astype(
-                            far_dt
-                        )
-                        t_sc = (fac * ((b_l / rs_l) ** l_degs[n_copy:])).astype(
-                            far_dt
-                        )
-                        t_sc_d = (
-                            cla.to_device(queue, t_sc)
-                            if tail_oct is not None else None
-                        )
+                        h_sc = (fac * ((b_l / rs_l) ** l_degs[:n_copy])).astype(far_dt)
+                        t_sc = (fac * ((b_l / rs_l) ** l_degs[n_copy:])).astype(far_dt)
                         t_off = n_copy
                     else:
                         n_pr = n_loc if not cfg.truncate_l2p else n_copy
@@ -419,25 +357,23 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                             loc_exp, out_knl, pts_u, b_l, rs_l,
                             col_indices=list(range(n_pr)),
                         )
-                        rem_p = [
-                            _mode_parity(mi) ^ pk.tgt_parity_flip for mi in l_ids
-                        ]
+                        rem_p = [_mode_parity(mi) ^ pk.tgt_parity_flip for mi in l_ids]
                         d_pmat, tail_oct = self._project_l2p_and_tail(
                             c["P_H_base_by_lev"][lv], c["V_H_base_by_lev"][lv],
                             vk_all, w_u, n_copy=n_copy, proj_dt=dtype,
                             pack_dt=far_dt, truncate=bool(cfg.truncate_l2p),
                             h_par=h_par, copy_pars=cpars, rem_pars=rem_p,
                         )
-                        h_sc, t_off = np.ones(n_copy, dtype=far_dt), 0
-                        t_sc_d = (
-                            cla.to_device(queue, np.ones(n_loc, dtype=far_dt))
-                            if tail_oct is not None else None
+                        h_sc, t_sc, t_off = (
+                            np.ones(n_copy, far_dt), np.ones(n_loc, far_dt), 0
                         )
                 l2p_by_lev[lv] = {
                     "is_direct_add": is_da, "n_copy": n_copy,
                     "h_scale_dev": cla.to_device(queue, h_sc), "D_pmat": d_pmat,
                     "tail_offset": t_off, "tail_oct_pmat": tail_oct,
-                    "tail_scale_dev": t_sc_d,
+                    "tail_scale_dev": (
+                        cla.to_device(queue, t_sc) if tail_oct is not None else None
+                    ),
                 }
             st.l2p_by_lev = l2p_by_lev
 
@@ -447,7 +383,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self._setup_done = True
 
     def _alloc_output_zeros(self, n_rhs: int | None = None) -> Any:
-        """Allocate zeroed single-RHS or batched output buffers per kernel."""
         _, cla = _require_pyopencl()
         w = self.wrangler
         if n_rhs is None:
@@ -466,7 +401,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self, lev: int, s_idx: int, src_lev_start_ibox: int,
         src_boxes_host: np.ndarray, start: int, stop: int,
     ) -> tuple[_ParitySparseMatrixDev, Any, Any, Any]:
-        """Resolve P2M matrix and cached level index/scale arrays."""
         _, cla = _require_pyopencl()
         w, queue = self.wrangler, self.wrangler.queue
         if self.is_homogeneous:
@@ -486,10 +420,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 rs_l = float(w.level_to_rscale(lev)) if use_rs else 1.0
                 sc = (b_l ** (self.dim - src_d)) * ((b_l / rs_l) ** mp_degs)
                 out_sc = cla.to_device(queue, sc.astype(self.far_dtype))
-            dst_ids = (lb - int(src_lev_start_ibox)).astype(np.int32)
             self._p2m_level_cache[key] = (
                 cla.to_device(queue, self._box_to_active[lb].astype(np.int32)),
-                cla.to_device(queue, dst_ids),
+                cla.to_device(queue, (lb - int(src_lev_start_ibox)).astype(np.int32)),
                 out_sc,
             )
         return pmat, *self._p2m_level_cache[key]
@@ -497,7 +430,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     def _cast_far_src(
         self, src_act: pyopencl.array.Array, s_evt: cl.Event
     ) -> tuple[pyopencl.array.Array, cl.Event]:
-        """Cast encoded source modes to ``self.far_dtype`` if narrower."""
         q = self.wrangler.queue
         if np.dtype(src_act.dtype) == self.far_dtype:
             return src_act, s_evt
@@ -508,7 +440,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     def _get_level_starts(
         self, kind: str, level_starts_dev: Any, boxes_dev: Any
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Cache host P2M or L2P level-start and box-index arrays."""
         s_attr = f"_{kind}_level_starts_host"
         b_attr = f"_{kind}_{'src' if kind == 'p2m' else 'tgt'}_boxes_host"
         if getattr(self, s_attr) is None:
@@ -521,18 +452,17 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self, level_start_source_box_nrs: Any, source_boxes: Any,
         src_weights: Any, *, rhs_axis: int | None,
     ) -> tuple[Any, Any]:
-        """Unified single-RHS and batched Sumpy Chebyshev modal P2M."""
         cl, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
-        t0 = w._start_stage_timing()
-        q, actx, batched = w.queue, w._actx, rhs_axis is not None
+        t0, q, actx, batched = (
+            w._start_stage_timing(), w.queue, w._actx, rhs_axis is not None
+        )
         lstarts, sboxes_h = self._get_level_starts(
             "p2m", level_start_source_box_nrs, source_boxes
         )
         can_cache = (
-            len(self._parsed_srcs) == 1
-            and self.config.reuse_encoded_src
+            len(self._parsed_srcs) == 1 and self.config.reuse_encoded_src
             and getattr(w, "_pde_driver_pass_active", False)
         )
         if batched:
@@ -543,8 +473,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             self._cached_src_raw_batch = self._cached_src_act_batch = None
         else:
             fields = src_weights
-            self._cached_src_raw = self._cached_src_act = None
-            self._cached_src_w0_dev = None
+            self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
 
         enc_u: dict[int, tuple[Any, Any, Any]] = {}
         n_rhs = 1
@@ -557,8 +486,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 n_rhs = int(sw.shape[0])
                 sr, sa, sev = self._encode_src_modes_batch(sw, is_weighted=True)
             else:
-                f_u: Any = fields[u_idx]
-                sw = f_u.with_queue(q)
+                sw = fields[u_idx].with_queue(q)
                 sr, sa, sev = self._encode_src_modes(sw, is_weighted=True)
             enc_u[u_idx] = (sr, sa, sev)
             if can_cache:
@@ -609,8 +537,8 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 else:
                     n_lk = n_lv * n_rhs
                     mp_b = cla.empty(
-                        q, (n_lv, n_rhs, pmat.n_out),
-                        dtype=self.far_dtype, allocator=self._mem_pool,
+                        q, (n_lv, n_rhs, pmat.n_out), self.far_dtype,
+                        allocator=self._mem_pool,
                     )
                     evt = self._run_parity_matvec(
                         s_far.reshape(n_act_tot, self.n_src), pmat,
@@ -629,7 +557,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                             mp_h[dst_h] += mp_bh[:, k_i, :]
                         else:
                             mp_h[dst_h] = mp_bh[:, k_i, :]
-                        mp_v.set(np.ascontiguousarray(mp_h), queue=q)
+                        mp_v.set(_C(mp_h), queue=q)
                     evt = cl.enqueue_marker(q)
             evt_last = evt
         return mpoles, w._stage_timing(t0)
@@ -655,7 +583,6 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
     def _eval_direct_core(
         self, mode_coefs: Any, *, defer_decode: bool, rhs_axis: int | None
     ) -> tuple[Any, Any]:
-        """Unified single-RHS and multi-RHS compressed List 1 evaluation."""
         _, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
@@ -681,16 +608,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             c_raw, c_act, c_w0 = (
                 self._cached_src_raw, self._cached_src_act, self._cached_src_w0_dev
             )
-            self._cached_src_raw = self._cached_src_act = None
-            self._cached_src_w0_dev = None
+            self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
             can_reuse = (
                 self.config.reuse_encoded_src
                 and getattr(w, "_pde_driver_pass_active", False)
                 and c_act is not None and c_raw is not None and c_w0 is not None
             )
             if (
-                can_reuse
-                and self.config.verify_reuse_encoded_src
+                can_reuse and self.config.verify_reuse_encoded_src
                 and not getattr(w, "_pde_canonical_src_weights", False)
             ):
                 assert c_w0 is not None
@@ -715,14 +640,10 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             sr, sa, evt = enc(f_dev, is_weighted=False)
 
         pot = self._alloc_output_zeros(n_rhs)
-        ev_fn = (
-            self._eval_direct_target_batch if batched else self._eval_direct_target
-        )
+        ev_fn = self._eval_direct_target_batch if batched else self._eval_direct_target
         pending: list[Any] = []
         for k_idx, st in enumerate(self._target_states):
-            u_H, evt = ev_fn(
-                st, sr, sa, pot[k_idx], defer_decode=defer_decode, evt=evt
-            )
+            u_H, evt = ev_fn(st, sr, sa, pot[k_idx], defer_decode=defer_decode, evt=evt)
             if u_H is not None:
                 pending.append(u_H)
             pot[k_idx].add_event(evt)
@@ -737,8 +658,7 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 evt.wait()
                 pot = obj_array_1d([
                     cla.to_device(q, h) if in_is_dev else h
-                    for p in pot
-                    for h in (np.ascontiguousarray(p.get(queue=q).T),)
+                    for p in pot for h in (_C(p.get(queue=q).T),)
                 ])
             elif not in_is_dev:
                 evt.wait()
@@ -768,13 +688,12 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         self, level_start_target_box_nrs: Any, target_boxes: Any,
         local_exps_or_list: Any, *, out_pot: Any, n_rhs: int | None,
     ) -> tuple[Any, Any]:
-        """Unified single-RHS and batched Sumpy L2P fusion & octant decode."""
         _, cla = _require_pyopencl()
         self._ensure_setup()
         w = self.wrangler
-        t0 = w._start_stage_timing()
-        q, alloc, plan, tf = (
-            w.queue, self._mem_pool, self.plan, self.config.transform
+        t0, q, alloc, plan, tf = (
+            w._start_stage_timing(), w.queue, self._mem_pool,
+            self.plan, self.config.transform,
         )
         batched, k_rhs = n_rhs is not None, (1 if n_rhs is None else int(n_rhs))
         lstarts, tboxes_h = self._get_level_starts(
@@ -797,14 +716,11 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
                 continue
             loc_d = (
                 cla.to_device(
-                    q,
-                    np.ascontiguousarray(np.stack([
+                    q, _C(np.stack([
                         w.local_expansions_view(le, lev)[1].get(queue=q)
                         for le in local_exps_or_list
-                    ], axis=0)),
-                    allocator=alloc,
-                )
-                if batched else loc0
+                    ], axis=0)), allocator=alloc,
+                ) if batched else loc0
             )
             lev_views.append((lev, loc_d, tp_d, li_d, tg_d))
 
@@ -817,15 +733,14 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
         pot = out_pot if out_pot is not None else self._alloc_output_zeros(n_rhs)
         acc_pot, n_tot = out_pot is not None, plan.n_tboxes * k_rhs
         u_sh = (
-            (plan.n_tboxes, k_rhs, self.n_tgt_H)
-            if batched else (plan.n_tboxes, self.n_tgt_H)
+            (plan.n_tboxes, k_rhs, self.n_tgt_H) if batched
+            else (plan.n_tboxes, self.n_tgt_H)
         )
         g_fn = run_gather_scale_slice_batch if batched else run_gather_scale_slice
 
         def _gather(
             ld: Any, lid: Any, sc: Any, n_lv: int, off: int, n_sl: int, wf: list[Any]
         ) -> tuple[Any, Any]:
-            """Allocate and gather-scale a slice of local expansion coefficients."""
             sh = (n_lv, k_rhs, n_sl) if batched else (n_lv, n_sl)
             buf = cla.empty(q, sh, dtype=self.far_dtype, allocator=alloc)
             return buf, g_fn(
@@ -842,12 +757,9 @@ class PDEConformingBoxcodeEngine(BasePDEConformingEngine):
             for lev, loc_d, tp_d, li_d, tg_d in lev_views:
                 info = st.l2p_by_lev[lev]
                 n_lv, nc = int(tp_d.size), int(info["n_copy"])
-                n_lk = n_lv * k_rhs
-                wloc = [evt, *getattr(loc_d, "events", ())]
+                n_lk, wloc = n_lv * k_rhs, [evt, *getattr(loc_d, "events", ())]
                 if info["is_direct_add"]:
-                    evt = (
-                        run_direct_add_l2p_batch if batched else run_direct_add_l2p
-                    )(
+                    evt = (run_direct_add_l2p_batch if batched else run_direct_add_l2p)(
                         q, loc_d, tp_d, li_d, info["h_scale_dev"], u_H,
                         n_copy=nc, transform=tf, wait_for=wloc,
                     )

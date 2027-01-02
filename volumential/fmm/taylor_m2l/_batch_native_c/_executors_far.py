@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Batched far-field M2L & solve executors backed by :class:`~loopty.StageBundle`."""
+"""Batched far-field M2L & solve executors via :class:`~loopty.StageBundle`."""
 
 from __future__ import annotations
 
@@ -39,6 +39,11 @@ from volumential.fmm.taylor_m2l._native_c import (
     _mirror_list4_plan,
     _mirror_list34_level_plan,
 )
+from volumential.fmm.taylor_m2l._native_c._executors import (
+    _run_merge_shift_cone_host,
+    _run_svd_m2l_host,
+    _swap_axis_pair,
+)
 from volumential.fmm.taylor_m2l.engine._far_downward import (
     _solve_one_batch_col,
     _validate_batch_inputs,
@@ -51,21 +56,7 @@ from volumential.fmm.taylor_m2l.engine._far_unequal import (
 from volumential.fmm.taylor_m2l.engine._schedules import _iter_nonempty_levels
 
 
-def _swap_mats(ops: Any, ax: int, *, back: bool = False) -> tuple[Any, Any]:
-    """Return axis-swap ``(val, col)`` sparse tables for *ax* in ``{1, 2}``."""
-    if back:
-        return (
-            (ops.swap_y2z_t_val, ops.swap_y2z_t_col) if ax == 1
-            else (ops.swap_x2z_t_val, ops.swap_x2z_t_col)
-        )
-    return (
-        (ops.swap_z2y_val, ops.swap_z2y_col) if ax == 1
-        else (ops.swap_z2x_val, ops.swap_z2x_col)
-    )
-
-
 def _call_l34(knl: Any, x: np.ndarray, plv: Any, y: np.ndarray) -> None:
-    """Invoke batched List-3/4 CSR stage on *plv*."""
     knl(
         x_src=x, case_mats_t=plv.case_mats_t_re, pair_sbox=plv.pair_sbox_rows,
         pair_case=plv.pair_case_rows, pair_scale=plv.pair_scale_rows,
@@ -75,10 +66,9 @@ def _call_l34(knl: Any, x: np.ndarray, plv: Any, y: np.ndarray) -> None:
 
 def _run_batch_e2e_precomp_native_c(
     w_re: np.ndarray, w_im: np.ndarray, phi_re: np.ndarray, phi_im: np.ndarray,
-    pair_sbox_rows: Rows, pair_cid_rows: Rows, v_re: np.ndarray, v_im: np.ndarray,
-    *, use_fp16_storage: bool,
+    pair_sbox_rows: Rows, pair_cid_rows: Rows, v_re: np.ndarray,
+    v_im: np.ndarray, *, use_fp16_storage: bool,
 ) -> None:
-    """Execute peeled register-tiled precomputed-shift E2E across ``K`` RHSs."""
     if v_re.size == 0:
         return
     n_s, n_e, n_k = w_re.shape
@@ -88,7 +78,6 @@ def _run_batch_e2e_precomp_native_c(
         "pair_cid": pair_cid_rows, "v_re": v_re, "v_im": v_im,
     }
     if use_fp16_storage:
-
         def _q(nm: str, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             wb = temporary_for(f"{nm} by rhs", w, (n_s, n_k, n_e), np.float32)
             np.copyto(wb, np.swapaxes(w, 1, 2), casting="same_kind")
@@ -144,8 +133,10 @@ def run_taylor_level_monomial_exp_m2l_batch_native_c(
     gsc, fb = float(ops.global_scale), _b_far_bundle(dt.str, _tile_k_for(nr))
     sp_ow, sp_acc = fb["sparse_ow"], fb["sparse_acc"]
     bc, get = min(nb_all, _M2L_BOX_CHUNK), scratch_pool.get
-    rot_c = get("b_rot_ch", (bc, n_modes, nr), dt)
-    lrot_c = get("b_loc_rot_ch", (bc, n_modes, nr), dt)
+    rot_c, lrot_c = (
+        get("b_rot_ch", (bc, n_modes, nr), dt),
+        get("b_loc_rot_ch", (bc, n_modes, nr), dt),
+    )
     f_c, fl_c = get("b_f_ch", (bc, nf, nr), dt), get("b_f_loc_ch", (bc, nf, nr), dt)
     c_c = get("b_c_ch", (bc, nlam, nch, nr), dt)
     d_c = get("b_d_ch", (bc, 2, nlam, nm, nr), dt)
@@ -169,11 +160,9 @@ def run_taylor_level_monomial_exp_m2l_batch_native_c(
                 if ax == 0:
                     mfr = mp_lev[b0:b1]
                 else:
-                    sv, sc = _swap_mats(mh, ax)
+                    sv, sc = _swap_axis_pair(mh, ax, inverse=False)
                     mfr = rot_c[:nb]
-                    sp_ow(
-                        inp=mp_lev[b0:b1], w_val=sv, w_col=sc, scale=1.0, out=mfr
-                    )
+                    sp_ow(inp=mp_lev[b0:b1], w_val=sv, w_col=sc, scale=1.0, out=mfr)
                 fv, cv = f_c[:nb], c_c[:nb]
                 sp_ow(inp=mfr, w_val=mh.c2f_val, w_col=mh.c2f_col, scale=1.0, out=fv)
                 fb["t2e_rad"](
@@ -187,49 +176,14 @@ def run_taylor_level_monomial_exp_m2l_batch_native_c(
                     az_ev_t=mh.az_t2e_ev_t[ax], az_od_t=mh.az_t2e_od_t[ax],
                     w_re=wr[b0:b1], w_im=wi[b0:b1],
                 )
-
-            mz = plv.merge_z[cid] if cid < 2 else None
-            my = plv.merge_y[cid - 2] if 2 <= cid < 4 else None
-            ms = mz if mz is not None else my
-            if ms is not None:
-                ur = get("b_ms_u_re", (ms.n_src_slabs, nex, nr), dt)
-                ui = get("b_ms_u_im", (ms.n_src_slabs, nex, nr), dt)
-                qr = get("b_ms_q_re", (ms.n_tgt_slabs, nex, nr), dt)
-                qi = get("b_ms_q_im", (ms.n_tgt_slabs, nex, nr), dt)
-                fb["e2e_merge"](
-                    w_re=wr, w_im=wi, slab_children=ms.src_children,
-                    slab_valid=ms.src_valid, sh_re=ms.merge_re, sh_im=ms.merge_im,
-                    u_re=ur, u_im=ui,
-                )
-                _run_batch_e2e_precomp_native_c(
-                    ur, ui, ms.slab_phi_re, ms.slab_phi_im, ms.slab_sbox_rows,
-                    ms.slab_cid_rows, qr, qi, use_fp16_storage=use_fp16_e2e,
-                )
-                if mz is not None:
-                    fb["e2e_split_z"](
-                        q_re=qr, q_im=qi, tgt_slab0=mz.tgt_slab0,
-                        tgt_slab1=mz.tgt_slab1, tgt_has1=mz.tgt_has1,
-                        tgt_use_decay0=mz.tgt_use_decay0, tgt_xy_id=mz.tgt_xy_id,
-                        decay_one=mz.decay_one, xy_re=mz.split_xy_re,
-                        xy_im=mz.split_xy_im, v_re=vr, v_im=vi,
-                    )
-                else:
-                    assert my is not None
-                    fb["e2e_split_y"](
-                        q_re=qr, q_im=qi, tgt_slab=my.tgt_slab,
-                        tgt_x_id=my.tgt_x_id, x_re=my.split_x_re,
-                        x_im=my.split_x_im, v_re=vr, v_im=vi,
-                    )
-            else:
-                csr = plv.direct_cones[cid]
-                assert csr.pair_sbox_rows is not None
-                assert csr.pair_cid_rows is not None
-                _run_batch_e2e_precomp_native_c(
-                    wr, wi, mh.cone_phi_re[cid], mh.cone_phi_im[cid],
-                    csr.pair_sbox_rows, csr.pair_cid_rows, vr, vi,
-                    use_fp16_storage=use_fp16_e2e,
-                )
-
+            _run_merge_shift_cone_host(
+                plv, mh, cid, dt, (nex, nr), wr, wi, vr, vi,
+                scratch_pool=scratch_pool, pfx="b_ms", merge_fn=fb["e2e_merge"],
+                e2e_fn=lambda *a: _run_batch_e2e_precomp_native_c(
+                    *a, use_fp16_storage=use_fp16_e2e
+                ),
+                split_z_fn=fb["e2e_split_z"], split_y_fn=fb["e2e_split_y"],
+            )
             for b0 in range(0, nb_all, bc):
                 b1 = min(nb_all, b0 + bc)
                 nb = b1 - b0
@@ -251,20 +205,16 @@ def run_taylor_level_monomial_exp_m2l_batch_native_c(
                         scale=gsc, out=loc_lev[b0:b1],
                     )
                 else:
-                    sv, sc = _swap_mats(mh, ax, back=True)
+                    sv, sc = _swap_axis_pair(mh, ax, inverse=True)
                     lr = lrot_c[:nb]
                     sp_ow(
                         inp=flv, w_val=mh.f2c_val, w_col=mh.f2c_col,
                         scale=gsc, out=lr,
                     )
-                    sp_acc(
-                        inp=lr, w_val=sv, w_col=sc, scale=1.0, out=loc_lev[b0:b1]
-                    )
+                    sp_acc(inp=lr, w_val=sv, w_col=sc, scale=1.0, out=loc_lev[b0:b1])
 
     if abs(ops.monopole_const) > 0.0 and plv.all_cousins_sbox_rows is not None:
-        csc = float(
-            ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2)
-        )
+        csc = float(ops.global_scale * ops.monopole_const * (ops.monopole_b_norm**2))
         fb["monopole"](
             mpole=mp_lev, pair_sbox=plv.all_cousins_sbox_rows,
             zero_mode=mh.zero_mode, const_scale=csc, loc=loc_lev,
@@ -276,64 +226,21 @@ def run_taylor_level_svd_m2l_batch_native_c(
     dim: int, n_modes: int, scratch_pool: HostScratchPool,
 ) -> None:
     """Execute batched real :math:`2d`-cone SVD M2L across ``K`` RHSs."""
-    plv = _mirror_level_m2l_plan(queue, plan_lv_dev)
-    if not plv.has_work or plv.n_src_lev == 0:
+    s = plan_lv_dev.svd_ops
+    if s is None:
         return
-    sh = plv.svd_ops
-    assert sh is not None
-    dt, nb, nr = np.dtype(sh.work_dtype), int(plv.n_src_lev), int(mp_lev.shape[2])
-    tk, esc = _tile_k_for(nr), float(sh.extent_scale)
-    fb, sb = _b_far_bundle(dt.str, tk), _b_far_svd_bundle(dt.str, tk)
-    rot = scratch_pool.get("b_svd_rot", (nb, n_modes, nr), dt)
-    lrot = scratch_pool.get("b_svd_loc_rot", (nb, n_modes, nr), dt)
-
-    for ax in range(dim):
-        cp, cn = 2 * ax, 2 * ax + 1
-        hp, hn = plv.direct_cones[cp].n_pairs > 0, plv.direct_cones[cn].n_pairs > 0
-        if not hp and not hn:
-            continue
-        if ax == 0:
-            mf, dst = mp_lev, loc_lev
-        else:
-            sv, sc = _swap_mats(sh, ax)
-            fb["sparse_ow"](inp=mp_lev, w_val=sv, w_col=sc, scale=1.0, out=rot)
-            zero_array_native_c(lrot)
-            mf, dst = rot, lrot
-        cph = sh.cone_pair[ax]
-        rk = int(cph.rank)
-        wr = scratch_pool.get("b_svd_w", (nb, rk, nr), dt)
-        vr = scratch_pool.get("b_svd_v", (nb, rk, nr), dt)
-        for cid, pos, act in ((cp, True, hp), (cn, False, hn)):
-            if not act:
-                continue
-            csr = plv.direct_cones[cid]
-            sb["dense_ow"](
-                inp=mf, mat_t=cph.v_h_pos_re if pos else cph.v_h_neg_re,
-                scale=1.0, out=wr,
-            )
-            sb["svd_m2l"](
-                w_src=wr, c_quad_t=cph.c_quad_t_re, u_sgn_lut=cph.u_sgn_lut,
-                v_sgn_lut=cph.v_sgn_lut, cid_qid=sh.cid_qid[cid],
-                cid_fxy=sh.cid_fxy[cid], pair_sbox=csr.pair_sbox_rows,
-                pair_cid=csr.pair_cid_rows, v_out=vr,
-            )
-            sb["dense_acc"](
-                inp=vr, mat_t=cph.u_t_pos_re if pos else cph.u_t_neg_re,
-                scale=esc, out=dst,
-            )
-        if ax > 0:
-            sv, sc = _swap_mats(sh, ax, back=True)
-            fb["sparse_acc"](inp=lrot, w_val=sv, w_col=sc, scale=1.0, out=loc_lev)
-
-
-def _unwrap_single_pot(queue: Any, res: Any, dtype: np.dtype[Any]) -> np.ndarray:
-    """Extract a 1D host potential array from a single-RHS ``solve`` result."""
-    arr = res[0] if isinstance(res, np.ndarray) and res.dtype == object else res
-    return np.asarray(to_host(queue, arr), dtype=dtype)
+    dt_s, nr = np.dtype(s.work_dtype).str, int(mp_lev.shape[2])
+    tk = _tile_k_for(nr)
+    fb, sb = _b_far_bundle(dt_s, tk), _b_far_svd_bundle(dt_s, tk)
+    _run_svd_m2l_host(
+        queue, plan_lv_dev, mp_lev, loc_lev, dim=dim, n_modes=n_modes, tail=(nr,),
+        is_complex=False, scratch_pool=scratch_pool, pfx="b_svd",
+        sp_ow=fb["sparse_ow"], sp_acc=fb["sparse_acc"],
+        dense_r=(sb["dense_ow"], sb["dense_acc"]), svd_r=sb["svd_m2l"],
+    )
 
 
 def _decompose_k_chunks(n_rhs: int, max_chunk: int) -> list[int]:
-    """Decompose *n_rhs* into AVX-512 tile-aligned chunk sizes ``<= max_chunk``."""
     allowed = [c for c in (16, 8, 4) if c <= max_chunk]
     chunks, rem = [], int(n_rhs)
     while rem > 0:
@@ -346,7 +253,6 @@ def _decompose_k_chunks(n_rhs: int, max_chunk: int) -> list[int]:
 def _alloc_zero_levels(
     eng: Any, prefix: str, nr: int, fdt: np.dtype[Any]
 ) -> list[np.ndarray]:
-    """Allocate zeroed per-level ``(n_b_lv, n_modes, nr)`` scratch arrays."""
     out: list[np.ndarray] = []
     for lv in range(eng.nlevels):
         nb = int(eng._level_start_box_nrs[lv + 1] - eng._level_start_box_nrs[lv])
@@ -359,7 +265,6 @@ def _alloc_zero_levels(
 def _far_pot_buf(
     pot: np.ndarray, dt: np.dtype[Any], fdt: np.dtype[Any], scratch: Any, key: str
 ) -> np.ndarray:
-    """Return *pot* if dtypes match, else zeroed *fdt* scratch buffer."""
     if fdt == dt:
         return pot
     buf = scratch.get(key, pot.shape, fdt)
@@ -371,24 +276,62 @@ def _solve_l1_seq(
     eng: Any, sw: np.ndarray, sf: np.ndarray, pot: np.ndarray, dt: np.dtype[Any], *,
     add: bool,
 ) -> None:
-    """Evaluate non-PDE List-1 sequentially across ``K`` columns."""
     for k in range(int(sw.shape[1])):
         r = eng.solve(
             sw[:, k], sf[:, k], reorder_sources=False,
             reorder_potentials=False, list1_only=True,
         )
-        pk = _unwrap_single_pot(eng.queue, r, dt)
+        arr = r[0] if isinstance(r, np.ndarray) and r.dtype == object else r
+        pk = np.asarray(to_host(eng.queue, arr), dtype=dt)
         if add:
             pot[:, k] += pk
         else:
             pot[:, k] = pk
 
 
+def _run_hier_wh_batch(
+    eng: Any, fb: Any, exps: list[np.ndarray], nr: int, fdt: np.dtype[Any], *,
+    upward: bool,
+) -> None:
+    whs, px = eng._wh_signs_host, eng._par_xor_host
+    north = int(whs.shape[0])
+    levels = range(eng.nlevels - 2, 1, -1) if upward else range(2, eng.nlevels - 1)
+    for pl in levels:
+        if (hd := eng._get_hierarchy_plan(pl)) is None:
+            continue
+        hp = _mirror_hierarchy_plan(eng.queue, hd)
+        if hp.n_parents == 0 or (not upward and hp.n_active_children == 0):
+            continue
+        wb = eng._nc_scratch.get(
+            "b_wh_buf" if upward else "b_wh_loc",
+            (hp.n_parents, north, eng.n_modes, nr), fdt,
+        )
+        if upward:
+            fb["wh_fwd"](
+                mpole_child=exps[pl + 1], child_ids=hp.child_ids,
+                child_valid=hp.child_valid, wh_signs=whs, wh_buf=wb,
+            )
+            fb["m2m_acc"](
+                wh_buf=wb, t_m2m=hp.t_m2m,
+                par_xor=hp.par_xor if hp.par_xor is not None else px,
+                dst_parent=hp.parent_local_ids, mpole_parent=exps[pl],
+            )
+        else:
+            fb["l2l"](
+                loc_parent=exps[pl], src_parent=hp.parent_local_ids,
+                t_l2l_val=hp.t_l2l_val, t_l2l_row=hp.t_l2l_row, wh_loc=wb,
+            )
+            fb["wh_bwd"](
+                wh_loc=wb, wh_signs=whs, child_parent_idx=hp.active_child_parent,
+                child_oct=hp.active_child_oct, child_dst=hp.active_child_dst,
+                loc_child=exps[pl + 1],
+            )
+
+
 def _run_chunk_solve_batch_native_c(
     engine: Any, sw_tree: np.ndarray, sf_tree: np.ndarray, *,
     list1_only: bool, exclude_list1: bool, stage_totals: dict[str, float] | None,
 ) -> np.ndarray:
-    """Execute one tree-ordered chunk ``(n_pts, k_chunk)`` through batched FMM."""
     eng = engine
     n_pts, nr = int(sw_tree.shape[0]), int(sw_tree.shape[1])
     dt, fdt = np.dtype(eng.dtype), np.dtype(eng.work_dtype)
@@ -421,13 +364,11 @@ def _run_chunk_solve_batch_native_c(
         _rec("eval_direct", t0)
         return pot
 
-    fb, pk = _b_far_bundle(fdt.str, tk), _b_pack_bundle(fdt.str)
-    struct = ad._structural_host
-
-    # 1. P2M
+    fb, pk, struct = (
+        _b_far_bundle(fdt.str, tk), _b_pack_bundle(fdt.str), ad._structural_host
+    )
     t0 = time.perf_counter()
-    mps = _alloc_zero_levels(eng, "b_mp", nr, fdt)
-    c_raw = c_act = None
+    mps, c_raw, c_act = _alloc_zero_levels(eng, "b_mp", nr, fdt), None, None
     ls_s, sbx = struct["level_start_source_box_nrs"], struct["source_boxes"]
     if pe is not None:
         srb, sab = encode_pde_src_modes_batch_native_c(pe, sw_tree, is_weighted=True)
@@ -451,29 +392,10 @@ def _run_chunk_solve_batch_native_c(
             )
     _rec("form_multipoles", t0)
 
-    # 2. M2M
     t0 = time.perf_counter()
-    whs, px = eng._wh_signs_host, eng._par_xor_host
-    north = int(whs.shape[0])
-    for pl in range(eng.nlevels - 2, 1, -1):
-        if (hd := eng._get_hierarchy_plan(pl)) is None:
-            continue
-        hp = _mirror_hierarchy_plan(eng.queue, hd)
-        if hp.n_parents == 0:
-            continue
-        wb = sc.get("b_wh_buf", (hp.n_parents, north, eng.n_modes, nr), fdt)
-        fb["wh_fwd"](
-            mpole_child=mps[pl + 1], child_ids=hp.child_ids,
-            child_valid=hp.child_valid, wh_signs=whs, wh_buf=wb,
-        )
-        fb["m2m_acc"](
-            wh_buf=wb, t_m2m=hp.t_m2m,
-            par_xor=hp.par_xor if hp.par_xor is not None else px,
-            dst_parent=hp.parent_local_ids, mpole_parent=mps[pl],
-        )
+    _run_hier_wh_batch(eng, fb, mps, nr, fdt, upward=True)
     _rec("coarsen_multipoles", t0)
 
-    # 3. Direct List 1
     pend_u: np.ndarray | None = None
     if not exclude_list1:
         t0 = time.perf_counter()
@@ -514,7 +436,6 @@ def _run_chunk_solve_batch_native_c(
             warn_missing_near_field(type(eng).__name__)
         _rec("eval_direct", t0)
 
-    # 4. M2L
     t0 = time.perf_counter()
     locs = _alloc_zero_levels(eng, "b_loc", nr, fdt)
     ls_t = struct["level_start_target_or_target_parent_box_nrs"]
@@ -536,12 +457,12 @@ def _run_chunk_solve_batch_native_c(
             )
     _rec("multipole_to_local", t0)
 
-    # 5. List 3 (M2P)
     t0 = time.perf_counter()
     if (l3_in := eng._ensure_nc_l3_inputs()) is not None:
         tb_h, inf_h = l3_in
-        nq = int(eng.quad_order**eng.dim)
-        pf = _far_pot_buf(pot, dt, fdt, sc, "b_pot_far_l3")
+        nq, pf = int(eng.quad_order**eng.dim), _far_pot_buf(
+            pot, dt, fdt, sc, "b_pot_far_l3"
+        )
         sep = _unwrap_sep_list(inf_h)
         if eng._unequal_lists.active:
             eng._unequal_lists.list3(tb_h, sep, [mps], [pf], n_rhs=nr)
@@ -553,14 +474,14 @@ def _run_chunk_solve_batch_native_c(
                 continue
             p3 = _mirror_list34_level_plan(eng.queue, p3d)
             yb = sc.get("b_l3_y", (p3.n_tgt_boxes, nq, nr), fdt)
-            l3k = _b_far_list34_bundle(fdt.str, tk)["list34_ow"]
-            _call_l34(l3k, mps[slv], p3, yb)
+            _call_l34(
+                _b_far_list34_bundle(fdt.str, tk)["list34_ow"], mps[slv], p3, yb
+            )
             pk["scatter_pot"](y_box=yb, box_gidx=p3.box_gidx, pot=pf)
         if pf is not pot:
             pot += pf.astype(dt, copy=False)
     _rec("eval_multipoles", t0)
 
-    # 6. List 4 (P2L)
     t0 = time.perf_counter()
     if (l4_in := eng._ensure_nc_l4_inputs()) is not None:
         sth, lsh = l4_in
@@ -575,8 +496,9 @@ def _run_chunk_solve_batch_native_c(
             )
         ) is not None:
             p4 = _mirror_list4_plan(eng.queue, p4d)
-            nq = int(eng.quad_order**eng.dim)
-            xb = sc.get("b_l4_x", (p4.n_src_boxes, nq, nr), fdt)
+            xb = sc.get(
+                "b_l4_x", (p4.n_src_boxes, int(eng.quad_order**eng.dim), nr), fdt
+            )
             pk["gather_leaf"](
                 src_weights=packed(sw_tree, fdt), box_gidx=p4.src_gidx, x_src=xb
             )
@@ -585,27 +507,10 @@ def _run_chunk_solve_batch_native_c(
                 _call_l34(l4a, xb, plv, locs[lv])
     _rec("form_locals", t0)
 
-    # 7. L2L
     t0 = time.perf_counter()
-    for pl in range(2, eng.nlevels - 1):
-        if (hd := eng._get_hierarchy_plan(pl)) is None:
-            continue
-        hp = _mirror_hierarchy_plan(eng.queue, hd)
-        if hp.n_parents == 0 or hp.n_active_children == 0:
-            continue
-        wl = sc.get("b_wh_loc", (hp.n_parents, north, eng.n_modes, nr), fdt)
-        fb["l2l"](
-            loc_parent=locs[pl], src_parent=hp.parent_local_ids,
-            t_l2l_val=hp.t_l2l_val, t_l2l_row=hp.t_l2l_row, wh_loc=wl,
-        )
-        fb["wh_bwd"](
-            wh_loc=wl, wh_signs=whs, child_parent_idx=hp.active_child_parent,
-            child_oct=hp.active_child_oct, child_dst=hp.active_child_dst,
-            loc_child=locs[pl + 1],
-        )
+    _run_hier_wh_batch(eng, fb, locs, nr, fdt, upward=False)
     _rec("refine_locals", t0)
 
-    # 8. L2P
     t0 = time.perf_counter()
     ls_tb, tbx = struct["level_start_target_box_nrs"], struct["target_boxes"]
     if pe is not None:
@@ -631,8 +536,10 @@ def _run_chunk_solve_batch_native_c(
                 accumulate=True, queue=eng.queue,
             )
             if info["tail_oct_pmat"] is not None:
-                held = eng._solver_calls.hold(f"b leaf tail {lv}", lin[li])
-                xt[lv] = (held, info["tail_oct_pmat"], tp, tg)
+                xt[lv] = (
+                    eng._solver_calls.hold(f"b leaf tail {lv}", lin[li]),
+                    info["tail_oct_pmat"], tp, tg,
+                )
         decode_pde_u_h_batch_native_c(
             pe, uh, pot, accumulate=True, extra_tail_by_lev=xt or None
         )
@@ -670,18 +577,16 @@ def run_taylor_solve_batch_native_c(
     totals: dict[str, float] | None = {} if timing_data is not None else None
     out = np.empty((n_pts, n_rhs) if tr else (n_rhs, n_pts), dtype=dt)
     skw = {
-        "reorder_sources": reorder_sources,
-        "reorder_potentials": reorder_potentials,
+        "reorder_sources": reorder_sources, "reorder_potentials": reorder_potentials,
         "list1_only": list1_only, "exclude_list1": exclude_list1,
     }
-    fb_cond = (
+    if (
         n_rhs == 1 or eng.is_complex or eng.m2m_mode == "rotate_shift_rotate"
         or (
             eng.m2l_mode == "monomial_exp"
             and eng.basis_kind in ("legendre", "recurrence")
         )
-    )
-    if fb_cond:
+    ):
         for k in range(n_rhs):
             _solve_one_batch_col(
                 eng, k, sw_in, sf_in, out, tr=tr, totals=totals, solve_kw=skw
@@ -692,30 +597,23 @@ def run_taylor_solve_batch_native_c(
 
     pk, sc = _b_pack_bundle(dt.str), eng._nc_scratch
 
-    def _perm(ha: str, i32a: str, ta: str) -> np.ndarray:
-        if getattr(eng, ha) is None:
-            val = np.ascontiguousarray(to_host(eng.queue, getattr(eng.tree, ta)))
-            setattr(eng, ha, val)
+    def _perm32(ha: str, i32a: str, ta: str) -> np.ndarray:
         if (p32 := getattr(eng, i32a, None)) is None:
-            p32 = np.ascontiguousarray(getattr(eng, ha), dtype=np.int32)
+            p32 = np.ascontiguousarray(eng._cached_host_perm(ha, ta), np.int32)
             setattr(eng, i32a, p32)
         return p32
 
     u2t = (
-        _perm(
-            "_user_source_ids_host", "_user_source_ids_i32_host", "user_source_ids"
-        )
+        _perm32("_user_source_ids_host", "_user_source_ids_i32_host",
+                "user_source_ids")
         if reorder_sources else None
     )
     s2u = (
-        _perm(
-            "_sorted_target_ids_host", "_sorted_target_ids_i32_host",
-            "sorted_target_ids",
-        )
+        _perm32("_sorted_target_ids_host", "_sorted_target_ids_i32_host",
+                "sorted_target_ids")
         if reorder_potentials else None
     )
-    swc = np.ascontiguousarray(sw_in, dtype=dt)
-    sfc = np.ascontiguousarray(sf_in, dtype=dt)
+    swc, sfc = np.ascontiguousarray(sw_in, dt), np.ascontiguousarray(sf_in, dt)
     dc = 16 if np.dtype(eng.work_dtype) == np.dtype(np.float32) else 8
     max_c = dc if max_k_chunk is None else max(1, int(max_k_chunk))
     pkg = sys.modules["volumential.fmm.taylor_m2l._batch_native_c"]
@@ -731,7 +629,7 @@ def run_taylor_solve_batch_native_c(
             else:
                 pk["transpose"].call_once(src=src[k0:k1], dst=dst)
             return dst
-        sl = np.ascontiguousarray(src[:, k0:k1], dtype=dt)
+        sl = np.ascontiguousarray(src[:, k0:k1], dt)
         if u2t is not None:
             dst = sc.get(key, (n_pts, cs), dt)
             pk["pack_trail_perm"].call_once(src_n_k=sl, perm=u2t, dst_n_k=dst)

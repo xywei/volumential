@@ -42,11 +42,24 @@ if TYPE_CHECKING:
     import pyopencl.array
 
 
+def _matches_trav_arr(self: Any, arr: Any, key: str) -> bool:
+    ref = getattr(self.traversal, key)
+    if arr is ref:
+        return True
+    if (fn := getattr(self, "_matches_traversal_array", None)) is not None:
+        return bool(fn(arr, ref))
+    st = getattr(self.traversal, "_structural_host", None)
+    rh = np.asarray(
+        st[key] if (st is not None and key in st) else to_host(self.queue, ref)
+    )
+    ah = np.asarray(to_host(self.queue, arr))
+    return ah.shape == rh.shape and bool(np.array_equal(ah, rh))
+
+
 def _run_host_hier_fallback(
     self: Any, src_dev: Any, dst_dev: Any, wait_for: Sequence[Any],
     host_fn: Callable[[np.ndarray, np.ndarray], None],
 ) -> Any:
-    """Download *src_dev*/*dst_dev*, apply *host_fn*, and upload *dst_dev*."""
     cl, _ = _require_pyopencl()
     cl.wait_for_events(list(wait_for))
     s_h = np.asarray(to_host(self.queue, src_dev), dtype=self.work_dtype)
@@ -60,13 +73,9 @@ def _run_hier_general_host(
     self: Any, hplan: LevelHierarchyPlan, src_h: np.ndarray, dst_h: np.ndarray, *,
     upward: bool,
 ) -> None:
-    """Apply exact per-orthant general M2M or L2L on host arrays."""
     t_oct = (
         hplan.t_m2m_by_oct_host if upward
-        else (
-            hplan.t_l2l_by_oct_host if hplan.t_l2l_by_oct_host is not None
-            else hplan.t_m2m_by_oct_host
-        )
+        else (hplan.t_l2l_by_oct_host or hplan.t_m2m_by_oct_host)
     )
     assert (
         t_oct is not None
@@ -85,7 +94,6 @@ def _run_hier_real_array(
     self: Any, hplan: LevelHierarchyPlan, src_d: Any, dst_d: Any,
     wait_for: Sequence[Any], *, upward: bool,
 ) -> Any:
-    """Apply 8x octant WH (or general / RSR) M2M or L2L on one real array pair."""
     if hplan.use_rsr_m2m:
         from volumential.fmm.taylor_m2l import _rsr_gpu as _rg
 
@@ -100,25 +108,22 @@ def _run_hier_real_array(
             if native_c_available():
                 from volumential.fmm.taylor_m2l import _native_c as _nc
 
-                fn_c = (
+                (
                     _nc.run_taylor_rsr_m2m_native_c if upward
                     else _nc.run_taylor_rsr_l2l_native_c
-                )
-                fn_c(self.queue, hplan, s_h, d_h, self._nc_scratch)
-            elif upward:
+                )(self.queue, hplan, s_h, d_h, self._nc_scratch)
+                return
+            th = lambda k: np.asarray(to_host(self.queue, getattr(hplan, k)))  # noqa: E731
+            if upward:
                 apply_rsr_m2m_numpy(
-                    hplan.rsr_ops, s_h,
-                    np.asarray(to_host(self.queue, hplan.child_ids_dev)),
-                    np.asarray(to_host(self.queue, hplan.child_valid_dev)),
-                    np.asarray(to_host(self.queue, hplan.parent_local_ids_dev)), d_h,
+                    hplan.rsr_ops, s_h, th("child_ids_dev"),
+                    th("child_valid_dev"), th("parent_local_ids_dev"), d_h,
                 )
             else:
                 apply_rsr_l2l_numpy(
-                    hplan.rsr_ops, s_h,
-                    np.asarray(to_host(self.queue, hplan.parent_local_ids_dev)),
-                    np.asarray(to_host(self.queue, hplan.active_child_parent_dev)),
-                    np.asarray(to_host(self.queue, hplan.active_child_oct_dev)),
-                    np.asarray(to_host(self.queue, hplan.active_child_dst_dev)), d_h,
+                    hplan.rsr_ops, s_h, th("parent_local_ids_dev"),
+                    th("active_child_parent_dev"), th("active_child_oct_dev"),
+                    th("active_child_dst_dev"), d_h,
                 )
 
         return _run_host_hier_fallback(self, src_d, dst_d, wait_for, _rsr_host)
@@ -129,8 +134,9 @@ def _run_hier_real_array(
         )
 
     _, cla = _require_pyopencl()
-    q, tf, dt = self.queue, self.config.transform, self.work_dtype
-    sp3 = _spec3(dt)
+    q, tf, dt, sp3 = self.queue, self.config.transform, self.work_dtype, _spec3(
+        self.work_dtype
+    )
     n_ch = int(src_d.shape[1] if upward else dst_d.shape[1])
     wh = cla.empty(
         q, (hplan.n_parents, self.n_orth, n_ch), dtype=dt, allocator=self._mem_pool
@@ -175,14 +181,15 @@ def _run_hier_real_array(
 
 
 def _run_hierarchy_pass(self: Any, exps: Any, *, upward: bool) -> StageResult:
-    """Shared M2M (upward) / L2L (downward) level loop for Native-C & OpenCL."""
+    nc = self._use_native_c
     levels = (
         range(self.nlevels - 2, 1, -1) if upward else range(2, self.nlevels - 1)
     )
-    if self._use_native_c:
+    t_s = time.perf_counter() if nc else 0.0
+    t0 = evt = None if nc else _require_pyopencl()[0].enqueue_marker(self.queue)
+    if nc:
         from volumential.fmm.taylor_m2l import _native_c as _nc
 
-        t_s = time.perf_counter()
         rsr_fn = (
             _nc.run_taylor_rsr_m2m_native_c if upward
             else _nc.run_taylor_rsr_l2l_native_c
@@ -192,40 +199,37 @@ def _run_hierarchy_pass(self: Any, exps: Any, *, upward: bool) -> StageResult:
         )
         gen_fn = self._run_m2m_general_host if upward else self._run_l2l_general_host
         st_name = "m2m" if upward else "l2l"
-        for plev in levels:
-            if (hp := self._get_hierarchy_plan(plev)) is None:
-                continue
-            s_lv, d_lv = (hp.child_level, plev) if upward else (plev, hp.child_level)
-            for s_a, d_a in _complex_pairs(exps[s_lv], exps[d_lv], self.is_complex):
-                if hp.use_general_m2m:
-                    gen_fn(hp, s_a, d_a)
-                    continue
-                if hp.use_rsr_m2m:
-                    fn, args = rsr_fn, (self.queue, hp, s_a, d_a, self._nc_scratch)
-                else:
-                    fn = wh_fn
-                    args = (
-                        (self.queue, hp, self._wh_signs_host, self._par_xor_host,
-                         s_a, d_a, self._nc_scratch)
-                        if upward
-                        else (self.queue, hp, self._wh_signs_host, s_a, d_a,
-                              self._nc_scratch)
-                    )
-                if self.is_complex:
-                    fn(*args)
-                else:
-                    self._run_native_c_stage(st_name, plev, fn, *args)
-        return exps, _HostTimingFuture(time.perf_counter() - t_s)
+    else:
+        real_fn = self._run_m2m_real_array if upward else self._run_l2l_real_array
 
-    cl, _ = _require_pyopencl()
-    t0 = evt = cl.enqueue_marker(self.queue)
-    real_fn = self._run_m2m_real_array if upward else self._run_l2l_real_array
     for plev in levels:
         if (hp := self._get_hierarchy_plan(plev)) is None:
             continue
         s_lv, d_lv = (hp.child_level, plev) if upward else (plev, hp.child_level)
         for s_a, d_a in _complex_pairs(exps[s_lv], exps[d_lv], self.is_complex):
-            evt = real_fn(hp, s_a, d_a, [evt])
+            if not nc:
+                evt = real_fn(hp, s_a, d_a, [evt])
+                continue
+            if hp.use_general_m2m:
+                gen_fn(hp, s_a, d_a)
+                continue
+            if hp.use_rsr_m2m:
+                fn, args = rsr_fn, (self.queue, hp, s_a, d_a, self._nc_scratch)
+            else:
+                fn = wh_fn
+                args = (
+                    (self.queue, hp, self._wh_signs_host, self._par_xor_host,
+                     s_a, d_a, self._nc_scratch)
+                    if upward
+                    else (self.queue, hp, self._wh_signs_host, s_a, d_a,
+                          self._nc_scratch)
+                )
+            if self.is_complex:
+                fn(*args)
+            else:
+                self._run_native_c_stage(st_name, plev, fn, *args)
+    if nc:
+        return exps, _HostTimingFuture(time.perf_counter() - t_s)
     self._mem_pool.free_held()
     return exps, _opencl_timing(self.queue, t0, evt)
 
@@ -234,7 +238,6 @@ def _run_leaf_stage(
     self: Any, lstarts_in: BoxIndexArray, boxes_in: BoxIndexArray,
     payload: Any, *, is_p2m: bool,
 ) -> StageResult:
-    """Shared P2M (``is_p2m=True``) and L2P (``is_p2m=False``) stage driver."""
     ks = (
         ("level_start_source_box_nrs", "source_boxes")
         if is_p2m else ("level_start_target_box_nrs", "target_boxes")
@@ -244,8 +247,8 @@ def _run_leaf_stage(
     if (
         self._pde_conforming_active()
         and self._pde_conforming_engine is not None
-        and lstarts_in is getattr(self.traversal, ks[0])
-        and boxes_in is getattr(self.traversal, ks[1])
+        and _matches_trav_arr(self, lstarts_in, ks[0])
+        and _matches_trav_arr(self, boxes_in, ks[1])
     ):
         pe = self._pde_conforming_engine
         return (
@@ -255,105 +258,103 @@ def _run_leaf_stage(
             )
         )
 
-    nc, cplx = self._use_native_c, self.is_complex
+    nc, cplx, q = self._use_native_c, self.is_complex, self.queue
     st = self.traversal._structural_host
     ls = _resolve_host_idx(
-        self.queue, lstarts_in, getattr(self.traversal, ks[0]), st[ks[0]], np.int64
+        q, lstarts_in, getattr(self.traversal, ks[0]), st[ks[0]], np.int64
     )
     bx = _resolve_host_idx(
-        self.queue, boxes_in, getattr(self.traversal, ks[1]), st[ks[1]], np.int32
+        q, boxes_in, getattr(self.traversal, ks[1]), st[ks[1]], np.int32
+    )
+    t_s = time.perf_counter() if nc else 0.0
+    t0 = evt = None if nc else _require_pyopencl()[0].enqueue_marker(q)
+    dt, tf, sp3, n_q = (
+        self.work_dtype, self.config.transform, _spec3(self.work_dtype),
+        self.quad_order**self.dim,
     )
     if nc:
         from volumential.fmm.taylor_m2l import _native_c as _nc
 
-        t_s = time.perf_counter()
         if is_p2m:
             mps = self._stage_level_zeros("mpole")
             sr, si = self._split_real_imag_host(payload[0])
         else:
             pr = self._pot_zeros("far re")
             pi = self._pot_zeros("far im") if cplx else None
-        for lev, s0, s1 in _iter_nonempty_levels(ls, self.nlevels):
-            gh, dh, p2m_h, l2p_h = self._get_leaf_box_gather_and_mats_host(
-                lev, bx[s0:s1]
-            )
-            if is_p2m:
-                pt = self._leaf_mat_transposed("p2m", lev, p2m_h)
-                for sw_p, mp_p in (
-                    ((sr, mps[lev].re), (si, mps[lev].im))
-                    if cplx else ((sr, mps[lev]),)
-                ):
-                    _nc.run_taylor_p2m_native_c(
-                        sw_p, gh, p2m_h, dh, mp_p,
-                        p2m_mat_t=pt, scratch_pool=self._nc_scratch,
-                    )
-            else:
-                lt = self._leaf_mat_transposed("l2p", lev, l2p_h)
-                for lo_p, po_p in (
-                    ((payload[lev].re, pr), (payload[lev].im, pi))
-                    if cplx else ((payload[lev], pr),)
-                ):
-                    assert po_p is not None
-                    _nc.run_taylor_l2p_native_c(
-                        lo_p, dh, l2p_h, gh, po_p, accumulate=False,
-                        l2p_mat_t=lt, scratch_pool=self._nc_scratch,
-                    )
-        fut = _HostTimingFuture(time.perf_counter() - t_s)
-        if is_p2m:
-            return mps, fut
-        oh = (
-            _combine_complex_pot(self.queue, pr, pi, self.dtype, on_device=False)
-            if cplx and pi is not None else pr
-        )
-        return obj_array_1d([oh]), fut
-
-    cl, cla = _require_pyopencl()
-    q, tf, dt = self.queue, self.config.transform, self.work_dtype
-    t0 = evt = cl.enqueue_marker(q)
-    sp3 = _spec3(dt)
-    if is_p2m:
-        mps = self.multipole_expansion_zeros()
-        sr, si = self._split_real_imag_dev(payload[0].with_queue(q))
     else:
-        nt, n_q = (int(self.tree.ntargets),), self.quad_order**self.dim
-        pr = cla.zeros(q, nt, dtype=dt, allocator=self._mem_pool)
-        pi = cla.zeros(q, nt, dtype=dt, allocator=self._mem_pool) if cplx else None
+        _, cla = _require_pyopencl()
+        if is_p2m:
+            mps = self.multipole_expansion_zeros()
+            sr, si = self._split_real_imag_dev(payload[0].with_queue(q))
+        else:
+            nt = (int(self.tree.ntargets),)
+            pr = cla.zeros(q, nt, dtype=dt, allocator=self._mem_pool)
+            pi = (
+                cla.zeros(q, nt, dtype=dt, allocator=self._mem_pool)
+                if cplx else None
+            )
 
     for lev, s0, s1 in _iter_nonempty_levels(ls, self.nlevels):
         lb = bx[s0:s1]
-        gd, dd, p2m_d, l2p_d = self._get_leaf_box_gather_and_mats(lev, lb)
+        g, d, p2m_m, l2p_m = (
+            self._get_leaf_box_gather_and_mats_host(lev, lb) if nc
+            else self._get_leaf_box_gather_and_mats(lev, lb)
+        )
         if is_p2m:
+            pairs = (
+                ((sr, mps[lev].re), (si, mps[lev].im)) if cplx else ((sr, mps[lev]),)
+            )
+            pt = self._leaf_mat_transposed("p2m", lev, p2m_m) if nc else None
             nm_l = self.n_modes_for_level(lev)
-            for sw_p, mp_p in (
-                ((sr, mps[lev].re), (si, mps[lev].im))
-                if cplx else ((sr, mps[lev]),)
-            ):
-                evt = _tk.launch_2d(
-                    _tk.taylor_p2m_volume_schedule, q, tf, nm_l, int(lb.size), sp3,
-                    {"src_weights": sw_p, "box_gidx": gd, "p2m_mat": p2m_d,
-                     "dst_idx": dd, "mpole": mp_p},
-                    wait_for=[evt],
-                )
-                mp_p.add_event(evt)
+            for sw_p, mp_p in pairs:
+                if nc:
+                    _nc.run_taylor_p2m_native_c(
+                        sw_p, g, p2m_m, d, mp_p,
+                        p2m_mat_t=pt, scratch_pool=self._nc_scratch,
+                    )
+                else:
+                    evt = _tk.launch_2d(
+                        _tk.taylor_p2m_volume_schedule, q, tf, nm_l, int(lb.size),
+                        sp3, {"src_weights": sw_p, "box_gidx": g, "p2m_mat": p2m_m,
+                              "dst_idx": d, "mpole": mp_p}, wait_for=[evt],
+                    )
+                    mp_p.add_event(evt)
         else:
-            for lo_p, po_p in (
+            pairs = (
                 ((payload[lev].re, pr), (payload[lev].im, pi))
                 if cplx else ((payload[lev], pr),)
-            ):
-                evt = _tk.launch_2d(
-                    _l2p_ow_sched, q, tf, n_q, int(lb.size), sp3,
-                    {"loc": lo_p, "src_idx": dd, "l2p_mat": l2p_d,
-                     "box_gidx": gd, "pot": po_p},
-                    wait_for=[evt],
-                )
+            )
+            lt = self._leaf_mat_transposed("l2p", lev, l2p_m) if nc else None
+            for lo_p, po_p in pairs:
+                if nc:
+                    assert po_p is not None
+                    _nc.run_taylor_l2p_native_c(
+                        lo_p, d, l2p_m, g, po_p, accumulate=False,
+                        l2p_mat_t=lt, scratch_pool=self._nc_scratch,
+                    )
+                else:
+                    evt = _tk.launch_2d(
+                        _l2p_ow_sched, q, tf, n_q, int(lb.size), sp3,
+                        {"loc": lo_p, "src_idx": d, "l2p_mat": l2p_m,
+                         "box_gidx": g, "pot": po_p}, wait_for=[evt],
+                    )
+
     if is_p2m:
-        return mps, _opencl_timing(q, t0, evt)
+        return mps, (
+            _HostTimingFuture(time.perf_counter() - t_s) if nc
+            else _opencl_timing(q, t0, evt)
+        )
     if cplx:
         assert pi is not None
-        evt.wait()
-        pout = _combine_complex_pot(q, pr, pi, self.dtype, on_device=True)
-        del pr, pi
-        return obj_array_1d([pout]), _opencl_timing(q, t0, None)
+        if not nc:
+            evt.wait()
+        out = _combine_complex_pot(q, pr, pi, self.dtype, on_device=not nc)
+        return obj_array_1d([out]), (
+            _HostTimingFuture(time.perf_counter() - t_s) if nc
+            else _opencl_timing(q, t0, None)
+        )
+    if nc:
+        return obj_array_1d([pr]), _HostTimingFuture(time.perf_counter() - t_s)
     pr.add_event(evt)
     return obj_array_1d([pr]), _opencl_timing(q, t0, evt)
 
@@ -362,7 +363,6 @@ def _form_multipoles_impl(
     self: Any, level_start_source_box_nrs: BoxIndexArray,
     source_boxes: BoxIndexArray, src_weights: FMMArray,
 ) -> StageResult:
-    """P2M: form PDE-compressed Cartesian Taylor multipoles at source leaves."""
     return _run_leaf_stage(
         self, level_start_source_box_nrs, source_boxes, src_weights, is_p2m=True
     )
@@ -372,7 +372,6 @@ def _run_m2m_general_host_impl(
     self: Any, hplan: LevelHierarchyPlan, mp_child: np.ndarray,
     mp_parent: np.ndarray,
 ) -> None:
-    """Apply exact per-orthant general M2M on host arrays."""
     _run_hier_general_host(self, hplan, mp_child, mp_parent, upward=True)
 
 
@@ -380,7 +379,6 @@ def _run_m2m_real_array_impl(
     self: Any, hplan: LevelHierarchyPlan, mp_child: pyopencl.array.Array,
     mp_parent: pyopencl.array.Array, wait_for: Sequence[cl.Event],
 ) -> cl.Event:
-    """Apply 8x octant WH (or general / RSR) M2M to one real array pair."""
     return _run_hier_real_array(
         self, hplan, mp_child, mp_parent, wait_for, upward=True
     )
@@ -390,7 +388,6 @@ def _coarsen_multipoles_impl(
     self: Any, level_start_source_parent_box_nrs: BoxIndexArray,
     source_parent_boxes: BoxIndexArray, mpoles: Any,
 ) -> StageResult:
-    """M2M: translate child multipoles upward via 8x Walsh--Hadamard butterfly."""
     _ = (level_start_source_parent_box_nrs, source_parent_boxes)
     return _run_hierarchy_pass(self, mpoles, upward=True)
 
@@ -399,12 +396,17 @@ def _eval_direct_impl(
     self: Any, target_boxes: BoxIndexArray, neighbor_sources_starts: BoxIndexArray,
     neighbor_sources_lists: BoxIndexArray, *args: Any,
 ) -> StageResult:
-    """List 1: evaluate near-field via Wave-9d PDE-conforming or table backend."""
     src_func = args[0]
     if (
         self._pde_conforming_active()
         and self._pde_conforming_engine is not None
-        and target_boxes is self.traversal.target_boxes
+        and _matches_trav_arr(self, target_boxes, "target_boxes")
+        and _matches_trav_arr(
+            self, neighbor_sources_starts, "neighbor_source_boxes_starts"
+        )
+        and _matches_trav_arr(
+            self, neighbor_sources_lists, "neighbor_source_boxes_lists"
+        )
     ):
         return self._pde_conforming_engine.eval_direct(
             src_func, defer_decode=bool(self._pde_defer_list1_decode)
@@ -418,44 +420,39 @@ def _eval_direct_impl(
     t_lev = int(np.round(np.log(self.tree.root_extent / t_ext) / np.log(2)))
     t_h0 = time.perf_counter() if self._use_native_c else 0.0
     extra_l1 = self.list1_extra_kwargs or {}
-    if (
+    host_l1 = (
         self._use_native_c
         and extra_l1.get("list1_backend", "auto") == "auto"
         and extra_l1.get("list1_transform", "auto") != "gpu"
-    ):
-        pot_h = np.zeros((int(self.tree.ntargets),), dtype=self.dtype)
-        src_h = np.ascontiguousarray(to_host(self.queue, src_func), dtype=self.dtype)
-        pot_h, _ = apply_list1_tables(
-            self, queue=self.queue, tree=self.tree, out_pot=pot_h,
-            out_kernel=self.kernel, near_field_tables=tables,
-            list1_extra_kwargs=self.list1_extra_kwargs,
-            table_root_extent=t_ext, table_starting_level=t_lev,
-            target_boxes=target_boxes,
-            neighbor_source_boxes_starts=neighbor_sources_starts,
-            neighbor_source_boxes_lists=neighbor_sources_lists,
-            mode_coefs=src_h,
-        )
-        return obj_array_1d([pot_h]), _HostTimingFuture(time.perf_counter() - t_h0)
-    cl, cla = _require_pyopencl()
-    pot = cla.zeros(self.queue, (int(self.tree.ntargets),), dtype=self.dtype)
-    t0 = cl.enqueue_marker(self.queue)
-    sf_d = (
-        src_func.with_queue(self.queue) if _is_cl_array(src_func)
-        else cla.to_device(
-            self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
-        )
     )
+    nt = (int(self.tree.ntargets),)
+    if host_l1:
+        t0, pot_in = None, np.zeros(nt, dtype=self.dtype)
+        sf_in: Any = np.ascontiguousarray(
+            to_host(self.queue, src_func), dtype=self.dtype
+        )
+    else:
+        cl, cla = _require_pyopencl()
+        t0 = cl.enqueue_marker(self.queue)
+        pot_in = cla.zeros(self.queue, nt, dtype=self.dtype)
+        sf_in = (
+            src_func.with_queue(self.queue) if _is_cl_array(src_func)
+            else cla.to_device(
+                self.queue, np.ascontiguousarray(src_func, dtype=self.dtype)
+            )
+        )
     pot, evt = apply_list1_tables(
-        self, queue=self.queue, tree=self.tree, out_pot=pot, out_kernel=self.kernel,
-        near_field_tables=tables, list1_extra_kwargs=self.list1_extra_kwargs,
+        self, queue=self.queue, tree=self.tree, out_pot=pot_in,
+        out_kernel=self.kernel, near_field_tables=tables,
+        list1_extra_kwargs=self.list1_extra_kwargs,
         table_root_extent=t_ext, table_starting_level=t_lev,
         target_boxes=target_boxes,
         neighbor_source_boxes_starts=neighbor_sources_starts,
-        neighbor_source_boxes_lists=neighbor_sources_lists, mode_coefs=sf_d,
+        neighbor_source_boxes_lists=neighbor_sources_lists, mode_coefs=sf_in,
     )
     if self._use_native_c:
-        evt.wait()
-        return obj_array_1d([pot.get(queue=self.queue)]), _HostTimingFuture(
-            time.perf_counter() - t_h0
-        )
+        if not host_l1:
+            evt.wait()
+            pot = pot.get(queue=self.queue)
+        return obj_array_1d([pot]), _HostTimingFuture(time.perf_counter() - t_h0)
     return obj_array_1d([pot]), _opencl_timing(self.queue, t0, evt)

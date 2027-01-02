@@ -11,7 +11,7 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 
 from volumential._runtime.device import _resolve_queue
-from volumential._runtime.native_c_backend import SolverCalls
+from volumential._runtime.native_c_backend import SolverCalls, native_c_available
 from volumential._runtime.precision import (
     DEFAULT_PRECISION_POLICY,
     auto_precision_tol_for_quad_order,
@@ -19,6 +19,10 @@ from volumential._runtime.precision import (
     device_has_native_fp16,
     device_supports_fp16,
     resolve_precision,
+)
+from volumential.fmm.list1_fold import (
+    List1FoldUnsupportedError,
+    validate_list1_fold,
 )
 from volumential.fmm.native_driver import (
     NativeFMMPlan,
@@ -58,6 +62,9 @@ _EMPTY_DICTS = (
     "_l2p_mat_cache", "_l2p_mat_host_cache", "_leaf_mat_t_cache",
     "_list3_plan_cache", "_list4_plan_cache",
 )
+_MONO_KINDS = {
+    1: ("yukawa",), 2: ("laplace", "yukawa"), 3: ("laplace", "yukawa", "biharmonic"),
+}
 
 
 def _resolve_engine_precision_tier(
@@ -65,11 +72,7 @@ def _resolve_engine_precision_tier(
     dtype_for_report: np.dtype[Any], is_complex: bool,
     supports_fp16_e2e: bool, tol_scale: float = 1.0,
 ) -> None:
-    """Resolve precision tier, ``_use_fp16_e2e``, and ``work_dtype``."""
-    pol = (
-        DEFAULT_PRECISION_POLICY if self.config.precision_policy is None
-        else self.config.precision_policy
-    )
+    pol = self.config.precision_policy or DEFAULT_PRECISION_POLICY
     req_tol, is_auto = float(self.config.tol), self.config.precision == "auto"
     eff_tol, tightened = (req_tol * tol_scale if is_auto else req_tol), False
     if is_auto:
@@ -108,11 +111,14 @@ def _resolve_engine_precision_tier(
         else:
             lids = getattr(self.geometry, "leaf_box_ids", None)
             blevs = getattr(self.geometry, "box_levels", None)
-            if lids is not None and blevs is not None and len(lids) > 0:
-                la = np.asarray(blevs)[np.asarray(lids)]
-                min_ll, max_ll = int(la.min()), int(la.max())
-            else:
-                min_ll, max_ll = 0, 0
+            la = (
+                np.asarray(blevs)[np.asarray(lids)]
+                if lids is not None and blevs is not None and len(lids) > 0
+                else None
+            )
+            min_ll, max_ll = (int(la.min()), int(la.max())) if la is not None else (
+                0, 0
+            )
         gchk = check_geometry_fp32_safe(
             self._root_extent, dim=dim, min_level=min_ll, max_level=max_ll,
             policy=pol,
@@ -122,8 +128,8 @@ def _resolve_engine_precision_tier(
                 raise OverflowError(
                     f"Domain geometry scale ({gchk.reason}; "
                     f"root_extent={self._root_extent:.3e}, "
-                    f"levels=[{min_ll}, {max_ll}]) cannot be represented safely "
-                    f"in {rep.resolved}; use precision='fp64' or allow_fallback"
+                    f"levels=[{min_ll}, {max_ll}]) unsafe for {rep.resolved}; "
+                    "use precision='fp64' or allow_fallback"
                 )
             rep = dataclass_replace(
                 resolve_precision(
@@ -137,58 +143,102 @@ def _resolve_engine_precision_tier(
 
     self.precision_report = rep
     self._use_fp16_e2e = supports_fp16_e2e and rep.resolved == "fp16"
-    if rep.resolved == "fp64":
-        self.precision_mode, self.work_dtype = "fp64", np.dtype(np.float64)
-    else:
-        self.precision_mode = (
-            "fp16_mixed" if self._use_fp16_e2e
-            else ("mixed" if rep.resolved == "mixed" else "fp32")
+    self.work_dtype = np.dtype(
+        np.float64 if rep.resolved == "fp64" else np.float32
+    )
+    self.precision_mode = (
+        "fp64" if rep.resolved == "fp64"
+        else ("fp16_mixed" if self._use_fp16_e2e
+              else ("mixed" if rep.resolved == "mixed" else "fp32"))
+    )
+
+
+def _normalize_list1_extra_kwargs(
+    list1_extra_kwargs: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not list1_extra_kwargs:
+        return list1_extra_kwargs
+    bad = [
+        k for k in list1_extra_kwargs
+        if "fold" in str(k).lower() and k != "list1_fold"
+    ]
+    if bad:
+        raise ValueError(
+            f"Unknown list1_extra_kwargs fold key(s): {bad!r}; "
+            "expected 'list1_fold'"
         )
-        self.work_dtype = np.dtype(np.float32)
+    out = dict(list1_extra_kwargs)
+    if "list1_fold" in out:
+        out["list1_fold"] = validate_list1_fold(out["list1_fold"])
+    return out
+
+
+def _validate_plain_fold_request(self: Any, dim: int) -> None:
+    if (vfn := getattr(self, "_validate_plain_list1_fold", None)) is not None:
+        vfn()
+        return
+    l1 = self.list1_extra_kwargs or {}
+    if l1.get("list1_fold") is not True:
+        return
+    lb, lt = l1.get("list1_backend", "auto"), l1.get("list1_transform", "auto")
+    if (
+        dim != 3 or int(getattr(self, "potential_kind", 1)) != 1
+        or lb != "auto" or lt != "auto" or not native_c_available()
+    ):
+        raise List1FoldUnsupportedError(
+            "list1_extra_kwargs={'list1_fold': True} requires 3D scalar "
+            "potential_kind=1, list1_backend='auto', list1_transform='auto', "
+            f"and a C99 compiler (got dim={dim}, list1_backend={lb!r}, "
+            f"list1_transform={lt!r})"
+        )
 
 
 def _init_engine_nearfield_and_pde(
     self: Any, *, near_field_table: Any, list1_extra_kwargs: dict | None,
     pde_engine_cls: type[Any], backend_label: str, dim: int,
 ) -> None:
-    """Initialize List-1 near-field table and optional PDE-conforming engine."""
+    l1_kw = _normalize_list1_extra_kwargs(list1_extra_kwargs)
     self._has_near_field = near_field_table is not None
     self._pde_conforming_engine = None
     self._pde_conforming_arg = self.config.pde_conforming
     self._pde_conforming_auto = self.config.pde_conforming == "auto"
     self._pde_defer_list1_decode = False
-    self._pde_driver_pass_active = False
-    self._pde_canonical_src_weights = False
+    self._pde_driver_pass_active = self._pde_canonical_src_weights = False
     if not self._has_near_field:
         self._init_list4_upsampling(self.config.list4_upsampling, dim)
-        self._init_nearfield_caches(list1_extra_kwargs)
+        self._init_nearfield_caches(l1_kw)
         return
 
     self._init_nearfield_and_list4(
         near_field_table=near_field_table, tree=self.tree, traversal=self.traversal,
         queue=self.queue, source_extra_kwargs=None,
-        kernel_extra_kwargs=self.kernel_extra_kwargs,
-        list1_extra_kwargs=list1_extra_kwargs,
+        kernel_extra_kwargs=self.kernel_extra_kwargs, list1_extra_kwargs=l1_kw,
         list4_upsampling=self.config.list4_upsampling, assemble_mixed_screened=False,
     )
     pa = self.config.pde_conforming
-    if pa == "auto" or pa is True:
-        pcfg: Any = PDEConformingConfig(
-            precision=self.precision_mode, precision_tol=self.config.tol,
-            precision_policy=self.config.precision_policy,
-            transform=self.config.transform,
-            traversal_mode=cast(Any, self.config.traversal_mode),
-            orbit_resident_tables="auto", backend=self.backend,
-        )
-    elif isinstance(pa, dict):
-        m = {
+    l1 = self.list1_extra_kwargs or {}
+    l1_backend = l1.get("list1_backend", "auto")
+    l1_fold_req = l1.get("list1_fold") is True
+    if pa == "auto" and (l1_backend != "auto" or l1_fold_req):
+        pcfg: Any = False
+    elif pa in ("auto", True) or isinstance(pa, dict):
+        base: dict[str, Any] = {
             "precision": self.precision_mode, "transform": self.config.transform,
             "traversal_mode": self.config.traversal_mode, "backend": self.backend,
-            **pa,
         }
-        if "precision" not in pa or pa["precision"] == "auto":
-            m.setdefault("precision_tol", self.config.tol)
-        pcfg = PDEConformingConfig(**m)
+        if "list1_fold" in l1:
+            base["list1_fold"] = l1["list1_fold"]
+        if isinstance(pa, dict):
+            base.update(pa)
+            if "precision" not in pa or pa["precision"] == "auto":
+                base.setdefault("precision_tol", self.config.tol)
+        else:
+            base.update(
+                precision_tol=self.config.tol,
+                precision_policy=self.config.precision_policy,
+                orbit_resident_tables="auto",
+            )
+        pcfg = PDEConformingConfig(**base)
     elif isinstance(pa, PDEConformingConfig):
         pcfg = (
             dataclass_replace(pa, backend="loopty-c")
@@ -199,13 +249,14 @@ def _init_engine_nearfield_and_pde(
     self._init_pde_conforming(
         pcfg, pde_engine_cls, backend_label=backend_label, was_auto=(pa == "auto")
     )
+    if self._pde_conforming_engine is None and l1_fold_req:
+        _validate_plain_fold_request(self, dim)
 
 
 def _gl_box_gidx_host(
     self: Any, box_ids_host: np.ndarray, *, dim: int, is_source: bool,
     lev_ext: float | None = None,
 ) -> np.ndarray:
-    """Build canonical ``(n_boxes, q^d)`` GL gather/scatter index table."""
     q, n_q = self.quad_order, self.quad_order**dim
     st_arr = (
         self.tree.box_source_starts if is_source else self.tree.box_target_starts
@@ -221,26 +272,22 @@ def _gl_box_gidx_host(
     gidx = np.empty((int(box_ids_host.size), n_q), dtype=np.int32)
     for i_b, bid in enumerate(box_ids_host.tolist()):
         s0 = int(b_st[bid])
-        if lev_ext is not None:
-            ext = lev_ext
-        else:
-            assert levs is not None
-            ext = self._root_extent * (0.5 ** int(levs[bid]))
+        ext = (
+            lev_ext if lev_ext is not None
+            else self._root_extent * (0.5 ** int(cast(Any, levs)[bid]))
+        )
         rel = (pts[:, s0 : s0 + n_q] - b_ctr[:, bid : bid + 1]) / ext
         cpos = sum(
             np.argmin(np.abs(rel[ax, :, None] - xi_u[None, :]), axis=1) * strides[ax]
             for ax in range(dim)
         )
-        inv = np.empty(n_q, dtype=np.int32)
-        inv[cpos] = np.arange(s0, s0 + n_q, dtype=np.int32)
-        gidx[i_b] = inv
+        gidx[i_b, cpos] = np.arange(s0, s0 + n_q, dtype=np.int32)
     return np.ascontiguousarray(gidx)
 
 
 def _build_leaf_box_gidx_host(
     self: Any, lev: int, lev_boxes_host: np.ndarray, dim: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build canonical GL-ordered ``(gidx, dst_ids, boxes)`` host arrays."""
     gidx = _gl_box_gidx_host(
         self, lev_boxes_host, dim=dim, is_source=True,
         lev_ext=self._root_extent * (0.5**lev),
@@ -256,7 +303,6 @@ def _pack_wh_l2l_tables(
     t_m2m_h: np.ndarray, pars_par: np.ndarray, pars_ch: np.ndarray,
     n_orth: int, work_dtype: np.dtype[Any],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pack Walsh--Hadamard L2L parity-sector value and row-index tables."""
     n_ch = int(pars_ch.size)
     pg = [np.flatnonzero(pars_par == kp).astype(np.int32) for kp in range(n_orth)]
     kmax = max(1, max((int(g.size) for g in pg), default=1))
@@ -279,7 +325,6 @@ def _upload_m2l_ops_for_extent(
     _pl.BesselLevelDeviceOps | None,
     _pl.SVDLevelDeviceOps | None,
 ]:
-    """Upload or fetch cached monomial, Bessel, or SVD ops for ``(ord_lv, b_l)``."""
     pk = self.parsed_kernel
     if self.m2l_mode == "monomial_exp":
         if self.basis_kind in ("legendre", "recurrence"):
@@ -296,8 +341,7 @@ def _upload_m2l_ops_for_extent(
                 None,
             )
         ls = self._lifting_spec
-        mk = ls.base_kind if ls is not None else pk.kind
-        mp = ls.kappa if ls is not None else pk.param
+        mk, mp = (ls.base_kind, ls.kappa) if ls is not None else (pk.kind, pk.param)
         mt = float(self.config.tol) * (ls.effective_tol_factor if ls else 1.0)
         return (
             _pl.upload_monomial_level_ops(
@@ -323,7 +367,6 @@ def _init_far_field_engine_impl(
     dtype: Any = np.float64, kernel: Any = None,
     kernel_extra_kwargs: dict | None = None, list1_extra_kwargs: dict | None = None,
 ) -> None:
-    """Initialize the Wave-11 Cartesian Taylor 6-cone FMM engine on *queue*."""
     self.queue = _resolve_queue(queue, tree_or_plan, None)
     self.config = TaylorM2LConfig() if config is None else config
     self.backend = self.config.effective_backend
@@ -350,16 +393,13 @@ def _init_far_field_engine_impl(
     self.tree, self.geometry = self.traversal.tree, self.native_plan.geometry
     self.dim = int(self.geometry.dim)
     if self.dim not in (1, 2, 3):
-        raise ValueError(
-            f"TaylorM2LFarFieldEngine supports dim in (1, 2, 3), got dim={self.dim}"
-        )
+        raise ValueError(f"TaylorM2LFarFieldEngine dim in (1,2,3), got {self.dim}")
     self.n_orth = 1 << self.dim
     if not getattr(self.tree, "sources_are_targets", False):
-        raise ValueError(
-            "TaylorM2LFarFieldEngine requires tree.sources_are_targets=True"
-        )
-    self.nlevels = int(self.traversal.nlevels)
-    self.nboxes = int(self.geometry.n_boxes)
+        raise ValueError("TaylorM2LFarFieldEngine requires sources_are_targets=True")
+    self.nlevels, self.nboxes = int(self.traversal.nlevels), int(
+        self.geometry.n_boxes
+    )
     self._level_start_box_nrs = np.asarray(
         to_host(self.queue, self.tree.level_start_box_nrs), dtype=np.int64
     )
@@ -376,51 +416,39 @@ def _init_far_field_engine_impl(
     self.dtype = np.dtype(
         np.complex128 if (self.is_complex and np.dtype(dtype).kind != "c") else dtype
     )
-    small_dt = (
-        (self.dtype.itemsize <= 8 and self.is_complex)
-        or (not self.is_complex and self.dtype.itemsize <= 4)
+    self.real_dtype = np.dtype(
+        np.float32
+        if self.dtype.itemsize <= (8 if self.is_complex else 4) else np.float64
     )
-    self.real_dtype = np.dtype(np.float32 if small_dt else np.float64)
     self.tree_indep = _TaylorTreeIndepProxy([self.kernel])
 
     from volumential.fmm.taylor_m2l._lifting import resolve_lifting_spec
 
-    self._lifting_spec = resolve_lifting_spec(pk)
-    self._custom_pde_terms_phys = self._custom_pde_terms_adj_phys = None
-    self._custom_pde_terms_key = None
-    if self.config.pde_terms is not None:
-        self._custom_pde_terms_phys = _lb.normalize_pde_terms(
-            self.config.pde_terms, dim=self.dim, box_extent=1.0
+    self._lifting_spec = ls = resolve_lifting_spec(pk)
+    c_phys = (
+        _lb.normalize_pde_terms(self.config.pde_terms, dim=self.dim, box_extent=1.0)
+        if self.config.pde_terms is not None else (
+            _lb.parse_symbolic_pde(
+                self.config.pde_expr, self.config.pde_diff_vars,
+                box_extent=1.0, params=self.config.pde_params,
+            ) if self.config.pde_expr is not None else None
         )
-    elif self.config.pde_expr is not None:
-        self._custom_pde_terms_phys = _lb.parse_symbolic_pde(
-            self.config.pde_expr, self.config.pde_diff_vars,
-            box_extent=1.0, params=self.config.pde_params,
-        )
-        if self._custom_pde_terms_phys and (
-            pdim := len(next(iter(self._custom_pde_terms_phys)))
-        ) != self.dim:
-            raise ValueError(
-                f"pde_expr dimension {pdim} does not match tree dim={self.dim}"
-            )
-    if self._custom_pde_terms_phys is not None:
-        if any(
-            abs(complex(c).imag) > 0.0 for c in self._custom_pde_terms_phys.values()
-        ):
-            raise NotImplementedError(
-                "Complex-coefficient custom pde_terms/pde_expr are not yet "
-                "supported by TaylorM2LFarFieldEngine real P2M/L2P kernels."
-            )
-        self._custom_pde_terms_key = _lb._quantize_pde_terms(
-            self._custom_pde_terms_phys, self.dim
-        )
-        if not _lb.is_self_adjoint_pde(self._custom_pde_terms_phys):
-            self._custom_pde_terms_adj_phys = _lb.adjoint_pde_terms(
-                self._custom_pde_terms_phys
-            )
+    )
+    if (
+        self.config.pde_terms is None and c_phys
+        and (pdim := len(next(iter(c_phys)))) != self.dim
+    ):
+        raise ValueError(f"pde_expr dim {pdim} != tree dim={self.dim}")
+    self._custom_pde_terms_phys = c_phys
+    self._custom_pde_terms_adj_phys = self._custom_pde_terms_key = None
+    if c_phys is not None:
+        if any(abs(complex(c).imag) > 0.0 for c in c_phys.values()):
+            raise NotImplementedError("Complex custom PDE terms unsupported")
+        self._custom_pde_terms_key = _lb._quantize_pde_terms(c_phys, self.dim)
+        if not _lb.is_self_adjoint_pde(c_phys):
+            self._custom_pde_terms_adj_phys = _lb.adjoint_pde_terms(c_phys)
     self._effective_pde_order = (
-        _lb.pde_order_from_terms(self._custom_pde_terms_phys)
-        if self._custom_pde_terms_phys is not None else pk.pde_order
+        _lb.pde_order_from_terms(c_phys) if c_phys is not None else pk.pde_order
     )
 
     ref_lev = min(2, max(0, self.nlevels - 1))
@@ -430,38 +458,24 @@ def _init_far_field_engine_impl(
         helmholtz_supports_monomial_exp,
     )
 
-    mono_kinds = {
-        1: ("yukawa",), 2: ("laplace", "yukawa"),
-        3: ("laplace", "yukawa", "biharmonic"),
-    }[self.dim]
-    helm_ok = pk.kind == "helmholtz" and helmholtz_supports_monomial_exp(
-        self.dim, max_pb
-    )
-    supp_mono = self._custom_pde_terms_phys is None and (
-        pk.kind in mono_kinds or self._lifting_spec is not None or helm_ok
+    mono_kinds = _MONO_KINDS[self.dim]
+    supp_mono = c_phys is None and (
+        pk.kind in mono_kinds or ls is not None
+        or (pk.kind == "helmholtz" and helmholtz_supports_monomial_exp(
+            self.dim, max_pb
+        ))
     )
     if self.config.m2l_mode == "auto":
         self.m2l_mode = "monomial_exp" if supp_mono else "svd"
     elif self.config.m2l_mode == "monomial_exp" and not supp_mono:
-        if (
-            self._custom_pde_terms_phys is None
-            and pk.kind == "helmholtz" and self.dim in (2, 3)
-        ):
-            raise ValueError(
-                f"m2l_mode='monomial_exp' for {self.dim}D Helmholtz supports "
-                f"kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}, got kb={max_pb:.3g}; "
-                "use m2l_mode='svd' or 'auto'"
-            )
         raise ValueError(
-            f"m2l_mode='monomial_exp' in {self.dim}D supports {mono_kinds}, "
-            "lifted kernels, and 2D/3D Helmholtz for "
-            f"kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}; "
-            f"use m2l_mode='svd' or 'auto' for {pk.kind!r}"
+            f"m2l_mode='monomial_exp' unsupported for {self.dim}D {pk.kind!r} "
+            f"(kb={max_pb:.3g}, max_kb={HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}); "
+            "use m2l_mode='svd' or 'auto'"
         )
     else:
         self.m2l_mode = self.config.m2l_mode
 
-    ls = self._lifting_spec
     is_bih3 = self.dim == 3 and (
         pk.kind == "biharmonic" or (ls is not None and ls.base_kind == "biharmonic")
     )
@@ -498,11 +512,8 @@ def _init_far_field_engine_impl(
             int(obl.get(lv, b_ord)) for lv in range(self.nlevels)
         )
     elif obl is not None:
-        seq = tuple(int(x) for x in obl)
-        if len(seq) != self.nlevels:
-            raise ValueError(
-                f"order_by_level length {len(seq)} != nlevels={self.nlevels}"
-            )
+        if len(seq := tuple(int(x) for x in obl)) != self.nlevels:
+            raise ValueError(f"order_by_level len {len(seq)} != {self.nlevels}")
         self._order_by_level = seq
     else:
         self._order_by_level = (b_ord,) * self.nlevels
@@ -510,15 +521,12 @@ def _init_far_field_engine_impl(
     self._has_varying_orders = len(set(self._order_by_level)) > 1
     self.order = self._order_by_level[ref_lev]
     max_ord = max(self._order_by_level[min(2, self.nlevels - 1) :])
-    if self.config.basis == "monomial":
-        if self._has_varying_orders:
-            raise ValueError(
-                "varying order_by_level requires basis='legendre' or basis='auto'"
-            )
-        if self._custom_pde_terms_phys is not None:
-            raise ValueError(
-                "custom pde_terms/pde_expr requires basis='legendre' or basis='auto'"
-            )
+    if self.config.basis == "monomial" and (
+        self._has_varying_orders or c_phys is not None
+    ):
+        raise ValueError(
+            "varying order_by_level / custom PDE requires basis='legendre' or 'auto'"
+        )
 
     sym_map: dict[str, tuple[Any, dict[str, Any]]] = {
         "laplace": ("laplace", {}), "biharmonic": ("biharmonic", {}),
@@ -526,12 +534,11 @@ def _init_far_field_engine_impl(
         "helmholtz": ("helmholtz", {"k": float(pk.param)}),
         "modified_biharmonic": ("screened_biharmonic", {"kappa": float(pk.param)}),
     }
-    pde_sym, sym_kw = (None, {})
-    if self.dim in (2, 3) and ls is None:
-        if self._custom_pde_terms_phys is not None:
-            pde_sym = self._custom_pde_terms_phys
-        elif pk.kind in sym_map:
-            pde_sym, sym_kw = sym_map[pk.kind]
+    pde_sym, sym_kw = (
+        (c_phys, {}) if (self.dim in (2, 3) and ls is None and c_phys is not None)
+        else sym_map.get(pk.kind, (None, {}))
+        if (self.dim in (2, 3) and ls is None) else (None, {})
+    )
     self.pde_symmetry = (
         detect_pde_symmetry(pde_sym, dim=self.dim, **sym_kw)
         if pde_sym is not None else None
@@ -539,8 +546,8 @@ def _init_far_field_engine_impl(
     self.basis_kind = _lb.resolve_basis_kind(
         self.config.basis, max_order=max_ord, max_param_b=max_pb,
         tol=self.config.tol, has_adaptive_orders=self._has_varying_orders,
-        has_custom_pde=self._custom_pde_terms_phys is not None,
-        pde=pde_sym, dim=self.dim, pde_kwargs=sym_kw,
+        has_custom_pde=c_phys is not None, pde=pde_sym, dim=self.dim,
+        pde_kwargs=sym_kw,
     )
     if self.basis_kind == "recurrence" and (
         self.dim not in (2, 3)
@@ -550,15 +557,15 @@ def _init_far_field_engine_impl(
             self.pde_symmetry.reason if self.pde_symmetry is not None
             else f"unsupported dim={self.dim} or kernel={pk.kind!r}"
         )
-        raise ValueError(f"basis='recurrence' requires a symmetric 2D/3D PDE: {rsn}")
+        raise ValueError(f"basis='recurrence' requires symmetric 2D/3D PDE: {rsn}")
     if (
         self.basis_kind in ("legendre", "recurrence")
         and self.m2l_mode == "monomial_exp"
         and (pk.kind not in mono_kinds or ls is not None)
     ):
         keep_m = (
-            self.config.basis == "auto"
-            and (
+            self.config.basis == "auto" and not self._has_varying_orders
+            and c_phys is None and (
                 self.config.m2l_mode == "monomial_exp"
                 or (
                     self.config.m2l_mode == "auto" and pk.kind == "helmholtz"
@@ -567,7 +574,6 @@ def _init_far_field_engine_impl(
                     and float(self.config.tol) >= 1e-10
                 )
             )
-            and not self._has_varying_orders and self._custom_pde_terms_phys is None
         )
         if keep_m:
             self.basis_kind = "monomial"
@@ -591,14 +597,12 @@ def _init_far_field_engine_impl(
     )
     self.m2m_mode = _rsr.resolve_m2m_mode(
         self.config.m2m_mode, basis_kind=self.basis_kind, dim=self.dim,
-        kernel_kind=pk.kind, max_order=max_ord,
-        has_custom_pde=self._custom_pde_terms_phys is not None,
+        kernel_kind=pk.kind, max_order=max_ord, has_custom_pde=c_phys is not None,
         device_kind="gpu" if is_gpu else "cpu", local_mem_size=lmem,
         work_dtype=self.work_dtype, param_child=max_rc,
     )
     self._use_so3_basis = self.m2m_mode == "rotate_shift_rotate" or (
-        self.basis_kind == "recurrence" and self.dim == 3
-        and self._custom_pde_terms_phys is None
+        self.basis_kind == "recurrence" and self.dim == 3 and c_phys is None
         and pk.kind in _rsr.RSR_SUPPORTED_KINDS
     )
 
@@ -629,13 +633,12 @@ def _init_far_field_engine_impl(
     wh_h = np.ascontiguousarray(
         _tb.walsh_hadamard(self.dim), dtype=self.work_dtype
     )
-    self._wh_signs_host = wh_h
-    self._wh_signs_dev = cla.to_device(self.queue, wh_h) if cla else None
     rp = self._ref_basis.parities
     px = np.ascontiguousarray(
         np.bitwise_xor(rp[:, None], rp[None, :]), dtype=np.int32
     )
-    self._par_xor_host = px
+    self._wh_signs_host, self._par_xor_host = wh_h, px
+    self._wh_signs_dev = cla.to_device(self.queue, wh_h) if cla else None
     self._par_xor_dev = cla.to_device(self.queue, px) if cla else None
     for attr in _EMPTY_DICTS:
         setattr(self, attr, {})
@@ -664,7 +667,6 @@ def _init_far_field_engine_impl(
 def _get_leaf_box_gather_and_mats_impl(
     self: Any, lev: int, lev_boxes_host: np.ndarray
 ) -> tuple[Any, Any, Any, Any]:
-    """Build cached ``(box_gidx, dst_local_ids, p2m_mat, l2p_mat)`` for *lev*."""
     _, cla = _require_pyopencl()
     d, q = self.dim, self.quad_order
     if lev not in self._leaf_gidx_cache:
@@ -680,8 +682,9 @@ def _get_leaf_box_gather_and_mats_impl(
         )
         bt, bs = self.basis_for_level(lev), self.source_basis_for_level(lev)
         mt = _tb.eval_taylor_basis(bt, *(grid[ax] for ax in range(d)))
-        ms = mt if bs is bt else _tb.eval_taylor_basis(
-            bs, *(grid[ax] for ax in range(d))
+        ms = (
+            mt if bs is bt
+            else _tb.eval_taylor_basis(bs, *(grid[ax] for ax in range(d)))
         )
         p2m_h = np.ascontiguousarray(ms, dtype=self.work_dtype)
         l2p_h = np.ascontiguousarray(mt.T, dtype=self.work_dtype)
@@ -696,7 +699,6 @@ def _get_leaf_box_gather_and_mats_impl(
 def _get_hierarchy_plan_impl(
     self: Any, parent_level: int
 ) -> _pl.LevelHierarchyPlan | None:
-    """Build or retrieve cached :math:`2^d` orthant-butterfly M2M/L2L plan."""
     if parent_level in self._hier_plans:
         return self._hier_plans[parent_level]
     _, cla = _require_pyopencl()
@@ -725,9 +727,8 @@ def _get_hierarchy_plan_impl(
 
     c_ids = np.zeros((npar, north), dtype=np.int32)
     c_val = np.zeros((npar, north), dtype=self.work_dtype)
-    c_loc = (cbx - cs).astype(np.int32)
+    c_loc, p_loc = (cbx - cs).astype(np.int32), (up - ps).astype(np.int32)
     c_ids[inv_p, cocts], c_val[inv_p, cocts] = c_loc, self.work_dtype.type(1.0)
-    p_loc = (up - ps).astype(np.int32)
 
     def _dev(arr: np.ndarray, dt: Any = None) -> Any:
         return cla.to_device(
@@ -775,20 +776,15 @@ def _get_hierarchy_plan_impl(
     )
     t_m2m_o = t_l2l_o = op_l = oc_l = None
     if use_gen:
-        is_rec = isinstance(bp, _rb.RecurrenceBasisSpec) and isinstance(
-            bc, _rb.RecurrenceBasisSpec
-        )
-        bld = (
-            _rb.build_recurrence_all_orthant_m2m if is_rec
+        bld: Any = (
+            _rb.build_recurrence_all_orthant_m2m
+            if isinstance(bp, _rb.RecurrenceBasisSpec)
+            and isinstance(bc, _rb.RecurrenceBasisSpec)
             else _lb.build_legendre_all_orthant_m2m
         )
-        t_m2m_o = np.ascontiguousarray(
-            bld(cast(Any, sbp), cast(Any, sbc)), dtype=self.work_dtype
-        )
+        t_m2m_o = np.ascontiguousarray(bld(sbp, sbc), dtype=self.work_dtype)
         if self._custom_pde_terms_adj_phys is not None:
-            t_l2l_o = np.ascontiguousarray(
-                bld(cast(Any, bp), cast(Any, bc)), dtype=self.work_dtype
-            )
+            t_l2l_o = np.ascontiguousarray(bld(bp, bc), dtype=self.work_dtype)
         t_m2m_h = t_m2m_o[0]
         op_l = tuple(
             np.ascontiguousarray(p_loc[inv_p[cocts == o]], dtype=np.int32)
@@ -806,9 +802,7 @@ def _get_hierarchy_plan_impl(
             )
         )
     elif self.basis_kind == "recurrence":
-        assert isinstance(bp, _rb.RecurrenceBasisSpec)
-        assert isinstance(bc, _rb.RecurrenceBasisSpec)
-        t_m2m_h = _rb.build_recurrence_octant_m2m(bp, bc)
+        t_m2m_h = _rb.build_recurrence_octant_m2m(cast(Any, bp), cast(Any, bc))
     elif self.basis_kind == "legendre":
         t_m2m_h = _lb.build_legendre_octant_m2m(
             p_par, order_child=p_ch, pde_order=pk.pde_order,
@@ -828,19 +822,17 @@ def _get_hierarchy_plan_impl(
         _dev(np.bitwise_xor(pc[:, None], pp[None, :]), np.int32)
         if (self._has_varying_orders or p_par != p_ch) else None
     )
-    hp = _pl.LevelHierarchyPlan(
+    hp = self._hier_plans[parent_level] = _pl.LevelHierarchyPlan(
         **cmn, t_m2m_dev=_dev(t_m2m_h.T, self.work_dtype),
         t_l2l_val_dev=_dev(lv_val), t_l2l_row_dev=_dev(lv_row),
         par_xor_dev=px_d, use_general_m2m=use_gen, t_m2m_by_oct_host=t_m2m_o,
         t_l2l_by_oct_host=t_l2l_o, oct_parent_locs_host=op_l,
         oct_child_locs_host=oc_l,
     )
-    self._hier_plans[parent_level] = hp
     return hp
 
 
 def _get_m2l_level_plan_impl(self: Any, level: int) -> _pl.LevelM2LPlan:
-    """Build or retrieve cached :math:`2d`-cone M2L plan for *level*."""
     if (plv := self._m2l_plans.get(level)) is not None:
         return plv
     mops, bops, sops = _upload_m2l_ops_for_extent(
@@ -856,12 +848,11 @@ def _get_m2l_level_plan_impl(self: Any, level: int) -> _pl.LevelM2LPlan:
     need_mc = (mops is not None and abs(mops.ops.monopole_const) > 0.0) or (
         bops is not None and abs(bops.ops.monopole_const) > 0.0
     )
-    plv = _pl.build_level_m2l_plan(
+    plv = self._m2l_plans[level] = _pl.build_level_m2l_plan(
         self.queue, level, self.geometry, self.native_plan.traversal_plan,
         self._level_start_box_nrs, totp, monomial_ops=mops, bessel_ops=bops,
         svd_ops=sops, work_dtype=self.work_dtype,
         use_merge_shift=bool(self.config.use_merge_shift),
         need_all_cousins_csr=need_mc, all_list2_pairs=self._all_list2_pairs,
     )
-    self._m2l_plans[level] = plv
     return plv

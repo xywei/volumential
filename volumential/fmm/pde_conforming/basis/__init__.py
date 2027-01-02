@@ -45,19 +45,16 @@ _BD_PERM_TO_IDX: dict[_MI, int] = {
 
 
 def _freeze(*arrs: _Arr) -> None:
-    """Mark all arrays in *arrs* read-only."""
     for arr in arrs:
         arr.setflags(write=False)
 
 
 def _array_parities(arr: _Arr, dim: int) -> _Arr:
-    """Compute axis-parity bitmasks for integer multi-index rows *arr*."""
     w = np.array([1 << a for a in range(dim)], np.int32)
     return ((arr & 1) @ w).astype(np.int32)
 
 
 def _axis_powers(pts: _Arr, max_deg: int) -> list[_Arr]:
-    """Return per-axis Vandermonde power tables ``pts[ax] ** k`` up to *max_deg*."""
     return [
         np.vstack([pts[a] ** k for k in range(max_deg + 1)])
         for a in range(pts.shape[0])
@@ -65,7 +62,6 @@ def _axis_powers(pts: _Arr, max_deg: int) -> list[_Arr]:
 
 
 def _eval_tensor_prod(tables: Sequence[_Arr], exps: _Arr) -> _Arr:
-    """Evaluate product ``prod_a tables[a][exps[:, a]]`` across all axes."""
     out = tables[0][exps[:, 0]]
     for ax in range(1, len(tables)):
         out = out * tables[ax][exps[:, ax]]
@@ -75,7 +71,6 @@ def _eval_tensor_prod(tables: Sequence[_Arr], exps: _Arr) -> _Arr:
 def _prep_pts_alphas(
     dim: int, pts_unit: _Arr, deriv_alphas: list[_MI] | None
 ) -> tuple[_PtsKey, tuple[_MI, ...]]:
-    """Build hashable ``(pts_key, unique_alphas)`` for cached basis builders."""
     arr = _C(pts_unit, dtype=np.float64)
     alphas = tuple(
         dict.fromkeys([(0,) * dim] if deriv_alphas is None else deriv_alphas)
@@ -100,13 +95,11 @@ def select_chebyshev_mode_indices(
 
 
 def _mode_parity(mi: _MI) -> int:
-    """Return the axis-parity bitmask of multi-index *mi*."""
     return sum((1 << ax) for ax, v in enumerate(mi) if int(v) & 1)
 
 
 @lru_cache(maxsize=64)
 def _cheb_to_monomial_1d(max_deg: int) -> _Arr:
-    """Return ``(max_deg+1, max_deg+1)`` Chebyshev-to-monomial matrix."""
     mat = np.zeros((max_deg + 1, max_deg + 1), dtype=np.float64)
     mat[0, 0] = 1.0
     if max_deg >= 1:
@@ -120,7 +113,6 @@ def _cheb_to_monomial_1d(max_deg: int) -> _Arr:
 
 @lru_cache(maxsize=64)
 def _build_1d_gl_to_cheb_cached(q: int) -> tuple[_Arr, _Arr, _Arr, _Arr]:
-    """Cached 1D Gauss--Legendre-to-Chebyshev matrices on ``[-1/2, 1/2]``."""
     t_gl, w_std = leggauss(q)
     v_cheb = _C(chebvander(t_gl, q - 1))
     res = (_C(0.5 * t_gl), _C(0.5 * w_std), v_cheb, _C(np.linalg.inv(v_cheb)))
@@ -129,7 +121,6 @@ def _build_1d_gl_to_cheb_cached(q: int) -> tuple[_Arr, _Arr, _Arr, _Arr]:
 
 
 def _build_1d_gl_to_cheb(q: int) -> tuple[_Arr, _Arr, _Arr, _Arr]:
-    """Return ``(xi, w_1d, V_cheb, C_gl_to_cheb)`` on ``[-1/2, 1/2]``."""
     a, b, c, d = _build_1d_gl_to_cheb_cached(int(q))
     return a.copy(), b.copy(), c.copy(), d.copy()
 
@@ -138,12 +129,10 @@ def _build_1d_gl_to_cheb(q: int) -> tuple[_Arr, _Arr, _Arr, _Arr]:
 def _homogeneous_monomial_layer_data(
     dim: int, deg: int
 ) -> tuple[_Arr, tuple[_Arr, ...]]:
-    """Cached ``(exps, idx_by_parity)`` for total-degree-*deg* monomials."""
     lay = (
         [(a, deg - a) for a in range(deg + 1)] if dim == 2
         else [
-            (a, b, deg - a - b)
-            for a in range(deg + 1) for b in range(deg - a + 1)
+            (a, b, deg - a - b) for a in range(deg + 1) for b in range(deg - a + 1)
         ]
     )
     exps = np.asarray(lay, dtype=np.int32)
@@ -157,7 +146,6 @@ def _homogeneous_monomial_layer_data(
 def _laplacian_parity_blocks(
     dim: int, deg: int
 ) -> dict[int, tuple[_Arr, _Arr, _Arr]]:
-    """Cached parity-block minimum-norm right-inverses of ``-Delta``."""
     exps_f, f_by_par = _homogeneous_monomial_layer_data(dim, deg)
     exps_u, u_by_par = _homogeneous_monomial_layer_data(dim, deg + 2)
     n_f, sectors = int(exps_f.shape[0]), {}
@@ -167,8 +155,7 @@ def _laplacian_parity_blocks(
             continue
         inv_r = np.empty(n_f, dtype=np.int32)
         inv_r[r_idx] = np.arange(r_idx.size, dtype=np.int32)
-        e_u = exps_u[c_idx]
-        lap_p = np.zeros((r_idx.size, c_idx.size), dtype=np.float64)
+        e_u, lap_p = exps_u[c_idx], np.zeros((r_idx.size, c_idx.size), np.float64)
         for ax in range(dim):
             a_ax = e_u[:, ax]
             if not np.any(mask := a_ax >= 2):
@@ -194,7 +181,6 @@ def _laplacian_parity_blocks(
 
 
 def _add_deriv_axes(alpha: _MI, *axes: int) -> _MI:
-    """Return *alpha* incremented by one along each axis in *axes*."""
     out = list(alpha)
     for ax in axes:
         out[ax] += 1
@@ -203,7 +189,6 @@ def _add_deriv_axes(alpha: _MI, *axes: int) -> _MI:
 
 @lru_cache(maxsize=64)
 def _octant_host_tables(dim: int, q: int) -> tuple[_Arr, _Arr, _Arr]:
-    """Cached host ``(oct_flat, node_oct, par_signs)`` for a ``q^d`` grid."""
     q_h = (q + 1) // 2
     off, n_par, n_q = q - q_h, 1 << dim, q**dim
     og = np.meshgrid(*([np.arange(off, q, dtype=np.int64)] * dim), indexing="ij")
@@ -211,8 +196,7 @@ def _octant_host_tables(dim: int, q: int) -> tuple[_Arr, _Arr, _Arr]:
         sum(og[a].ravel() * (q ** (dim - 1 - a)) for a in range(dim)), np.int64
     )
     fg = np.meshgrid(*([np.arange(q, dtype=np.int64)] * dim), indexing="ij")
-    node_oct = np.zeros(n_q, dtype=np.int32)
-    smask = np.zeros(n_q, dtype=np.int32)
+    node_oct, smask = np.zeros(n_q, np.int32), np.zeros(n_q, np.int32)
     for a in range(dim):
         ia = fg[a].ravel()
         mir = np.maximum(ia, q - 1 - ia) - off
@@ -226,12 +210,12 @@ def _octant_host_tables(dim: int, q: int) -> tuple[_Arr, _Arr, _Arr]:
 
 
 def _fmmlib_expansion_degrees(dim: int, eqn_letter: str, nterms: int) -> _Arr:
-    """Return per-flattened-coefficient harmonic degree array for Laplace FMMLib."""
     if eqn_letter == "l" and dim in (2, 3):
         deg = np.arange(nterms + 1, dtype=np.int32)
-        if dim == 2:
-            return deg
-        return np.broadcast_to(deg[None, :], (2 * nterms + 1, nterms + 1)).ravel()
+        return (
+            deg if dim == 2
+            else np.broadcast_to(deg[None], (2 * nterms + 1, nterms + 1)).ravel()
+        )
     raise ValueError(
         f"Degree scaling only defined for Laplace, got ({dim}, {eqn_letter!r})"
     )
@@ -254,7 +238,6 @@ class _OctantButterflyMeta:
 def _build_octant_butterfly_meta(
     queue: cl.CommandQueue, dim: int, q: int, dtype: np.dtype
 ) -> _OctantButterflyMeta:
-    """Build exact even/odd octant folding metadata for both even and odd *q*."""
     import pyopencl.array as cla
 
     oct_f, node_oct, par_s = _octant_host_tables(int(dim), int(q))
@@ -270,7 +253,6 @@ def _fold_octant_core(
     mat_full: _Arr, oct_meta: _OctantButterflyMeta,
     col_parities: list[int] | None, verify_tol: float, label: str,
 ) -> _Arr:
-    """Fold ``(n_q, n_in)`` matrix into ``(n_par * n_oct, n_in)`` parity sectors."""
     n_q, n_in = mat_full.shape
     n_par, n_oct = oct_meta.n_par, oct_meta.n_oct
     if n_q != oct_meta.n_q or (
@@ -317,7 +299,6 @@ def _fold_modal_to_octant_matrix(
     mat_full: _Arr, col_parities: list[int], oct_meta: _OctantButterflyMeta, *,
     verify_tol: float = 1e-11,
 ) -> _Arr:
-    """Pack modal-to-nodal ``(n_q, n_in)`` into ``(n_par * n_oct, n_in)``."""
     return _fold_octant_core(
         mat_full, oct_meta, col_parities, verify_tol,
         "Modal-to-nodal matrix violated expected 2^d parity symmetry",
@@ -327,7 +308,6 @@ def _fold_modal_to_octant_matrix(
 def _fold_general_to_octant_matrix(
     mat_full: _Arr, oct_meta: _OctantButterflyMeta, *, verify_tol: float = 1e-11,
 ) -> _Arr:
-    """Fold an arbitrary ``(n_q, n_in)`` matrix into positive-octant sectors."""
     return _fold_octant_core(
         mat_full, oct_meta, None, verify_tol,
         "General octant parity decomposition failed verification",
@@ -337,11 +317,9 @@ def _fold_general_to_octant_matrix(
 def _residual_fold_tol(
     residual: _Arr, minuend: _Arr, a: _Arr, b: _Arr, *, base_tol: float = 1e-11,
 ) -> float:
-    """Return parity tolerance of ``minuend - a @ b`` relative to residual."""
     if not (residual.size and a.size and b.size):
         return base_tol
-    m = a.shape[-1] + 2
-    u = float(np.finfo(np.result_type(a.dtype, b.dtype)).eps) / 2
+    m, u = a.shape[-1] + 2, float(np.finfo(np.result_type(a.dtype, b.dtype)).eps) / 2
     allow = base_tol * max(float(np.max(np.abs(minuend))), 1.0)
     allow += 2.0 * (m * u / (1.0 - m * u)) * float(np.max(np.abs(a) @ np.abs(b)))
     return max(base_tol, allow / max(float(np.max(np.abs(residual))), 1.0))
@@ -366,7 +344,6 @@ class _ParitySparseMatrixDev:
 def _sparsify_projected_matrix(
     d_mat: _Arr, v_basis: _Arr, w_quad: _Arr, *, tol: float = 1e-15,
 ) -> _Arr:
-    """Zero entries of *d_mat* with equilibrated nodal contribution < *tol*."""
     if d_mat.size == 0 or tol <= 0.0:
         return _C(d_mat)
     sw = np.sqrt(w_quad)[:, None]
@@ -382,7 +359,6 @@ def _pack_parity_matrix(
     queue: cl.CommandQueue, mat: _Arr, *, tol: float = 1e-14,
     n_par_blocks: int | None = None,
 ) -> _ParitySparseMatrixDev:
-    """Pack parity-blocked matrix into device CSR and optional dense blocks."""
     import pyopencl.array as cla
 
     n_out, n_in = mat.shape
@@ -392,8 +368,9 @@ def _pack_parity_matrix(
         nz = mat != 0
     else:
         am = np.abs(mat)
-        lim = tol * np.minimum(am.max(1, keepdims=True), am.max(0, keepdims=True))
-        nz = am > lim
+        nz = am > tol * np.minimum(
+            am.max(1, keepdims=True), am.max(0, keepdims=True)
+        )
     nz_r, nz_c = np.nonzero(nz)
     starts = np.zeros(n_out + 1, dtype=np.int32)
     np.cumsum(np.sum(nz, axis=1, dtype=np.int32), out=starts[1:])
@@ -431,7 +408,6 @@ def _combine_pde_derivs(
     eval_u2: Callable[[_MI], _Arr], tensor_comps: _MI,
     mu: float | complex | None, nu: float | complex | None,
 ) -> _Arr:
-    """Combine scalar/biharmonic derivative evaluations for any supported PDE."""
     if pde_kind in ("laplace", "helmholtz", "yukawa"):
         return eval_u1(d_alpha)
     if pde_kind == "biharmonic":
@@ -463,7 +439,6 @@ def _build_particular_solver_derivatives_cached(
     max_neumann_terms: int, pde_kind: str, tensor_comps: _MI,
     mu: float | complex | None, nu: float | complex | None,
 ) -> tuple[tuple[_MI, _Arr], ...]:
-    """Cached parity-blocked core of :func:`_build_particular_solver_derivatives`."""
     pts_unit = np.frombuffer(pts_key[2], np.dtype(pts_key[1])).reshape(pts_key[0])
     n_src, n_q, n_par = len(modes_key), pts_unit.shape[1], 1 << dim
     is_c = any(isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu))
@@ -535,14 +510,12 @@ def _build_particular_solver_derivatives_cached(
         if all(
             np.allclose(
                 pts_unit[a], p_sgn[:, 1 << a] * pts_o[a, n_oct], atol=1e-14, rtol=0
-            )
-            for a in range(dim)
+            ) for a in range(dim)
         ):
             node_oct, par_signs, t_eval = n_oct, p_sgn, 2.0 * pts_o
     pows = _axis_powers(t_eval, max_u)
 
     def _eval_mon(u_by_p: list[dict[int, _Arr]], d_a: _MI) -> _Arr:
-        """Evaluate monomial derivative *d_a* across all parity sectors."""
         d_ord, a_arr, a_par = sum(d_a), np.asarray(d_a, np.int32), _mode_parity(d_a)
         mat = np.zeros((n_q, n_src), dtype=w_dt)
         for p, cp in enumerate(cols_by_p):
@@ -575,12 +548,10 @@ def _build_particular_solver_derivatives_cached(
 
     out = []
     for d_a in alphas_key:
-        arr = _C(
-            _combine_pde_derivs(
-                pde_kind, d_a, lambda a: _eval_mon(u1_by_p, a),
-                lambda a: _eval_mon(u2_by_p, a), tensor_comps, mu, nu,
-            )
-        )
+        arr = _C(_combine_pde_derivs(
+            pde_kind, d_a, lambda a: _eval_mon(u1_by_p, a),
+            lambda a: _eval_mon(u2_by_p, a), tensor_comps, mu, nu,
+        ))
         _freeze(arr)
         out.append((d_a, arr))
     return tuple(out)
@@ -593,7 +564,6 @@ def _build_particular_solver_derivatives(
     tensor_comps: _MI = (), mu: float | complex | None = None,
     nu: float | complex | None = None,
 ) -> dict[_MI, _Arr]:
-    """Build exact :math:`O_h`-symmetric particular matrices ``S_up[alpha]``."""
     pk, alphas = _prep_pts_alphas(dim, pts_unit, deriv_alphas)
     cached = _build_particular_solver_derivatives_cached(
         int(dim), tuple(modes_src), pk, sigma_hat, alphas,
@@ -605,7 +575,6 @@ def _build_particular_solver_derivatives(
 def _build_exact_oh_symmetric_particular_solver_cheb(
     dim: int, modes_src: list[_MI], pts_unit: _Arr,
 ) -> _Arr:
-    """Laplace wrapper returning ``S_up (n_q, n_src)`` for ``-Delta u_p = f_m``."""
     return _build_particular_solver_derivatives(
         dim, modes_src, pts_unit, sigma_hat=0.0, deriv_alphas=[(0,) * dim]
     )[(0,) * dim]
@@ -614,7 +583,6 @@ def _build_exact_oh_symmetric_particular_solver_cheb(
 def _degree_priority_pivots(
     M_norm: _Arr, order: list[int], k: int, tau: float = 0.5,  # noqa: N803
 ) -> list[int]:
-    """Choose *k* pivot rows of *M_norm* by degree-prioritized Gram--Schmidt."""
     if not order:
         return []
     cand = np.asarray(order, dtype=np.int64)
@@ -640,7 +608,6 @@ def _strip_muted_bubbles_basis_cached(
     sigma_hat: float | complex, alphas_key: tuple[_MI, ...], pde_kind: str,
     tensor_comps: _MI, mu: float | complex | None, nu: float | complex | None,
 ) -> tuple[_Arr, _Arr, _Arr, tuple[tuple[_MI, _Arr], ...]]:
-    """Cached core implementation of :func:`_strip_muted_bubbles_basis`."""
     pts_unit = np.frombuffer(pts_key[2], np.dtype(pts_key[1])).reshape(pts_key[0])
     n_src, n_q = len(modes_key), pts_unit.shape[1]
     is_c = any(isinstance(v, complex) and v.imag != 0.0 for v in (sigma_hat, mu, nu))
@@ -649,7 +616,6 @@ def _strip_muted_bubbles_basis_cached(
     min_deg, max_d = (8 if is_4th else 4), max(max(m) for m in modes_key)
 
     def _empty() -> tuple[Any, ...]:
-        """Return identity active split when no muted bubbles exist."""
         eye = np.eye(n_src, dtype=w_dt)
         pm, ue = np.zeros((0, n_src), w_dt), np.zeros((n_q, 0), w_dt)
         _freeze(eye, pm, ue)
@@ -659,9 +625,9 @@ def _strip_muted_bubbles_basis_cached(
         return _empty()
     gs = max_d + 1
     m_arr = np.asarray(modes_key, dtype=np.int64)
-    m_flat = (m_arr @ np.array([gs ** (dim - 1 - a) for a in range(dim)])).astype(
-        np.int64
-    )
+    m_flat = (
+        m_arr @ np.array([gs ** (dim - 1 - a) for a in range(dim)])
+    ).astype(np.int64)
     vgrid = np.zeros(gs**dim, dtype=bool)
     vgrid[m_flat] = True
     inv_flat = np.flatnonzero(~vgrid)
@@ -680,26 +646,22 @@ def _strip_muted_bubbles_basis_cached(
     b_ch = _C((np.linalg.inv(c2m) @ bub_poly).T)
     d2b, d4b = _C(b_ch @ d2.T), (_C(b_ch @ (d2 @ d2).T) if is_4th else None)
 
-    def _op_row(op: _Arr, axes: tuple[int, ...]) -> list[_Arr]:
-        """Build 1D factor list placing *op* on *axes* and *b_ch* elsewhere."""
-        return [op if a in axes else b_ch for a in range(dim)]
-
+    op_row = lambda op, axes: [op if a in axes else b_ch for a in range(dim)]  # noqa: E731
     terms: list[tuple[list[_Arr], Any]]
     if not is_4th:
-        terms = [(_op_row(d2b, (ax,)), -1.0) for ax in range(dim)]
+        terms = [(op_row(d2b, (ax,)), -1.0) for ax in range(dim)]
         if sigma_hat != 0.0:
             terms.append(([b_ch] * dim, sigma_hat))
     else:
         assert d4b is not None
-        terms = [(_op_row(d4b, (ax,)), 1.0) for ax in range(dim)] + [
-            (_op_row(d2b, (a1, a2)), 2.0)
+        terms = [(op_row(d4b, (ax,)), 1.0) for ax in range(dim)] + [
+            (op_row(d2b, (a1, a2)), 2.0)
             for a1 in range(dim) for a2 in range(a1 + 1, dim)
         ]
         if sigma_hat != 0.0:
-            terms += [(_op_row(d2b, (ax,)), -sigma_hat) for ax in range(dim)]
+            terms += [(op_row(d2b, (ax,)), -sigma_hat) for ax in range(dim)]
 
-    m_all = np.zeros((n_w**dim, n_src), dtype=w_dt)
-    vbub = np.ones(n_w**dim, dtype=bool)
+    m_all, vbub = np.zeros((n_w**dim, n_src), w_dt), np.ones(n_w**dim, bool)
     for mats, sc in terms:
         tv = reduce(np.kron, (np.where(np.abs(m) > 1e-14, m, 0.0) for m in mats))
         if inv_flat.size:
@@ -727,22 +689,16 @@ def _strip_muted_bubbles_basis_cached(
         for ax in range(dim) for d_o in range(max_da + 1)
     }
 
-    def _ev_b(a: _MI) -> _Arr:
-        """Evaluate tensor-product bubble derivative *a* at nodes."""
-        return _eval_tensor_prod([b1d[(ax, a[ax])] for ax in range(dim)], w_val)
-
-    def _ev_nl(a: _MI) -> _Arr:
-        """Evaluate negative Laplacian of bubble derivative *a*."""
-        return -reduce(
-            np.add, (_ev_b(_add_deriv_axes(a, ax, ax)) for ax in range(dim))
-        )
-
+    ev_b = lambda a: _eval_tensor_prod(  # noqa: E731
+        [b1d[(ax, a[ax])] for ax in range(dim)], w_val
+    )
+    ev_nl = lambda a: -reduce(  # noqa: E731
+        np.add, (ev_b(_add_deriv_axes(a, ax, ax)) for ax in range(dim))
+    )
     u_val = {
         da: (
-            _ev_b(da) if not is_4th
-            else _combine_pde_derivs(
-                pde_kind, da, _ev_nl, _ev_b, tensor_comps, mu, nu
-            )
+            ev_b(da) if not is_4th
+            else _combine_pde_derivs(pde_kind, da, ev_nl, ev_b, tensor_comps, mu, nu)
         ).astype(w_dt, copy=False)
         for da in alphas_key
     }
@@ -750,8 +706,7 @@ def _strip_muted_bubbles_basis_cached(
     w_par, m_par = _array_parities(w_val, dim), _array_parities(m_arr, dim)
     piv_g_all, act_g_all, u_rows, sec_blks, resid = [], [], [], [], 0.0
     for p in range(1 << dim):
-        p_idx = np.flatnonzero(m_par == p).tolist()
-        p_br = np.flatnonzero(w_par == p)
+        p_idx, p_br = np.flatnonzero(m_par == p).tolist(), np.flatnonzero(w_par == p)
         if not p_br.size:
             act_g_all.extend(p_idx)
             continue
@@ -813,7 +768,6 @@ def _strip_muted_bubbles_basis(
     pde_kind: str = "laplace", tensor_comps: _MI = (),
     mu: float | complex | None = None, nu: float | complex | None = None,
 ) -> tuple[_Arr, _Arr, _Arr, dict[_MI, _Arr]]:
-    """Build exact parity-preserving oblique active/muted bubble decomposition."""
     pk, alphas = _prep_pts_alphas(dim, pts_unit, deriv_alphas)
     pa, ra, pm, u_items = _strip_muted_bubbles_basis_cached(
         int(dim), tuple(modes_src), pk, sigma_hat, alphas,
@@ -826,7 +780,6 @@ def _whole_density_particular_operator(
     s_up: _Arr, r_act: _Arr, p_act: _Arr, u_mut: _Arr,
     p_mut: _Arr, q_h: _Arr, p_h: _Arr,
 ) -> _Arr:
-    """Return own-box operator taking ``u_p`` of the whole density."""
     if p_mut.shape[0] == 0:
         return _C(s_up)
     gap = s_up - (s_up @ r_act) @ p_act - u_mut @ p_mut
@@ -834,7 +787,6 @@ def _whole_density_particular_operator(
 
 
 def _solid_harmonic_axis_parities_3d(order: int) -> list[int]:
-    """Return 3-bit ``(x, y, z)`` parity masks for 3D solid harmonics."""
     p = int(order)
     par = [0] * ((p + 1) * (p + 1))
     for n in range(p + 1):
@@ -850,20 +802,21 @@ def _eval_3d_recurrence_target_basis(
     sigma: float | complex = 0.0, box_extent: float | None = None,
     out_dtype: np.dtype[Any] | None = None,
 ) -> _Arr:
-    """Evaluate a well-conditioned 3D second-order PDE basis on ``[-1/2, 1/2]^3``."""
     from volumential.fmm.pde_recurrence import recurrences as _rec
 
     dt = np.dtype(np.float64 if out_dtype is None else out_dtype)
-    pts_t = _C(pts_c_unit.T, dtype=np.float64)
-    rad = 0.5 * math.sqrt(3.0)
+    pts_t, rad = _C(pts_c_unit.T, np.float64), 0.5 * math.sqrt(3.0)
     box_l = 1.0 if box_extent is None else float(box_extent)
     if pde_kind == "laplace":
         v = _rec.eval_laplace_3d(pts_t, int(deg_h), radius=rad, equilibrate=True)
     elif pde_kind in ("yukawa", "helmholtz"):
         fn = _rec.eval_yukawa_3d if pde_kind == "yukawa" else _rec.eval_helmholtz_3d
         s_re = float(np.real(sigma))
-        param = math.sqrt(max(0.0, s_re if pde_kind == "yukawa" else -s_re)) * box_l
-        v = fn(pts_t, int(deg_h), param, radius=rad, equilibrate=True)
+        v = fn(
+            pts_t, int(deg_h),
+            math.sqrt(max(0.0, s_re if pde_kind == "yukawa" else -s_re)) * box_l,
+            radius=rad, equilibrate=True,
+        )
     else:
         raise ValueError(f"Unsupported 3D recurrence pde_kind={pde_kind!r}")
     assert isinstance(v, np.ndarray)
@@ -873,7 +826,6 @@ def _eval_3d_recurrence_target_basis(
 def _required_harm_deg(
     dim: int, q: int, pde_order: int, *, pde_kind: str | None = None
 ) -> int | None:
-    """Return the 3D target-degree rule ``min(3*q - 5, max_deg)``, or ``None``."""
     if dim == 3 and pde_order == 2 and q >= 3:
         cap = (
             _MAX_3D_RECURRENCE_HARM_DEG if pde_kind in _RECURRENCE_3D_PDE_KINDS
@@ -886,20 +838,19 @@ def _required_harm_deg(
 def _default_harm_deg(
     dim: int, q: int, pde_order: int, *, pde_kind: str | None = None
 ) -> int:
-    """Return default conforming target degree for ``(dim, q, pde_order)``."""
     if (req := _required_harm_deg(dim, q, pde_order, pde_kind=pde_kind)) is not None:
         return req
     if pde_order == 2:
-        if q >= 4:
-            return (2 * q - 1) if q >= 6 else (2 * q - 3)
-        return 3 if q == 3 else 1
+        return (
+            ((2 * q - 1) if q >= 6 else (2 * q - 3))
+            if q >= 4 else (3 if q == 3 else 1)
+        )
     if q >= 5:
         return (2 * q - 5) if dim == 2 else min(2 * q - 5, q + 2)
     return max(q - 1, 1)
 
 
 def _restrict_rows_to_parity(rows: _Arr, parity: int, perms: list[_Arr]) -> _Arr:
-    """Return ``rows @ Pi_parity`` with exact axis-reflection symmetry."""
     out = rows
     for ax, perm in enumerate(perms):
         out = 0.5 * (
@@ -912,7 +863,6 @@ def _finalize_orth_basis(
     u_cols: list[_Arr], q_par: Sequence[int], n_q: int, w_dt: Any,
     sw: _Arr, *, align: bool,
 ) -> tuple[_Arr, _Arr, _Arr, bool]:
-    """Stack orthonormal columns, optionally align mode 0, and unweight."""
     u_all = _C(np.hstack(u_cols), w_dt) if u_cols else np.zeros((n_q, 0), w_dt)
     rot, n_p0 = False, sum(1 for p in q_par if p == 0)
     if (
@@ -939,7 +889,6 @@ def _finalize_orth_basis(
 
 
 def _equilibrate_columns(v_h: _Arr, sw: _Arr) -> tuple[_Arr, _Arr, _Arr]:
-    """Return ``(v_eq, col_sc, live)`` for ``V_H * sw[:, None]``."""
     v_w = v_h * sw[:, None]
     cn = np.linalg.norm(v_w, axis=0)
     live = cn > 1e-300
@@ -951,9 +900,7 @@ def _build_equilibrated_projector_with_orthonormal(
     V_H: _Arr, w_c_unit: _Arr, deg_H: int, q: int, dim: int, *,  # noqa: N803
     col_parities: list[int] | None = None,
 ) -> tuple[_Arr, _Arr, _Arr, list[int]]:
-    """Compute ``(P_H, Q_orth, P_orth, q_par)`` for equilibrated ``V_H``."""
-    n_q, n_th = V_H.shape
-    sw = np.sqrt(w_c_unit)
+    n_q, n_th, sw = V_H.shape[0], V_H.shape[1], np.sqrt(w_c_unit)
     v_eq, col_sc, live = _equilibrate_columns(V_H, sw)
     if not np.any(live):
         raise ValueError(f"Basis H_{deg_H} vanishes on the {q}^{dim} GL grid")
@@ -1017,8 +964,7 @@ def _build_equilibrated_projector_with_orthonormal(
     err = (
         np.max(
             np.abs((col_sc[:, None] * (p_h @ V_H - np.eye(n_th))) / col_sc[None, :])
-        )
-        if rank == n_th else np.inf
+        ) if rank == n_th else np.inf
     )
     if not err < 1e-11:
         err = np.max(
@@ -1033,7 +979,6 @@ def _build_equilibrated_projector(
     V_H: _Arr, w_c_unit: _Arr, deg_H: int, q: int, dim: int, *,  # noqa: N803
     col_parities: list[int] | None = None,
 ) -> _Arr:
-    """Compute column-equilibrated weighted least-squares left inverse ``P_H``."""
     return _build_equilibrated_projector_with_orthonormal(
         V_H, w_c_unit, deg_H, q, dim, col_parities=col_parities
     )[0]
@@ -1042,7 +987,6 @@ def _build_equilibrated_projector(
 def _mask_cross_parity(
     mat: _Arr, row_parities: list[int], col_parities: list[int]
 ) -> _Arr:
-    """Zero entries of *mat* whose row and column parities differ."""
     rp, cp = np.asarray(row_parities, np.int64), np.asarray(col_parities, np.int64)
     return np.where(rp[:, None] == cp[None, :], mat, 0)
 
@@ -1052,7 +996,6 @@ def _eval_conforming_taylor_basis_numpy(
     kernel_extra_kwargs: dict[str, Any] | None = None,
     col_indices: list[int] | None = None, out_dtype: np.dtype[Any] | None = None,
 ) -> _Arr | None:
-    """Evaluate Sumpy ``LinearPDEConformingVolumeTaylorLocalExpansion`` in NumPy."""
     import sumpy.expansion.local as sel
     import sumpy.symbolic as sym
 
@@ -1081,7 +1024,6 @@ def _eval_conforming_taylor_basis_numpy(
     }
 
     def _ev(expr: Any) -> float | complex:
-        """Substitute parameters and convert *expr* to Python scalar."""
         if subs and hasattr(expr, "subs"):
             expr = expr.subs(subs)
         if hasattr(expr, "evalf"):
@@ -1107,12 +1049,10 @@ def _eval_conforming_taylor_basis_numpy(
     max_d = int(loc_exp.order)
     inv_f = np.array([1.0 / math.factorial(k) for k in range(max_d + 1)])[:, None]
     pows = [t * inv_f for t in _axis_powers(pts_scaled / rs, max_d)]
-    mon = _eval_tensor_prod(pows, fids)
-    return _C(sc * (mon.T @ pmat), dtype=w_dt)
+    return _C(sc * (_eval_tensor_prod(pows, fids).T @ pmat), dtype=w_dt)
 
 
 def _node_projection_lebesgue(V_H: _Arr, P_H: _Arr) -> float:  # noqa: N803
-    """Return the max-norm Lebesgue constant of the nodal projection ``V_H P_H``."""
     return float(np.max(np.sum(np.abs(V_H @ P_H), axis=1)))
 
 
@@ -1221,7 +1161,6 @@ class BDEquivariantTargetBasis:
 
 
 def _permute_parity_bits(parity: int, pi: _MI) -> int:
-    """Return axis-parity bitmask after output axis ``a`` reads input ``pi[a]``."""
     return sum((1 << a) for a, s_a in enumerate(pi) if (parity >> s_a) & 1)
 
 
@@ -1250,8 +1189,7 @@ def build_bd_equivariant_target_basis(
         np.flatnonzero(~np.any(z_ax & (((p >> ax_bits) & 1)[:, None] > 0), axis=0))
         for p in range(n_par)
     ]
-    par_arr = np.asarray(col_parities, dtype=np.int64)
-    svds, s_max = {}, 0.0
+    par_arr, svds, s_max = np.asarray(col_parities, np.int64), {}, 0.0
     for p in range(n_par):
         cols, aoi = np.flatnonzero(par_arr == p), aoi_list[p]
         if cols.size and aoi.size:
@@ -1264,7 +1202,6 @@ def build_bd_equivariant_target_basis(
                 s_max = max(s_max, float(so[0]))
 
     def _lift(p: int, aoi: _Arr, vecs: _Arr) -> _Arr:
-        """Lift active positive-octant vectors to full ``q^d`` parity-p grid."""
         pad = np.zeros((n_oct, vecs.shape[1]), dtype=w_dt)
         pad[aoi] = vecs / np.sqrt(mult[aoi])[:, None]
         return par_s[:, p : p + 1] * pad[n_oct_idx]

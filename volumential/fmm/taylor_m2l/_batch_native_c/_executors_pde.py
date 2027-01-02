@@ -25,7 +25,6 @@ from volumential.fmm.taylor_m2l._batch_native_c._bundle import (
 
 
 def _as32(arr: Any) -> np.ndarray:
-    """Return contiguous ``int32`` host array."""
     return np.ascontiguousarray(arr, dtype=np.int32)
 
 
@@ -34,7 +33,6 @@ def _run_parity_matvec_batch_native_c(
     dst_idx: np.ndarray, box_scale: np.ndarray | None = None,
     accumulate: bool = False, queue: Any = None,
 ) -> np.ndarray:
-    """Apply parity-sparse matrix across ``K`` simultaneous RHSs in Native-C."""
     from volumential.fmm.pde_conforming._native_c import (
         _mirror_parity_mat,
         _ParityMatHost,
@@ -55,8 +53,7 @@ def _run_parity_matvec_batch_native_c(
         "src_idx": _as32(src_idx), "dst_idx": _as32(dst_idx), "out": out,
     }
     if box_scale is not None:
-        bs = np.ascontiguousarray(box_scale, dtype=vdt)
-        b["parity_bscale"](box_scale=bs, **kw)
+        b["parity_bscale"](box_scale=np.ascontiguousarray(box_scale, vdt), **kw)
     else:
         b["parity_acc" if accumulate else "parity_ow"](**kw)
     return out
@@ -70,24 +67,24 @@ def encode_pde_src_modes_batch_native_c(
 
     pe = pde_engine
     pe._ensure_native_c_host_state()
-    n_act, n_rhs = int(pe.plan.n_active_boxes), int(values_batch_tree.shape[1])
+    n_act, nr = int(pe.plan.n_active_boxes), int(values_batch_tree.shape[1])
     dt, pack_b = np.dtype(pe.dtype), _b_pack_bundle(np.dtype(pe.dtype).str)
-    f_k = pe._nc_scratch.get("b_f_k_act", (n_rhs, n_act, pe.n_q), dt)
+    f_k = pe._nc_scratch.get("b_f_k_act", (nr, n_act, pe.n_q), dt)
     pack_b["gather_k_major"](
         src_weights=np.ascontiguousarray(values_batch_tree, dtype=dt),
         box_gidx=pe._box_gidx_c_host, f_k_act=f_k,
     )
     if pe._use_fp16_storage and n_act > 0:
-        f2 = packed(f_k.reshape(n_rhs * n_act, pe.n_q), np.float32)
+        f2 = packed(f_k.reshape(nr * n_act, pe.n_q), np.float32)
         bf, sf = per_box_rescale_native_c(f2, temporary=True)
         dec = temporary_for("decoded", f2, f2.shape, np.float32)
-        f_k = per_box_unscale_native_c(bf, sf, out=dec).reshape(n_rhs, n_act, pe.n_q)
+        f_k = per_box_unscale_native_c(bf, sf, out=dec).reshape(nr, n_act, pe.n_q)
     c1d = pe._nc_c1d_weighted_host if is_weighted else pe._nc_c1d_host
     cheb_k = tensor_contract_nd_native_c(
-        f_k.reshape(n_rhs * n_act, *((pe.q,) * pe.dim)), c1d,
+        f_k.reshape(nr * n_act, *((pe.q,) * pe.dim)), c1d,
         empty=lambda ax, *spec: pe._nc_scratch.get(f"b_{ax}", *spec),
-    ).reshape(n_rhs, n_act, pe.n_q)
-    src_raw = pe._nc_scratch.get("b_src_raw", (n_act, pe.n_src_raw, n_rhs), dt)
+    ).reshape(nr, n_act, pe.n_q)
+    src_raw = pe._nc_scratch.get("b_src_raw", (n_act, pe.n_src_raw, nr), dt)
     ek = {
         "cheb_k": cheb_k, "mode_flat_idx": pe._nc_mode_flat_idx_host,
         "src_raw": src_raw,
@@ -98,7 +95,7 @@ def encode_pde_src_modes_batch_native_c(
         pack_b["extract_plain"](**ek)
     if pe._p_act_parity is None:
         return src_raw, src_raw
-    src_act = pe._nc_scratch.get("b_src_act", (n_act, pe.n_src, n_rhs), dt)
+    src_act = pe._nc_scratch.get("b_src_act", (n_act, pe.n_src, nr), dt)
     br = pe._get_box_range_host(n_act)
     _run_parity_matvec_batch_native_c(
         src_raw, pe._p_act_parity, src_act, src_idx=br, dst_idx=br,
@@ -113,23 +110,22 @@ def _oct_decode(
     src_idx_lv: dict[int, np.ndarray], extra_tail: dict[int, Any] | None,
     acc: bool, tag: str,
 ) -> None:
-    """Apply parity matvec + octant butterfly scatter (homogeneous or per-level)."""
     om, plan, q = pe._oct_meta, pe.plan, pe.wrangler.queue
-    dt, odt, n_rhs = np.dtype(pe.dtype), np.dtype(pot_b.dtype), int(pot_b.shape[1])
-    bf = _b_pde_bundle(dt.str, odt.str, _tile_k_for(n_rhs))[
+    dt, odt, nr = np.dtype(pe.dtype), np.dtype(pot_b.dtype), int(pot_b.shape[1])
+    bf = _b_pde_bundle(dt.str, odt.str, _tile_k_for(nr))[
         "butterfly_acc" if acc else "butterfly_ow"
     ]
     n_po = om.n_par * om.n_oct
 
     def _scat(y_oct: np.ndarray, n_b: int, gidx: np.ndarray) -> None:
         bf(
-            y_oct=y_oct.reshape(n_b, om.n_par, om.n_oct, n_rhs),
+            y_oct=y_oct.reshape(n_b, om.n_par, om.n_oct, nr),
             node_oct_idx=om.node_oct_idx_host,
             node_par_signs=om.node_par_signs_host, tgt_gidx=gidx, pot=pot_b,
         )
 
     if pe.is_homogeneous:
-        y = pe._nc_scratch.get(f"b_y_{tag}", (plan.n_tboxes, n_po, n_rhs), dt)
+        y = pe._nc_scratch.get(f"b_y_{tag}", (plan.n_tboxes, n_po, nr), dt)
         br = pe._get_box_range_host(plan.n_tboxes)
         _run_parity_matvec_batch_native_c(
             src, mat_unit, y, src_idx=src_idx_u, dst_idx=br,
@@ -151,7 +147,7 @@ def _oct_decode(
                 None, None, src_idx_lv[lv], pe._nc_tgt_gidx_by_lev_host[lv]
             )
         n_lv = int(s_lv.size)
-        y = pe._nc_scratch.get(f"b_y_{tag}_{lv}", (n_lv, n_po, n_rhs), dt)
+        y = pe._nc_scratch.get(f"b_y_{tag}_{lv}", (n_lv, n_po, nr), dt)
         br = pe._get_box_range_host(n_lv)
         _run_parity_matvec_batch_native_c(
             src, mat_by_lev[lv], y, src_idx=s_lv, dst_idx=br,
@@ -183,7 +179,6 @@ def _maybe_add_disp_mass_batch_native_c(
     u_h: np.ndarray, n_tboxes: int, box_disp_mass: np.ndarray | None,
     csr_starts: np.ndarray | None, pair_sbox: np.ndarray | None, n_pairs: int,
 ) -> None:
-    """Accumulate per-box displacement mass into ``u_h[:, 0, :]``."""
     if box_disp_mass is None or n_pairs <= 0:
         return
     assert csr_starts is not None and pair_sbox is not None
@@ -196,9 +191,8 @@ def _maybe_add_disp_mass_batch_native_c(
 
 
 def _fp16_unpacker(
-    scratch: Any, key: str, shape: tuple[int, int], bits: Any, sc: Any
+    scratch: Any, key: str, sh: tuple[int, int], bits: Any, sc: Any
 ) -> Any:
-    """Return cached FP16 column-scaled matrix unpacker closure."""
     from volumential.fmm.pde_conforming._native_c import _unpack_fp16_col_scaled_knl
 
     buf: np.ndarray | None = None
@@ -207,7 +201,7 @@ def _fp16_unpacker(
     def _load(idx: int) -> np.ndarray:
         nonlocal buf, last_id
         if buf is None:
-            buf = scratch.get(key, shape, np.float32)
+            buf = scratch.get(key, sh, np.float32)
         assert buf is not None
         if last_id != idx:
             _unpack_fp16_col_scaled_knl()(
@@ -224,7 +218,6 @@ def _run_orbit_list1_batch_native_c(
     queue: Any, box_disp_mass: np.ndarray | None, csr_starts: np.ndarray | None,
     pair_sbox: np.ndarray | None, n_pairs: int,
 ) -> np.ndarray:
-    """Execute orbit-resident List 1 across ``K`` simultaneous RHSs."""
     from volumential.fmm.pde_conforming._native_c import (
         _get_orbit_plan_host,
         _get_orbit_tables_host,
@@ -250,7 +243,6 @@ def _run_orbit_list1_batch_native_c(
     load_fp16 = _fp16_unpacker(
         op.scratch, "b_fp16_orb", (ns, nt), orb_t.fp16_bits, orb_t.fp16_scales
     )
-
     for tf_id, steps in op.steps_by_tgt_tf:
         u_acc = u_h if tf_id == 0 else u_pi
         assert u_acc is not None
@@ -290,7 +282,6 @@ def _run_orbit_list1_batch_native_c(
                 src_idx=op.box_range, dst_idx=op.box_range,
                 accumulate=True, queue=queue,
             )
-
     _maybe_add_disp_mass_batch_native_c(
         u_h, op.n_tboxes, box_disp_mass, csr_starts, pair_sbox, n_pairs
     )
@@ -299,7 +290,6 @@ def _run_orbit_list1_batch_native_c(
 
 @lru_cache(maxsize=256)
 def _pair_range(n: int) -> np.ndarray:
-    """Return ``arange(n, dtype=int32)``, cached."""
     return np.arange(n, dtype=np.int32)
 
 
@@ -309,7 +299,6 @@ def _run_stream_list1_batch_native_c(
     svd_factors_host: Any, queue: Any, box_disp_mass: np.ndarray | None,
     csr_starts: np.ndarray | None, pair_sbox: np.ndarray | None, n_pairs: int,
 ) -> np.ndarray:
-    """Execute streamed List 1 across ``K`` simultaneous RHSs (dense/FP16/SVD)."""
     from volumential.fmm.pde_conforming._native_c import _mirror_stream_plan
 
     if u_h.size == 0:
@@ -319,14 +308,12 @@ def _run_stream_list1_batch_native_c(
     sp = _mirror_stream_plan(queue, stream_plan)
     keep_pool(sp.scratch)
     zero_array_native_c(u_h)
-    u_view = u_h[: sp.n_tboxes]
-    pb = _b_pde_bundle(dt.str, dt.str, _tile_k_for(nr))
+    u_view, pb = u_h[: sp.n_tboxes], _b_pde_bundle(dt.str, dt.str, _tile_k_for(nr))
     ones = sp.scratch.get("b_ones", (nt,), dt)
     ones.fill(1)
     load_fp16 = _fp16_unpacker(
         sp.scratch, "b_fp16_case", (ns, nt), fp16_bits_host, fp16_scales_host
     )
-
     for st in sp.steps:
         cid, n_p = int(st.case_id), int(st.n_pairs)
         if n_p == 0:
@@ -360,7 +347,6 @@ def _run_stream_list1_batch_native_c(
             src_l2=src_l2, t_case=tc, sbox_idx=st.sbox_idx,
             tbox_idx=st.tbox_idx, scale=sc, u_h=u_view,
         )
-
     _maybe_add_disp_mass_batch_native_c(
         u_h, sp.n_tboxes, box_disp_mass, csr_starts, pair_sbox, n_pairs
     )
@@ -375,16 +361,15 @@ def eval_pde_direct_batch_native_c(
     pe = pde_engine
     pe._ensure_native_c_host_state()
     st, sh = pe._target_states[0], pe._nc_target_host[0]
-    plan, q, dt = st.plan, pe.wrangler.queue, np.dtype(pe.dtype)
-    nr = int(pot_batch.shape[1])
+    plan, q, dt, nr = st.plan, pe.wrangler.queue, np.dtype(pe.dtype), int(
+        pot_batch.shape[1]
+    )
     tk = _tile_k_for(nr)
-
     _oct_decode(
         pe, src_raw_batch, st.S_up_oct_unit, st.S_up_oct_by_lev, pot_batch,
         src_idx_u=pe._nc_tbox_active_host, box_scale_u=sh["tbox_up_scale"],
         src_idx_lv=pe._nc_tgt_act_by_lev_host, extra_tail=None, acc=False, tag="up",
     )
-
     disp_m: np.ndarray | None = None
     if sh["disp_w_src"] is not None:
         disp_m = pe._nc_scratch.get("b_box_disp_mass", (plan.n_active_boxes, nr), dt)
@@ -392,7 +377,6 @@ def eval_pde_direct_batch_native_c(
             src_act=src_act_batch, disp_w_src=sh["disp_w_src"],
             box_scale=sh["disp_source_factor"], out=disp_m,
         )
-
     dkw = {
         "queue": q, "box_disp_mass": disp_m, "csr_starts": sh["csr_starts"],
         "pair_sbox": sh["pair_sbox"], "n_pairs": plan.n_pairs,
@@ -422,13 +406,16 @@ def eval_pde_direct_batch_native_c(
         u_h = pe._nc_scratch.get("b_u_h_csr_0", (plan.n_tboxes, pe.n_tgt_H, nr), dt)
         if (n_p := int(plan.n_pairs)) > 0:
             stc = _as32(sh["csr_starts"])
-            ps_arr = np.ascontiguousarray(sh["pair_scale"][:n_p], dtype=dt)
             _b_pde_bundle(dt.str, dt.str, tk)["compressed_l1"](
                 src_l2=src_act_batch,
                 t_cases=np.ascontiguousarray(sh["T_cases_T"], dtype=dt),
                 pair_sbox=Rows(_as32(sh["pair_sbox"][:n_p]), offsets=stc),
                 pair_cid=Rows(_as32(sh["pair_cid"][:n_p]), offsets=stc),
-                pair_scale=Rows(ps_arr, offsets=stc), u_h=u_h,
+                pair_scale=Rows(
+                    np.ascontiguousarray(sh["pair_scale"][:n_p], dtype=dt),
+                    offsets=stc,
+                ),
+                u_h=u_h,
             )
             _maybe_add_disp_mass_batch_native_c(
                 u_h, plan.n_tboxes, disp_m, sh["csr_starts"], sh["pair_sbox"], n_p
@@ -439,7 +426,6 @@ def eval_pde_direct_batch_native_c(
         raise RuntimeError(
             "Unsupported PDE-conforming List-1 plan type in batched Native-C"
         )
-
     if defer_decode:
         return u_h
     decode_pde_u_h_batch_native_c(pe, u_h, pot_batch, accumulate=True)

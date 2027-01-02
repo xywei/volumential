@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import make_dataclass
 from functools import lru_cache
 
 import numpy as np
 from scipy.special import j0, jv, roots_legendre
 
+from volumential.fmm.taylor_m2l.basis._polynomial import _freeze
 from volumential.fmm.taylor_m2l.operators import _quadrature as _tq
 from volumential.fmm.taylor_m2l.operators._ggq_tables import (
     _PRECOMPUTED_LAPLACE_GGQ,
@@ -17,20 +18,28 @@ from volumential.fmm.taylor_m2l.operators._ggq_tables import (
 
 
 _CONE_AXIS, _CONE_SIGN, CONE_NAMES = _tq.CONE_AXIS, _tq.CONE_SIGN, _tq.CONE_NAMES
+classify_list2_offset = _tq.classify_list2_offset
+_A3 = tuple[np.ndarray, np.ndarray, np.ndarray]
+_QR_FIELDS = [
+    ("tol", float), ("kappa_b", float), ("n_lam", int),
+    ("s_nodes", np.ndarray), ("k_tan_nodes", np.ndarray), ("weights", np.ndarray),
+    ("n_phi_half_by_axis", _A3), ("mode_counts_by_axis", tuple[int, int, int]),
+    *((f"{n}_by_axis", _A3) for n in (
+        "ring_of_mode", "ring_starts", "s_mode", "k_u", "k_v", "alpha", "weight_mode"
+    )),
+    ("shift_re_by_cone", tuple[np.ndarray, ...]),
+    ("shift_im_by_cone", tuple[np.ndarray, ...]),
+]
+_ExpQRBase = make_dataclass("_ExpQRBase", _QR_FIELDS, frozen=True)
 
 
-def _t3[T](xs: list[T] | tuple[T, ...]) -> tuple[T, T, T]:
-    """Return a strictly typed 3-tuple from a 3-element sequence."""
-    return xs[0], xs[1], xs[2]
-def classify_list2_offset(dx: int, dy: int, dz: int) -> int:
-    """Map a 3D List-2 box displacement ``(dx, dy, dz)`` to cone ID ``0..5``."""
-    return _tq.classify_list2_offset(dx, dy, dz)
 def _offset_to_local_frame(
     dx: int, dy: int, dz: int, cone_id: int
 ) -> tuple[int, int, int]:
-    """Rotate integer List-2 offset ``(dx, dy, dz)`` into ``(du, dv, dd)``."""
     du, dv, dd = _tq.offset_to_local_frame(cone_id, dx, dy, dz)
     return du, dv, dd
+
+
 def canonical_list2_cone_tables() -> tuple[
     tuple[np.ndarray, ...], np.ndarray, np.ndarray
 ]:
@@ -38,27 +47,8 @@ def canonical_list2_cone_tables() -> tuple[
     return _tq.canonical_list2_cone_tables(3)
 
 
-@dataclass(frozen=True)
-class ExpM2LQuadratureRule:
+class ExpM2LQuadratureRule(_ExpQRBase):
     """Discretized 6-directional exponential M2L quadrature rule on a unit box."""
-
-    tol: float
-    kappa_b: float
-    n_lam: int
-    s_nodes: np.ndarray
-    k_tan_nodes: np.ndarray
-    weights: np.ndarray
-    n_phi_half_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    mode_counts_by_axis: tuple[int, int, int]
-    ring_of_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    ring_starts_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    s_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    k_u_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    k_v_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    alpha_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    weight_mode_by_axis: tuple[np.ndarray, np.ndarray, np.ndarray]
-    shift_re_by_cone: tuple[np.ndarray, ...]
-    shift_im_by_cone: tuple[np.ndarray, ...]
 
     @property
     def avg_mode_count(self) -> float:
@@ -91,7 +81,6 @@ class ExpM2LQuadratureRule:
 def _two_panel_gl(
     n1: int, n2: int, t_split: float, t_max: float, gamma: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build 2-panel Gauss--Legendre radial nodes ``(s, k_tan, w)``."""
     (x1, w1), (x2, w2) = roots_legendre(n1), roots_legendre(n2)
     h1, h2 = 0.5 * t_split, 0.5 * (t_max - t_split)
     t = np.concatenate([h1 * (x1 + 1.0), h2 * x2 + 0.5 * (t_max + t_split)])
@@ -105,7 +94,6 @@ def _two_panel_gl(
 def _build_yukawa_radial_rule(
     tol: float, kappa_b: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute verified radial quadrature ``(s_nodes, k_tan_nodes, weights)``."""
     gamma, rmax = float(kappa_b), 4.0 * math.sqrt(2.0)
     z = np.concatenate([
         np.ones(36), np.linspace(1.0, 4.0, 20), np.full(24, 4.0),
@@ -122,8 +110,8 @@ def _build_yukawa_radial_rule(
         n1 = max(4, n_tot // 3)
         s_n, k_t, w_n = _two_panel_gl(n1, n_tot - n1, t_split, t_max, gamma)
         app = (np.exp(-z[:, None] * s_n[None]) * j0(rho[:, None] * k_t[None])) @ w_n
-        rel = float(np.max(np.abs(app - exact) / np.maximum(exact, 1e-300)))
-        if rel < 0.5 * tol:
+        err = float(np.max(np.abs(app - exact) / np.maximum(exact, 1e-300)))
+        if err < 0.5 * tol:
             return s_n, k_t, w_n
     return _two_panel_gl(48, 80, t_split, t_max, gamma)
 
@@ -132,20 +120,17 @@ def _pick_azimuthal_rings_yukawa(
     s_nodes: np.ndarray, k_tan: np.ndarray, weights: np.ndarray,
     tol: float, kappa_b: float, rho_max: float,
 ) -> np.ndarray:
-    """Select minimal half-circle trapezoidal ring counts ``H_k`` for Yukawa."""
     gamma, n_lam = float(kappa_b), int(s_nodes.size)
     rgrid = np.linspace(0.2, rho_max, 28)
     r3 = np.sqrt(1.0 + rgrid * rgrid)
     inv_ex, thresh = r3 * np.exp(gamma * r3), 0.25 * tol / math.sqrt(max(n_lam, 1))
-    hs = np.empty(n_lam, dtype=np.int32)
-    for i in range(n_lam):
-        pf = 2.0 * float(weights[i]) * math.exp(-float(s_nodes[i]))
-        kk = float(k_tan[i])
-        hs[i] = next(
-            (h for h in range(1, 140)
-             if pf * float(np.max(np.abs(jv(2 * h, kk * rgrid)) * inv_ex)) < thresh),
-            96,
-        )
+    hs = np.array([
+        next((h for h in range(1, 140)
+              if 2.0 * float(weights[i]) * math.exp(-float(s_nodes[i]))
+              * float(np.max(np.abs(jv(2 * h, float(k_tan[i]) * rgrid)) * inv_ex))
+              < thresh), 96)
+        for i in range(n_lam)
+    ], dtype=np.int32)
     return np.maximum.accumulate(hs)
 
 
@@ -153,60 +138,55 @@ def _pick_azimuthal_rings_yukawa(
 def _build_exp_m2l_quadrature_cached(
     tol_key: float, kappa_b_key: float
 ) -> ExpM2LQuadratureRule:
-    """Cached implementation of :func:`build_exp_m2l_quadrature`."""
     tol, gamma = float(tol_key), float(kappa_b_key)
     if gamma == 0.0:
         exp_k = max(2, min(12, math.ceil(-math.log10(tol) - 1e-12)))
         lam_t, w_t, hz_t, hy_t, hx_t = _PRECOMPUTED_LAPLACE_GGQ[exp_k]
-        s_nodes = np.asarray(lam_t, dtype=np.float64)
-        k_tan, weights = s_nodes.copy(), np.asarray(w_t, dtype=np.float64)
-        h_by_ax = tuple(np.asarray(h, np.int32) for h in (hz_t, hy_t, hx_t))
+        s_nodes = np.asarray(lam_t, np.float64)
+        k_tan, weights = s_nodes.copy(), np.asarray(w_t, np.float64)
+        h_ax = tuple(np.asarray(h, np.int32) for h in (hz_t, hy_t, hx_t))
     else:
         s_nodes, k_tan, weights = _build_yukawa_radial_rule(tol, gamma)
-        h_by_ax = tuple(
+        h_ax = tuple(
             _pick_azimuthal_rings_yukawa(s_nodes, k_tan, weights, tol, gamma, rho)
             for rho in (4.0 * math.sqrt(2.0), math.sqrt(20.0), 2.0 * math.sqrt(2.0))
         )
-    n_lam, mc = int(s_nodes.size), []
-    ro, rs, sm, ku, kv, aa, wm = ([] for _ in range(7))
-    for hs in h_by_ax:
-        starts = np.zeros(n_lam + 1, dtype=np.int32)
-        np.cumsum(hs, out=starts[1:])
-        mc.append(int(starts[-1]))
-        rs.append(starts)
-        angs = np.concatenate([
+    n_lam, mc, cols = int(s_nodes.size), [], [[] for _ in range(7)]
+    for hs in h_ax:
+        st = np.zeros(n_lam + 1, np.int32)
+        np.cumsum(hs, out=st[1:])
+        mc.append(int(st[-1]))
+        ang = np.concatenate([
             math.pi * (np.arange(int(h), dtype=np.float64) + 0.5) / int(h)
             for h in hs
         ])
         kt = np.repeat(k_tan, hs)
-        for lst, arr in (
-            (ro, np.repeat(np.arange(n_lam, dtype=np.int32), hs)),
-            (sm, np.repeat(s_nodes, hs)), (ku, kt * np.cos(angs)),
-            (kv, kt * np.sin(angs)), (aa, angs),
-            (wm, np.repeat(weights / hs.astype(np.float64), hs)),
-        ):
-            lst.append(np.ascontiguousarray(arr))
-    cone_offsets, _, _ = canonical_list2_cone_tables()
+        row = (
+            np.repeat(np.arange(n_lam, dtype=np.int32), hs), st,
+            np.repeat(s_nodes, hs), kt * np.cos(ang), kt * np.sin(ang), ang,
+            np.repeat(weights / hs.astype(np.float64), hs),
+        )
+        for lst, a in zip(cols, row, strict=True):
+            lst.append(np.ascontiguousarray(a))
+    offs_by_c, _, _ = canonical_list2_cone_tables()
     sh_re, sh_im = [], []
     for cid in range(6):
-        ax, offs = _CONE_AXIS[cid], cone_offsets[cid].astype(np.float64)
-        dec = np.exp(-offs[:, 2:3] * sm[ax][None, :])
-        ph = offs[:, 0:1] * ku[ax][None, :] + offs[:, 1:2] * kv[ax][None, :]
+        ax, offs = _CONE_AXIS[cid], offs_by_c[cid].astype(np.float64)
+        dec = np.exp(-offs[:, 2:3] * cols[2][ax][None, :])
+        ph = (
+            offs[:, 0:1] * cols[3][ax][None, :]
+            + offs[:, 1:2] * cols[4][ax][None, :]
+        )
         sh_re.append(np.ascontiguousarray(dec * np.cos(ph), np.float64))
         sh_im.append(np.ascontiguousarray(dec * np.sin(ph), np.float64))
-    for arr in (
-        s_nodes, k_tan, weights, *ro, *rs, *sm, *ku, *kv, *aa, *wm, *sh_re, *sh_im
-    ):
-        arr.setflags(write=False)
+    _freeze(s_nodes, k_tan, weights, *(a for c in cols for a in c), *sh_re, *sh_im)
     return ExpM2LQuadratureRule(
-        tol, gamma, n_lam, s_nodes, k_tan, weights, _t3(h_by_ax), _t3(mc),
-        _t3(ro), _t3(rs), _t3(sm), _t3(ku), _t3(kv), _t3(aa), _t3(wm),
-        tuple(sh_re), tuple(sh_im),
+        tol, gamma, n_lam, s_nodes, k_tan, weights, h_ax, tuple(mc),
+        *(tuple(c) for c in cols), tuple(sh_re), tuple(sh_im),
     )
 
 
 def _check_tol(tol: float) -> float:
-    """Validate and return tolerance in ``(0, 0.1]``."""
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f <= 0.0 or tol_f > 0.1:
         raise ValueError(f"tol must lie in (0, 0.1], got {tol!r}")

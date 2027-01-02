@@ -4,661 +4,332 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import make_dataclass
+from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.special import sph_harm_y
 
-from volumential.fmm.taylor_m2l.rsr_m2m._so3_basis import (
-    _SHIFT_RADII,
-    _SHIFT_RADII_ORDER4,
-    AXIAL_OCTANT_SHIFT,
-    SO3BasisSpec,
-    _build_so3_basis_cached,
-    _eval_basis_radial,
-    _quantize_param,
+from volumential.fmm.taylor_m2l.basis import _cache_put, _freeze
+from volumential.fmm.taylor_m2l.rsr_m2m import _so3_basis as _sb, _wigner as _wg
+
+
+_RSR_CACHE: dict[tuple[Any, ...], Any] = {}
+_RSR_CSR_NAMES = (
+    "wm", "wm_t", "wp", "wp_t",
+    "t1_m2m", "t1_l2l_ev", "t1_l2l_od",
+    "t2_m2m", "t2_l2l_ev", "t2_l2l_od",
+    "t3_m2m", "t3_l2l_ev", "t3_l2l_od",
 )
-from volumential.fmm.taylor_m2l.rsr_m2m._wigner import _build_so3_axis_swaps_cached
-
-
-@dataclass(frozen=True)
-class RSROperators:
-    """Compact :math:`O(p^3)` Cyclic Axial-Collapse (``C · T_z``) M2M/L2L tables."""
-
-    basis_parent: SO3BasisSpec
-    basis_child: SO3BasisSpec
-    basis_mid: SO3BasisSpec
-    order_mid: int
-    pad_mid: int
-    wm_offs: np.ndarray
-    wm_cols: np.ndarray
-    wm_vals: np.ndarray
-    wm_t_offs: np.ndarray
-    wm_t_cols: np.ndarray
-    wm_t_vals: np.ndarray
-    wp_offs: np.ndarray
-    wp_cols: np.ndarray
-    wp_vals: np.ndarray
-    wp_t_offs: np.ndarray
-    wp_t_cols: np.ndarray
-    wp_t_vals: np.ndarray
-    t1_m2m_offs: np.ndarray
-    t1_m2m_cols: np.ndarray
-    t1_m2m_vals: np.ndarray
-    t1_l2l_ev_offs: np.ndarray
-    t1_l2l_ev_cols: np.ndarray
-    t1_l2l_ev_vals: np.ndarray
-    t1_l2l_od_offs: np.ndarray
-    t1_l2l_od_cols: np.ndarray
-    t1_l2l_od_vals: np.ndarray
-    t2_m2m_offs: np.ndarray
-    t2_m2m_cols: np.ndarray
-    t2_m2m_vals: np.ndarray
-    t2_l2l_ev_offs: np.ndarray
-    t2_l2l_ev_cols: np.ndarray
-    t2_l2l_ev_vals: np.ndarray
-    t2_l2l_od_offs: np.ndarray
-    t2_l2l_od_cols: np.ndarray
-    t2_l2l_od_vals: np.ndarray
-    t3_m2m_offs: np.ndarray
-    t3_m2m_cols: np.ndarray
-    t3_m2m_vals: np.ndarray
-    t3_l2l_ev_offs: np.ndarray
-    t3_l2l_ev_cols: np.ndarray
-    t3_l2l_ev_vals: np.ndarray
-    t3_l2l_od_offs: np.ndarray
-    t3_l2l_od_cols: np.ndarray
-    t3_l2l_od_vals: np.ndarray
-    ch_sz: np.ndarray
-    mid_sz: np.ndarray
-    mid_pz: np.ndarray
-    par_pz: np.ndarray
-    z_blocks_by_m: tuple[np.ndarray, ...]
-    w_mid_blocks_by_l: tuple[np.ndarray, ...]
-    t1_blocks_by_m: tuple[np.ndarray, ...]
-    t2_blocks_by_m: tuple[np.ndarray, ...]
-    t3_blocks_by_m: tuple[np.ndarray, ...]
+class RSROperators(make_dataclass("_RSROperatorsBase", [
+    ("basis_parent", _sb.SO3BasisSpec), ("basis_child", _sb.SO3BasisSpec),
+    ("basis_mid", _sb.SO3BasisSpec), ("order_mid", int), ("pad_mid", int),
+    *((f"{n}_{s}", np.ndarray)
+      for n in _RSR_CSR_NAMES for s in ("offs", "cols", "vals")),
+    *((n, np.ndarray) for n in ("ch_sz", "mid_sz", "mid_pz", "par_pz")),
+    *((n, tuple[np.ndarray, ...]) for n in (
+        "z_blocks_by_m", "w_mid_blocks_by_l",
+        "t1_blocks_by_m", "t2_blocks_by_m", "t3_blocks_by_m",
+    )),
+], frozen=True)):
+    """Compact :math:`O(p^3)` Cyclic Axial-Collapse (``C · T_z``) tables."""
 
     @property
     def table_bytes_f64(self) -> int:
         """Total bytes of all unique :math:`O(p^3)` cyclic RSR tables in FP64."""
-        total = (
-            self.wm_vals.nbytes
-            + self.t1_m2m_vals.nbytes
-            + self.t2_m2m_vals.nbytes
-            + self.ch_sz.nbytes
-            + self.mid_sz.nbytes
-            + self.mid_pz.nbytes
-            + self.par_pz.nbytes
-        )
+        tot = sum(a.nbytes for a in (
+            self.wm_vals, self.t1_m2m_vals, self.t2_m2m_vals,
+            self.ch_sz, self.mid_sz, self.mid_pz, self.par_pz,
+        ))
         if self.basis_mid.order != self.basis_parent.order:
-            total += self.wp_vals.nbytes + self.t3_m2m_vals.nbytes
-        return int(total)
-
+            tot += self.wp_vals.nbytes + self.t3_m2m_vals.nbytes
+        return int(tot)
 
 def _pack_block_diag_csr(
-    n_rows: int, blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray]]
+    n_rows: int, blocks: list[Any]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pack ``(row_ids, col_ids, mat)`` dense blocks into CSR arrays."""
-    row_cols: list[np.ndarray] = [np.empty(0, dtype=np.int32) for _ in range(n_rows)]
-    row_vals: list[np.ndarray] = [
-        np.empty(0, dtype=np.float64) for _ in range(n_rows)
-    ]
+    rc = [np.empty(0, np.int32) for _ in range(n_rows)]
+    rv = [np.empty(0, float) for _ in range(n_rows)]
     for r_ids, c_ids, mat in blocks:
-        c_arr = np.asarray(c_ids, dtype=np.int32)
+        ca = np.asarray(c_ids, np.int32)
         for i_r, r_idx in enumerate(r_ids):
-            row_cols[int(r_idx)] = c_arr
-            row_vals[int(r_idx)] = np.ascontiguousarray(mat[i_r, :], np.float64)
-    offs = np.zeros(n_rows + 1, dtype=np.int32)
-    for r in range(n_rows):
-        offs[r + 1] = offs[r] + int(row_cols[r].size)
-    cols = (
-        np.ascontiguousarray(np.concatenate(row_cols), dtype=np.int32)
-        if offs[-1] > 0
-        else np.zeros(0, dtype=np.int32)
+            rc[int(r_idx)] = ca
+            rv[int(r_idx)] = np.ascontiguousarray(mat[i_r], float)
+    offs = np.zeros(n_rows + 1, np.int32)
+    np.cumsum([int(a.size) for a in rc], out=offs[1:])
+    cols, vals = (
+        np.ascontiguousarray(np.concatenate(x) if offs[-1] else np.zeros(0), dt)
+        for x, dt in ((rc, np.int32), (rv, float))
     )
-    vals = (
-        np.ascontiguousarray(np.concatenate(row_vals), dtype=np.float64)
-        if offs[-1] > 0
-        else np.zeros(0, dtype=np.float64)
-    )
-    for arr in (offs, cols, vals):
-        arr.setflags(write=False)
+    _freeze(offs, cols, vals)
     return offs, cols, vals
 
-
-def _build_cyclic_w_csr_pair(
-    basis: SO3BasisSpec,
-) -> tuple[
-    tuple[np.ndarray, np.ndarray, np.ndarray],
-    tuple[np.ndarray, np.ndarray, np.ndarray],
-    tuple[np.ndarray, ...],
-]:
-    """Build 4-sector quarter-blocked CSR tables for ``(W_z2x, W_z2x^T)``."""
-    _, w_z2x, _, _ = _build_so3_axis_swaps_cached(basis.order, basis.pde_order)
-    pars = basis.parities
-    fwd: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    tr: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    dense_by_l: list[np.ndarray] = []
-
-    def _add_branch(base_off: int, max_l: int, record: bool) -> None:
-        for ell in range(max_l + 1):
-            s0, sz = base_off + ell * ell, 2 * ell + 1
-            blk, p_blk = w_z2x[s0 : s0 + sz, s0 : s0 + sz], pars[s0 : s0 + sz]
-            clean = np.zeros((sz, sz), dtype=np.float64)
-            for p_in in range(8):
-                c_loc = np.where(p_blk == p_in)[0]
-                if c_loc.size == 0:
+def _build_cyclic_w_csr_pair(basis: _sb.SO3BasisSpec) -> tuple[Any, Any, Any]:
+    _, w_z2x, _, _ = _wg._build_so3_axis_swaps_cached(basis.order, basis.pde_order)
+    pars, fwd, tr, dense_l, b1 = basis.parities, [], [], [], (basis.order + 1) ** 2
+    for br, ml in _sb._so3_branches(basis.order, basis.pde_order):
+        boff = 0 if br == 0 else b1
+        for ell in range(ml + 1):
+            s0, sz = boff + ell * ell, 2 * ell + 1
+            blk, pb = w_z2x[s0 : s0 + sz, s0 : s0 + sz], pars[s0 : s0 + sz]
+            clean = np.zeros((sz, sz))
+            for pi in range(8):
+                if (cl := np.where(pb == pi)[0]).size == 0:
                     continue
-                p_out = (
-                    ((p_in >> 1) & 1) | (((p_in >> 2) & 1) << 1) | ((p_in & 1) << 2)
-                )
-                r_loc = np.where(p_blk == p_out)[0]
-                sub = np.ascontiguousarray(blk[np.ix_(r_loc, c_loc)], np.float64)
-                clean[np.ix_(r_loc, c_loc)] = sub
-                r_ids, c_ids = (
-                    (s0 + r_loc).astype(np.int32),
-                    (s0 + c_loc).astype(np.int32),
-                )
-                fwd.append((r_ids, c_ids, sub))
-                tr.append((c_ids, r_ids, np.ascontiguousarray(sub.T)))
-            if record:
-                clean.setflags(write=False)
-                dense_by_l.append(clean)
-
-    _add_branch(0, basis.order, True)
-    if basis.pde_order == 4 and basis.order >= 2:
-        _add_branch((basis.order + 1) ** 2, basis.order - 2, False)
+                po = ((pi >> 1) & 1) | (((pi >> 2) & 1) << 1) | ((pi & 1) << 2)
+                rl = np.where(pb == po)[0]
+                sub = np.ascontiguousarray(blk[np.ix_(rl, cl)], float)
+                clean[np.ix_(rl, cl)] = sub
+                ri, ci = (s0 + rl).astype(np.int32), (s0 + cl).astype(np.int32)
+                fwd.append((ri, ci, sub))
+                tr.append((ci, ri, np.ascontiguousarray(sub.T)))
+            if br == 0:
+                _freeze(clean)
+                dense_l.append(clean)
     return (
         _pack_block_diag_csr(basis.n_modes, fwd),
-        _pack_block_diag_csr(basis.n_modes, tr),
-        tuple(dense_by_l),
+        _pack_block_diag_csr(basis.n_modes, tr), tuple(dense_l),
     )
-
 
 def _p_tilde_table(max_l: int, m: int, t_arr: np.ndarray) -> np.ndarray:
-    """Evaluate normalized associated Legendre ``sqrt(2*pi) Re(Y_l^m(theta, 0))``."""
+    if max_l < m:
+        return np.zeros((0, t_arr.size))
     th = np.arccos(np.clip(t_arr, -1.0, 1.0))
-    z_ph, s2p = np.zeros_like(th), math.sqrt(2.0 * math.pi)
-    out = np.empty((max_l - m + 1, t_arr.size), dtype=np.float64)
-    for i, ell in enumerate(range(m, max_l + 1)):
-        out[i] = s2p * sph_harm_y(ell, m, th, z_ph).real
-    return out
+    zp, s2p = np.zeros_like(th), math.sqrt(2.0 * math.pi)
+    return np.vstack([
+        s2p * sph_harm_y(ell, m, th, zp).real for ell in range(m, max_l + 1)
+    ])
 
-
-def _mode_indices_for_m_cs(basis: SO3BasisSpec, m: int, cs: int) -> list[int]:
-    """Return all mode indices in *basis* with azimuthal ``(m, cs)``."""
-    loc = 0 if m == 0 else (2 * m - 1 + cs)
-    out = [ell * ell + loc for ell in range(m, basis.order + 1)]
-    if basis.pde_order == 4 and basis.order >= 2:
-        b1 = (basis.order + 1) ** 2
-        out.extend(b1 + ell * ell + loc for ell in range(m, basis.order - 1))
-    return out
-
+def _mode_indices_for_m_cs(basis: _sb.SO3BasisSpec, m: int, cs: int) -> list[int]:
+    loc, b1 = (0 if m == 0 else (2 * m - 1 + cs)), (basis.order + 1) ** 2
+    return [
+        (0 if br == 0 else b1) + ell * ell + loc
+        for br, ml in _sb._so3_branches(basis.order, basis.pde_order)
+        for ell in range(m, ml + 1)
+    ]
 
 def _compute_axial_z_shift_block_for_m(
-    basis_out: SO3BasisSpec,
-    basis_in: SO3BasisSpec,
-    m: int,
-    *,
-    r_scale: float,
-    z_shift: float,
+    bo: _sb.SO3BasisSpec, bi: _sb.SO3BasisSpec, m: int, *,
+    r_scale: float, z_shift: float,
 ) -> np.ndarray:
-    """Compute exact axial :math:`z`-shift M2M matrix ``(n_out_m, n_in_m)``."""
-    p_o, p_i = basis_out.order, basis_in.order
+    p_o, p_i = bo.order, bi.order
+    in_sp, out_sp = (
+        [(el, br) for br, ml in _sb._so3_branches(b.order, b.pde_order)
+         for el in range(m, ml + 1)] for b in (bi, bo)
+    )
+    if not in_sp or not out_sp:
+        return np.zeros((len(out_sp), len(in_sp)))
     t_gl, w_gl = leggauss(max(p_o, p_i) + 12)
-    in_specs = [(ell, 0) for ell in range(m, p_i + 1)] + (
-        [(ell, 1) for ell in range(m, p_i - 1)]
-        if (basis_in.pde_order == 4 and p_i >= 2)
-        else []
-    )
-    out_specs = [(ell, 0) for ell in range(m, p_o + 1)] + (
-        [(ell, 1) for ell in range(m, p_o - 1)]
-        if (basis_out.pde_order == 4 and p_o >= 2)
-        else []
-    )
-    n_in_m, n_out_m = len(in_specs), len(out_specs)
-    if n_in_m == 0 or n_out_m == 0:
-        return np.zeros((n_out_m, n_in_m), dtype=np.float64)
-
-    radii = _SHIFT_RADII_ORDER4 if basis_in.pde_order == 4 else _SHIFT_RADII
-    pt_i = _p_tilde_table(p_i, m, t_gl)
-    r_arr = np.array(radii, dtype=np.float64)
-    rhs = np.zeros((n_in_m, n_out_m), dtype=np.float64)
+    radii = _sb._SHIFT_RADII_ORDER4 if bi.pde_order == 4 else _sb._SHIFT_RADII
+    pt_i, rhs = _p_tilde_table(p_i, m, t_gl), np.zeros((len(in_sp), len(out_sp)))
+    st = np.sqrt(np.maximum(1.0 - t_gl * t_gl, 0.0))
     for rad in radii:
-        r_vec = np.array([rad], dtype=np.float64)
-        rho_o = r_scale * rad * np.sqrt(np.maximum(1.0 - t_gl * t_gl, 0.0))
-        z_o = r_scale * rad * t_gl + z_shift
+        rv = np.array([rad])
+        rho_o, z_o = r_scale * rad * st, r_scale * rad * t_gl + z_shift
         r_o = np.sqrt(rho_o * rho_o + z_o * z_o)
         pt_o = _p_tilde_table(p_o, m, z_o / np.maximum(r_o, 1e-300))
-        vi = np.vstack(
-            [
-                float(_eval_basis_radial(basis_in, el, br, r_vec)[0]) * pt_i[el - m]
-                for el, br in in_specs
-            ]
-        )
-        vo = np.vstack(
-            [
-                _eval_basis_radial(basis_out, el, br, r_o) * pt_o[el - m]
-                for el, br in out_specs
-            ]
-        )
-        rhs += (vi * w_gl[None, :]) @ vo.T
-
-    z_l2l = np.empty_like(rhs)
-    if basis_in.pde_order == 2:
-        for ii, (el, _) in enumerate(in_specs):
-            rv = _eval_basis_radial(basis_in, el, 0, r_arr)
-            z_l2l[ii] = rhs[ii] / max(float(np.dot(rv, rv)), 1e-300)
-    else:
-        n_b0 = p_i - m + 1
-        for ii in range(n_b0):
-            el = m + ii
-            rv0 = _eval_basis_radial(basis_in, el, 0, r_arr)
-            if el <= p_i - 2:
-                ib1 = n_b0 + ii
-                rv1 = _eval_basis_radial(basis_in, el, 1, r_arr)
-                d01 = float(np.dot(rv0, rv1))
-                g2 = np.array(
-                    [[float(np.dot(rv0, rv0)), d01], [d01, float(np.dot(rv1, rv1))]],
-                    dtype=np.float64,
-                )
-                sol = np.linalg.solve(g2, np.vstack([rhs[ii], rhs[ib1]]))
-                z_l2l[ii], z_l2l[ib1] = sol[0], sol[1]
-            else:
-                z_l2l[ii] = rhs[ii] / max(float(np.dot(rv0, rv0)), 1e-300)
-
-    if basis_in.kind in ("laplace", "biharmonic"):
-        for ii, (el_i, br_i) in enumerate(in_specs):
-            di = el_i + 2 * br_i
-            for io, (el_o, br_o) in enumerate(out_specs):
-                if di > el_o + 2 * br_o or (br_i == 1 and br_o == 0):
+        vi = np.vstack([
+            float(_sb._eval_basis_radial(bi, el, br, rv)[0]) * pt_i[el - m]
+            for el, br in in_sp
+        ])
+        vo = np.vstack([
+            _sb._eval_basis_radial(bo, el, br, r_o) * pt_o[el - m]
+            for el, br in out_sp
+        ])
+        rhs += (vi * w_gl[None]) @ vo.T
+    is_o4 = bi.pde_order == 4
+    ginvs = _sb._radial_gram_inverses(bi, np.array(radii), is_o4)
+    z_l2l, n_b0 = np.empty_like(rhs), p_i - m + 1
+    for ii in range(n_b0):
+        g = ginvs[m + ii]
+        if is_o4 and (m + ii) <= p_i - 2:
+            sol = g @ np.vstack([rhs[ii], rhs[n_b0 + ii]])
+            z_l2l[ii], z_l2l[n_b0 + ii] = sol[0], sol[1]
+        else:
+            z_l2l[ii] = float(g[0, 0]) * rhs[ii]
+    if bi.kind in ("laplace", "biharmonic"):
+        for ii, (ei, bi_) in enumerate(in_sp):
+            for io, (eo, bo_) in enumerate(out_sp):
+                if ei + 2 * bi_ > eo + 2 * bo_ or (bi_ == 1 and bo_ == 0):
                     z_l2l[ii, io] = 0.0
-    z_m2m = np.ascontiguousarray(z_l2l.T, dtype=np.float64)
-    z_m2m.setflags(write=False)
+    z_m2m = np.ascontiguousarray(z_l2l.T, float)
+    _freeze(z_m2m)
     return z_m2m
 
-
 def _pack_axial_shift_csr_triple(
-    basis_out: SO3BasisSpec,
-    basis_in: SO3BasisSpec,
-    *,
-    r_scale: float,
-    z_shift: float,
-) -> tuple[
-    tuple[np.ndarray, np.ndarray, np.ndarray],
-    tuple[np.ndarray, np.ndarray, np.ndarray],
-    tuple[np.ndarray, np.ndarray, np.ndarray],
-    tuple[np.ndarray, ...],
-]:
-    """Build ``(m2m_csr, l2l_ev_csr, l2l_od_csr, blocks_by_m)``."""
-    m_max = min(basis_out.order, basis_in.order)
-    blocks_by_m: list[np.ndarray] = []
-    m2m_b: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    ev_b: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    od_b: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    out_pz, is_lap = (basis_out.parities >> 2) & 1, (basis_in.kind == "laplace")
+    bo: _sb.SO3BasisSpec, bi: _sb.SO3BasisSpec, *, r_scale: float, z_shift: float,
+) -> tuple[Any, ...]:
+    blocks_m, m2m_b, ev_b, od_b = [], [], [], []
+    out_pz, is_lap = (bo.parities >> 2) & 1, (bi.kind == "laplace")
 
-    for m in range(m_max + 1):
+    def _add_eo(rids: Any, oids: Any, zm_c: Any, m_ev: Any, m_od: Any) -> None:
+        for msk, dst in ((m_ev, ev_b), (m_od, od_b)):
+            if np.any(msk):
+                dst.append((rids, oids[msk], np.ascontiguousarray(zm_c[msk].T)))
+
+    for m in range(min(bo.order, bi.order) + 1):
         zm = _compute_axial_z_shift_block_for_m(
-            basis_out, basis_in, m, r_scale=r_scale, z_shift=z_shift
+            bo, bi, m, r_scale=r_scale, z_shift=z_shift
         )
-        blocks_by_m.append(zm)
+        blocks_m.append(zm)
         for cs in (0,) if m == 0 else (0, 1):
-            out_ids = np.array(_mode_indices_for_m_cs(basis_out, m, cs), np.int32)
-            in_ids = np.array(_mode_indices_for_m_cs(basis_in, m, cs), np.int32)
-            ev_m = out_pz[out_ids] == 0
-            od_m = ~ev_m
+            oids = np.array(_mode_indices_for_m_cs(bo, m, cs), np.int32)
+            iids = np.array(_mode_indices_for_m_cs(bi, m, cs), np.int32)
+            ev_m = out_pz[oids] == 0
             if is_lap:
-                for io, r_id in enumerate(out_ids):
-                    n_c = min(io + 1, in_ids.size)
-                    if n_c > 0:
-                        m2m_b.append(
-                            (
-                                np.array([r_id], np.int32),
-                                in_ids[:n_c],
-                                zm[io : io + 1, :n_c],
-                            )
-                        )
-                for ii, c_id in enumerate(in_ids):
-                    ge = basis_out.mode_ell[out_ids] >= (m + ii)
-                    for mask, dst in ((ev_m & ge, ev_b), (od_m & ge, od_b)):
-                        if np.any(mask):
-                            dst.append(
-                                (
-                                    np.array([c_id], np.int32),
-                                    out_ids[mask],
-                                    np.ascontiguousarray(zm[mask, ii : ii + 1].T),
-                                )
-                            )
+                for io, rid in enumerate(oids):
+                    if (nc := min(io + 1, iids.size)) > 0:
+                        m2m_b.append((
+                            np.array([rid], np.int32), iids[:nc],
+                            zm[io : io + 1, :nc],
+                        ))
+                for ii, cid in enumerate(iids):
+                    ge = bo.mode_ell[oids] >= (m + ii)
+                    _add_eo(
+                        np.array([cid], np.int32), oids, zm[:, ii : ii + 1],
+                        ev_m & ge, (~ev_m) & ge,
+                    )
             else:
-                m2m_b.append((out_ids, in_ids, zm))
-                for mask, dst in ((ev_m, ev_b), (od_m, od_b)):
-                    if np.any(mask):
-                        dst.append(
-                            (
-                                in_ids,
-                                out_ids[mask],
-                                np.ascontiguousarray(zm[mask, :].T),
-                            )
-                        )
+                m2m_b.append((oids, iids, zm))
+                _add_eo(iids, oids, zm, ev_m, ~ev_m)
     return (
-        _pack_block_diag_csr(basis_out.n_modes, m2m_b),
-        _pack_block_diag_csr(basis_in.n_modes, ev_b),
-        _pack_block_diag_csr(basis_in.n_modes, od_b),
-        tuple(blocks_by_m),
+        _pack_block_diag_csr(bo.n_modes, m2m_b),
+        _pack_block_diag_csr(bi.n_modes, ev_b),
+        _pack_block_diag_csr(bi.n_modes, od_b), tuple(blocks_m),
     )
 
-
 def _cyclic_mid_padding(kind: str, param_parent: float) -> int:
-    """Return intermediate order padding ``pad >= 0`` for cyclic ``C · T_z``."""
     if kind in ("laplace", "biharmonic") or abs(param_parent) <= 1e-14:
         return 0
     return min(8, max(4, math.ceil(0.5 * abs(param_parent))))
 
-
-@lru_cache(maxsize=128)
-def _build_rsr_m2m_ops_cached(
-    order_parent: int, order_child: int, kind: str, param_child_key: float
-) -> RSROperators:
-    """Build and cache cyclic :class:`RSROperators`."""
-    param_par = _quantize_param(2.0 * param_child_key)
-    pad = _cyclic_mid_padding(kind, param_par)
-    order_mid = max(int(order_parent), int(order_child)) + pad
-    bas_ch = _build_so3_basis_cached(order_child, kind, param_child_key)
-    bas_par = _build_so3_basis_cached(order_parent, kind, param_par)
-    bas_mid = (
-        bas_par
-        if order_mid == order_parent
-        else _build_so3_basis_cached(order_mid, kind, param_par)
-    )
-    wm, wm_t, w_mid_l = _build_cyclic_w_csr_pair(bas_mid)
-    same_mp = (
-        bas_mid.order == bas_par.order and bas_mid.pde_order == bas_par.pde_order
-    )
-    wp, wp_t = (wm, wm_t) if same_mp else _build_cyclic_w_csr_pair(bas_par)[:2]
-    t1_m, t1_ev, t1_od, t1_blk = _pack_axial_shift_csr_triple(
-        bas_mid, bas_ch, r_scale=0.5, z_shift=AXIAL_OCTANT_SHIFT
-    )
-    t2_m, t2_ev, t2_od, t2_blk = _pack_axial_shift_csr_triple(
-        bas_mid, bas_mid, r_scale=1.0, z_shift=AXIAL_OCTANT_SHIFT
-    )
-    t3_m, t3_ev, t3_od, t3_blk = (
-        (t2_m, t2_ev, t2_od, t2_blk)
-        if same_mp
-        else _pack_axial_shift_csr_triple(
-            bas_par, bas_mid, r_scale=1.0, z_shift=AXIAL_OCTANT_SHIFT
-        )
-    )
-    ch_pz = ((bas_ch.parities >> 2) & 1).astype(np.int32)
-    mid_pz = ((bas_mid.parities >> 2) & 1).astype(np.int32)
-    par_pz = ((bas_par.parities >> 2) & 1).astype(np.int32)
-    ch_sz = np.where(ch_pz != 0, -1.0, 1.0).astype(np.float64)
-    mid_sz = np.where(mid_pz != 0, -1.0, 1.0).astype(np.float64)
-    for arr in (ch_sz, mid_sz, mid_pz, par_pz):
-        arr.setflags(write=False)
-    return RSROperators(
-        basis_parent=bas_par,
-        basis_child=bas_ch,
-        basis_mid=bas_mid,
-        order_mid=order_mid,
-        pad_mid=pad,
-        wm_offs=wm[0],
-        wm_cols=wm[1],
-        wm_vals=wm[2],
-        wm_t_offs=wm_t[0],
-        wm_t_cols=wm_t[1],
-        wm_t_vals=wm_t[2],
-        wp_offs=wp[0],
-        wp_cols=wp[1],
-        wp_vals=wp[2],
-        wp_t_offs=wp_t[0],
-        wp_t_cols=wp_t[1],
-        wp_t_vals=wp_t[2],
-        t1_m2m_offs=t1_m[0],
-        t1_m2m_cols=t1_m[1],
-        t1_m2m_vals=t1_m[2],
-        t1_l2l_ev_offs=t1_ev[0],
-        t1_l2l_ev_cols=t1_ev[1],
-        t1_l2l_ev_vals=t1_ev[2],
-        t1_l2l_od_offs=t1_od[0],
-        t1_l2l_od_cols=t1_od[1],
-        t1_l2l_od_vals=t1_od[2],
-        t2_m2m_offs=t2_m[0],
-        t2_m2m_cols=t2_m[1],
-        t2_m2m_vals=t2_m[2],
-        t2_l2l_ev_offs=t2_ev[0],
-        t2_l2l_ev_cols=t2_ev[1],
-        t2_l2l_ev_vals=t2_ev[2],
-        t2_l2l_od_offs=t2_od[0],
-        t2_l2l_od_cols=t2_od[1],
-        t2_l2l_od_vals=t2_od[2],
-        t3_m2m_offs=t3_m[0],
-        t3_m2m_cols=t3_m[1],
-        t3_m2m_vals=t3_m[2],
-        t3_l2l_ev_offs=t3_ev[0],
-        t3_l2l_ev_cols=t3_ev[1],
-        t3_l2l_ev_vals=t3_ev[2],
-        t3_l2l_od_offs=t3_od[0],
-        t3_l2l_od_cols=t3_od[1],
-        t3_l2l_od_vals=t3_od[2],
-        ch_sz=ch_sz,
-        mid_sz=mid_sz,
-        mid_pz=mid_pz,
-        par_pz=par_pz,
-        z_blocks_by_m=t1_blk,
-        w_mid_blocks_by_l=w_mid_l,
-        t1_blocks_by_m=t1_blk,
-        t2_blocks_by_m=t2_blk,
-        t3_blocks_by_m=t3_blk,
-    )
-
-
 def build_rsr_m2m_operators(
-    order_parent: int,
-    order_child: int | None = None,
-    *,
-    kind: str = "laplace",
-    param_child: float = 0.0,
+    order_parent: int, order_child: int | None = None, *,
+    kind: str = "laplace", param_child: float = 0.0,
 ) -> RSROperators:
     """Return cached :math:`O(p^3)` cyclic :class:`RSROperators`."""
     pp = int(order_parent)
     pc = pp if order_child is None else int(order_child)
-    return _build_rsr_m2m_ops_cached(
-        pp, pc, str(kind).strip().lower(), _quantize_param(param_child)
+    kn, pck = str(kind).strip().lower(), _sb._quantize_param(param_child)
+    if (hit := _RSR_CACHE.get(key := (pp, pc, kn, pck))) is not None:
+        return hit
+    pp_k = _sb._quantize_param(2.0 * pck)
+    pad = _cyclic_mid_padding(kn, pp_k)
+    om = max(pp, pc) + pad
+    bc = _sb.build_so3_basis(pc, kind=kn, param_b=pck)
+    bp = _sb.build_so3_basis(pp, kind=kn, param_b=pp_k)
+    bm = bp if om == pp else _sb.build_so3_basis(om, kind=kn, param_b=pp_k)
+    wm, wm_t, w_ml = _build_cyclic_w_csr_pair(bm)
+    same = bm.order == bp.order and bm.pde_order == bp.pde_order
+    wp, wp_t = (wm, wm_t) if same else _build_cyclic_w_csr_pair(bp)[:2]
+    sh = _sb.AXIAL_OCTANT_SHIFT
+    t1, t2 = (
+        _pack_axial_shift_csr_triple(bm, bc, r_scale=0.5, z_shift=sh),
+        _pack_axial_shift_csr_triple(bm, bm, r_scale=1.0, z_shift=sh),
     )
+    t3 = t2 if same else _pack_axial_shift_csr_triple(
+        bp, bm, r_scale=1.0, z_shift=sh
+    )
+    ch_pz, mid_pz, par_pz = (
+        ((b.parities >> 2) & 1).astype(np.int32) for b in (bc, bm, bp)
+    )
+    ch_sz, mid_sz = (np.where(z != 0, -1.0, 1.0) for z in (ch_pz, mid_pz))
+    _freeze(ch_sz, mid_sz, mid_pz, par_pz)
+    ckw = {
+        f"{nm}_{sf}": arr for nm, tri in zip(
+            _RSR_CSR_NAMES, (wm, wm_t, wp, wp_t, *t1[:3], *t2[:3], *t3[:3]),
+            strict=True,
+        ) for sf, arr in zip(("offs", "cols", "vals"), tri, strict=True)
+    }
+    res = RSROperators(
+        basis_parent=bp, basis_child=bc, basis_mid=bm, order_mid=om, pad_mid=pad,
+        ch_sz=ch_sz, mid_sz=mid_sz, mid_pz=mid_pz, par_pz=par_pz,
+        z_blocks_by_m=t1[3], w_mid_blocks_by_l=w_ml,
+        t1_blocks_by_m=t1[3], t2_blocks_by_m=t2[3], t3_blocks_by_m=t3[3], **ckw,
+    )
+    return _cache_put(_RSR_CACHE, key, res, maxsize=128)
 
-
-def _apply_csr_dense(
-    offs: np.ndarray, cols: np.ndarray, vals: np.ndarray, x: np.ndarray
-) -> np.ndarray:
-    """Apply CSR operator to vector/matrix *x* along axis 0."""
-    n_out = int(offs.size) - 1
-    out = np.zeros((n_out, *x.shape[1:]), dtype=x.dtype)
-    for r in range(n_out):
-        s0, s1 = int(offs[r]), int(offs[r + 1])
-        if s1 > s0:
-            out[r] = np.tensordot(vals[s0:s1], x[cols[s0:s1]], axes=(0, 0))
-    return out
-
-
-def build_rsr_dense_octant_m2m(ops: RSROperators) -> np.ndarray:
-    """Materialize the exact dense canonical ``(+, +, +)`` orthant M2M matrix."""
-    x = np.eye(ops.basis_child.n_modes, dtype=np.float64)
-    for offs, cols, vals in (
-        (ops.t1_m2m_offs, ops.t1_m2m_cols, ops.t1_m2m_vals),
-        (ops.wm_t_offs, ops.wm_t_cols, ops.wm_t_vals),
-        (ops.t2_m2m_offs, ops.t2_m2m_cols, ops.t2_m2m_vals),
-        (ops.wm_t_offs, ops.wm_t_cols, ops.wm_t_vals),
-        (ops.t3_m2m_offs, ops.t3_m2m_cols, ops.t3_m2m_vals),
-        (ops.wp_t_offs, ops.wp_t_cols, ops.wp_t_vals),
-    ):
-        x = _apply_csr_dense(offs, cols, vals, x)
-    return np.ascontiguousarray(x, dtype=np.float64)
-
+def _csr(ops: RSROperators, nm: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return tuple(getattr(ops, f"{nm}_{s}") for s in ("offs", "cols", "vals"))  # type: ignore[return-value]
 
 def _apply_csr_batch(
-    offs: np.ndarray, cols: np.ndarray, vals: np.ndarray, x: np.ndarray
+    offs: np.ndarray, cols: np.ndarray, vals: np.ndarray, x: np.ndarray,
+    *, row_pz: Any = None, x_odd: Any = None,
 ) -> np.ndarray:
-    """Apply CSR operator to a batch ``(n_par, n_in)``."""
     n_out = int(offs.size) - 1
     out = np.zeros((x.shape[0], n_out), dtype=x.dtype)
     for r in range(n_out):
-        s0, s1 = int(offs[r]), int(offs[r + 1])
-        if s1 > s0:
-            out[:, r] = x[:, cols[s0:s1]] @ vals[s0:s1]
-    return out
-
-
-def _apply_axial_eo_batch(
-    offs: np.ndarray,
-    cols: np.ndarray,
-    vals: np.ndarray,
-    row_pz: np.ndarray,
-    sz_in: np.ndarray,
-    u_pos: np.ndarray,
-    u_neg: np.ndarray,
-) -> np.ndarray:
-    """Apply ``T(+1/4) u_pos + T(-1/4) u_neg`` over a batch ``(n_par, n_in)``."""
-    e, o = u_pos + u_neg * sz_in[None, :], u_pos - u_neg * sz_in[None, :]
-    n_out = int(offs.size) - 1
-    out = np.zeros((u_pos.shape[0], n_out), dtype=u_pos.dtype)
-    for r in range(n_out):
-        s0, s1 = int(offs[r]), int(offs[r + 1])
-        if s1 > s0:
-            src = e if int(row_pz[r]) == 0 else o
+        if (s1 := int(offs[r + 1])) > (s0 := int(offs[r])):
+            src = x_odd if (row_pz is not None and int(row_pz[r]) != 0) else x
             out[:, r] = src[:, cols[s0:s1]] @ vals[s0:s1]
     return out
 
+def build_rsr_dense_octant_m2m(ops: RSROperators) -> np.ndarray:
+    """Materialize the exact dense canonical ``(+, +, +)`` orthant M2M matrix."""
+    x = np.eye(ops.basis_child.n_modes, dtype=float)
+    for nm in ("t1_m2m", "wm_t", "t2_m2m", "wm_t", "t3_m2m", "wp_t"):
+        x = _apply_csr_batch(*_csr(ops, nm), x)
+    return np.ascontiguousarray(x.T, float)
+
+def _apply_axial_eo_batch(
+    offs: Any, cols: Any, vals: Any, row_pz: Any, sz_in: Any, up: Any, un: Any,
+) -> np.ndarray:
+    return _apply_csr_batch(
+        offs, cols, vals, up + un * sz_in[None],
+        row_pz=row_pz, x_odd=up - un * sz_in[None],
+    )
 
 def _apply_axial_tr_eo_batch(
-    ev_offs: np.ndarray,
-    ev_cols: np.ndarray,
-    ev_vals: np.ndarray,
-    od_offs: np.ndarray,
-    od_cols: np.ndarray,
-    od_vals: np.ndarray,
-    sz_in: np.ndarray,
-    v_out: np.ndarray,
+    eo: Any, ec: Any, ev: Any, oo: Any, oc: Any, ov: Any, sz: Any, v: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply adjoint ``(T(+1/4)^T v_out, T(-1/4)^T v_out)`` over a batch."""
-    ye = _apply_csr_batch(ev_offs, ev_cols, ev_vals, v_out)
-    yo = _apply_csr_batch(od_offs, od_cols, od_vals, v_out)
-    return ye + yo, (ye - yo) * sz_in[None, :]
-
+    ye, yo = _apply_csr_batch(eo, ec, ev, v), _apply_csr_batch(oo, oc, ov, v)
+    return ye + yo, (ye - yo) * sz[None]
 
 def apply_rsr_m2m_numpy(
-    ops: RSROperators,
-    mp_child: np.ndarray,
-    child_ids: np.ndarray,
-    child_valid: np.ndarray,
-    parent_local_ids: np.ndarray,
-    mp_parent: np.ndarray,
+    ops: RSROperators, mp_child: np.ndarray, child_ids: np.ndarray,
+    child_valid: np.ndarray, parent_local_ids: np.ndarray, mp_parent: np.ndarray,
 ) -> None:
     """Reference NumPy execution of cyclic ``8 -> 4 -> 2 -> 1`` RSR M2M."""
-    if int(child_ids.shape[0]) == 0:
+    if not child_ids.shape[0]:
         return
-    u_x: list[np.ndarray] = []
-    for sx in (0, 1):
-        u_y: list[np.ndarray] = []
-        for sy in (0, 1):
-            oc_p = sx | (sy << 1)
-            mp = mp_child[child_ids[:, oc_p]] * child_valid[:, oc_p : oc_p + 1]
-            mn = (
-                mp_child[child_ids[:, oc_p | 4]]
-                * child_valid[:, oc_p + 4 : oc_p + 5]
-            )
-            tz1 = _apply_axial_eo_batch(
-                ops.t1_m2m_offs,
-                ops.t1_m2m_cols,
-                ops.t1_m2m_vals,
-                ops.mid_pz,
-                ops.ch_sz,
-                mp,
-                mn,
-            )
-            u_y.append(
-                _apply_csr_batch(ops.wm_t_offs, ops.wm_t_cols, ops.wm_t_vals, tz1)
-            )
-        tz2 = _apply_axial_eo_batch(
-            ops.t2_m2m_offs,
-            ops.t2_m2m_cols,
-            ops.t2_m2m_vals,
-            ops.mid_pz,
-            ops.mid_sz,
-            u_y[0],
-            u_y[1],
-        )
-        u_x.append(
-            _apply_csr_batch(ops.wm_t_offs, ops.wm_t_cols, ops.wm_t_vals, tz2)
-        )
-    tz3 = _apply_axial_eo_batch(
-        ops.t3_m2m_offs,
-        ops.t3_m2m_cols,
-        ops.t3_m2m_vals,
-        ops.par_pz,
-        ops.mid_sz,
-        u_x[0],
-        u_x[1],
-    )
-    mp_parent[parent_local_ids] += _apply_csr_batch(
-        ops.wp_t_offs, ops.wp_t_cols, ops.wp_t_vals, tz3
-    )
 
+    def _eo(t: str, w: str, pz: Any, sz: Any, a: Any, b: Any) -> Any:
+        return _apply_csr_batch(
+            *_csr(ops, w), _apply_axial_eo_batch(*_csr(ops, t), pz, sz, a, b)
+        )
+    def _ch(oc: int) -> Any:
+        return mp_child[child_ids[:, oc]] * child_valid[:, oc : oc + 1]
+
+    ux = [
+        _eo("t2_m2m", "wm_t", ops.mid_pz, ops.mid_sz, *[
+            _eo("t1_m2m", "wm_t", ops.mid_pz, ops.ch_sz, _ch(o), _ch(o | 4))
+            for sy in (0, 1) for o in (sx | (sy << 1),)
+        ]) for sx in (0, 1)
+    ]
+    mp_parent[parent_local_ids] += _eo("t3_m2m", "wp_t", ops.par_pz, ops.mid_sz, *ux)
 
 def apply_rsr_l2l_numpy(
-    ops: RSROperators,
-    loc_parent: np.ndarray,
-    parent_local_ids: np.ndarray,
-    active_child_parent: np.ndarray,
-    active_child_oct: np.ndarray,
-    active_child_dst: np.ndarray,
-    loc_child: np.ndarray,
+    ops: RSROperators, loc_parent: np.ndarray, parent_local_ids: np.ndarray,
+    active_child_parent: np.ndarray, active_child_oct: np.ndarray,
+    active_child_dst: np.ndarray, loc_child: np.ndarray,
 ) -> None:
     """Reference NumPy execution of exact-transpose cyclic RSR L2L."""
-    if int(parent_local_ids.size) == 0 or active_child_dst.size == 0:
+    if not parent_local_ids.size or not active_child_dst.size:
         return
-    v0 = _apply_csr_batch(
-        ops.wp_offs, ops.wp_cols, ops.wp_vals, loc_parent[parent_local_ids]
-    )
-    vx_p, vx_n = _apply_axial_tr_eo_batch(
-        ops.t3_l2l_ev_offs,
-        ops.t3_l2l_ev_cols,
-        ops.t3_l2l_ev_vals,
-        ops.t3_l2l_od_offs,
-        ops.t3_l2l_od_cols,
-        ops.t3_l2l_od_vals,
-        ops.mid_sz,
-        v0,
-    )
-    oct_v: list[np.ndarray] = [np.empty((0, 0), loc_child.dtype) for _ in range(8)]
-    for sx, vx in ((0, vx_p), (1, vx_n)):
-        vy_p, vy_n = _apply_axial_tr_eo_batch(
-            ops.t2_l2l_ev_offs,
-            ops.t2_l2l_ev_cols,
-            ops.t2_l2l_ev_vals,
-            ops.t2_l2l_od_offs,
-            ops.t2_l2l_od_cols,
-            ops.t2_l2l_od_vals,
-            ops.mid_sz,
-            _apply_csr_batch(ops.wm_offs, ops.wm_cols, ops.wm_vals, vx),
+
+    def _sp(t: str, w: str, sz: Any, x: Any) -> tuple[np.ndarray, np.ndarray]:
+        wx = _apply_csr_batch(*_csr(ops, w), x)
+        return _apply_axial_tr_eo_batch(
+            *_csr(ops, f"{t}_l2l_ev"), *_csr(ops, f"{t}_l2l_od"), sz, wx
         )
-        for sy, vy in ((0, vy_p), (1, vy_n)):
-            vz_p, vz_n = _apply_axial_tr_eo_batch(
-                ops.t1_l2l_ev_offs,
-                ops.t1_l2l_ev_cols,
-                ops.t1_l2l_ev_vals,
-                ops.t1_l2l_od_offs,
-                ops.t1_l2l_od_cols,
-                ops.t1_l2l_od_vals,
-                ops.ch_sz,
-                _apply_csr_batch(ops.wm_offs, ops.wm_cols, ops.wm_vals, vy),
-            )
-            oc_p = sx | (sy << 1)
-            oct_v[oc_p], oct_v[oc_p | 4] = vz_p, vz_n
+
+    oct_v: list[np.ndarray] = [np.empty((0, 0), loc_child.dtype)] * 8
+    v0 = loc_parent[parent_local_ids]
+    for sx, vx in enumerate(_sp("t3", "wp", ops.mid_sz, v0)):
+        for sy, vy in enumerate(_sp("t2", "wm", ops.mid_sz, vx)):
+            oc = sx | (sy << 1)
+            oct_v[oc], oct_v[oc | 4] = _sp("t1", "wm", ops.ch_sz, vy)
     for ci in range(int(active_child_dst.size)):
-        loc_child[int(active_child_dst[ci])] += oct_v[int(active_child_oct[ci])][
-            int(active_child_parent[ci])
-        ]
+        dst, oc_i = int(active_child_dst[ci]), int(active_child_oct[ci])
+        loc_child[dst] += oct_v[oc_i][int(active_child_parent[ci])]

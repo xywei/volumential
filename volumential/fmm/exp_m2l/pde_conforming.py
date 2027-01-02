@@ -21,7 +21,6 @@ class ExpM2LPDEConformingEngine(TaylorM2LPDEConformingEngine):
 
     @staticmethod
     def _engine_name() -> str:
-        """Return display name for PDE-conforming setup logs."""
         return "ExpM2LPDEConformingEngine"
 
     @staticmethod
@@ -35,7 +34,7 @@ class ExpM2LPDEConformingEngine(TaylorM2LPDEConformingEngine):
         if not getattr(wrangler, "near_field_table", None):
             return False, "no near_field_table supplied"
 
-        def _exp_filter(pk: _ParsedPDEKernel) -> str | None:
+        def _filt(pk: _ParsedPDEKernel) -> str | None:
             if pk.pde_kind not in ("laplace", "yukawa"):
                 return f"unsupported pde_kind={pk.pde_kind!r}"
             if pk.tgt_deriv_order != 0 or pk.src_deriv_order != 0:
@@ -45,24 +44,23 @@ class ExpM2LPDEConformingEngine(TaylorM2LPDEConformingEngine):
             return None
 
         counts = np.asarray(to_host(wrangler.queue, tree.box_target_counts_nonchild))
-        box_levs = np.asarray(to_host(wrangler.queue, tree.box_levels))
         ok, reason, _ = BasePDEConformingEngine._check_common_compatibility(
             wrangler, device_tree=tree, root_extent=float(tree.root_extent), dim=3,
-            counts=counts, box_levels=box_levs, target_filter=_exp_filter,
+            counts=counts,
+            box_levels=np.asarray(to_host(wrangler.queue, tree.box_levels)),
+            target_filter=_filt,
         )
         return ok, reason
 
     def _eval_far_basis_and_parities(
-        self, lv: int, pts_c_unit: np.ndarray, dim: int
+        self, lv: int, pts_c_unit: np.ndarray, _dim: int
     ) -> tuple[np.ndarray, list[int]]:
-        """Evaluate 3D real regular solid harmonics and octant parities at *lv*."""
-        del dim
         w: Any = self.wrangler
-        p_ord, b_l = int(w.order), float(w.tree.root_extent) * (0.5**lv)
-        gamma_l = 0.0 if self.is_homogeneous else float(w.kappa) * b_l
+        p, b_l = int(w.order), float(w.tree.root_extent) * (0.5**lv)
+        g = 0.0 if self.is_homogeneous else float(w.kappa) * b_l
         return (
             _h.eval_regular_solid_harmonics(
-                p_ord, pts_c_unit[0], pts_c_unit[1], pts_c_unit[2], kappa_b=gamma_l
+                p, pts_c_unit[0], pts_c_unit[1], pts_c_unit[2], kappa_b=g
             ),
-            _h._sh_mode_parities(p_ord).tolist(),
+            _h._sh_mode_parities(p).tolist(),
         )

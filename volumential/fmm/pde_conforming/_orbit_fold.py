@@ -50,16 +50,15 @@ def _permuted_codes(
     src_par: np.ndarray, src_perm: np.ndarray,
     tgt_par: np.ndarray, tgt_perm: np.ndarray | None,
 ) -> list[tuple[int, float]]:
-    """Return image ``(code, sign)`` in the permuted frame per reflection."""
     c = np.arange(8)[:, None]
-    s_o = _l1f.parity_sign(c, src_par[None, :])
-    s_n = _l1f.parity_sign(c, src_par[src_perm][None, :])
+    s_o = _l1f.parity_sign(c, src_par[None])
+    s_n = _l1f.parity_sign(c, src_par[src_perm][None])
     lk = (
         (np.arange(tgt_par.size),) * 2 if tgt_perm is None
         else np.nonzero(np.abs(tgt_perm) > 1e-10 * np.abs(tgt_perm).max())
     )
-    t_o = _l1f.parity_sign(c, tgt_par[lk[1]][None, :])
-    t_n = _l1f.parity_sign(c, tgt_par[lk[0]][None, :])
+    t_o = _l1f.parity_sign(c, tgt_par[lk[1]][None])
+    t_n = _l1f.parity_sign(c, tgt_par[lk[0]][None])
     out: list[tuple[int, float]] = []
     for b in range(8):
         found = next(

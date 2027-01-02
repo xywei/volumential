@@ -88,6 +88,7 @@ if TYPE_CHECKING:
     import pyopencl as cl
     import pyopencl.array
 
+_C = np.ascontiguousarray
 _RawKernelEntry = tuple[
     list[Any], Any, Callable[[int, int], np.ndarray],
     Any, List1CanonicalCSRPlan, bool,
@@ -98,8 +99,11 @@ _SUMPY_HINT = (
 )
 
 
+def _up(q: Any, cla: Any, arr: Any, dt: Any = None) -> Any:
+    return cla.to_device(q, _C(arr) if dt is None else _C(arr, dtype=dt))
+
+
 def _require_sumpy_local() -> Any:
-    """Lazily import ``sumpy.expansion.local`` for PDE-conforming Taylor bases."""
     try:
         import sumpy.expansion.local as sel
     except ImportError as exc:
@@ -110,7 +114,6 @@ def _require_sumpy_local() -> Any:
 
 
 def _require_sumpy_e2p() -> Any:
-    """Lazily import ``sumpy.e2p.E2PFromSingleBox`` for Sumpy E2P probing."""
     try:
         from sumpy.e2p import E2PFromSingleBox
     except ImportError as exc:
@@ -123,7 +126,6 @@ def _require_sumpy_e2p() -> Any:
 def _resolve_kernel_scaling(
     wrangler: Any, queue: cl.CommandQueue, out_knl: Any, tables: list[Any]
 ) -> tuple[Any, Any, Any]:
-    """Return ``(payload, policy, scaling_info)`` for *out_knl* and *tables*."""
     from volumential.kernels.symmetry import (
         get_kernel_scaling_policy,
         scaling_power_and_log_flag,
@@ -131,12 +133,11 @@ def _resolve_kernel_scaling(
 
     payload, _ = _nearfield_payload_for_kernel(wrangler, queue, out_knl, tables)
     n_tbl = int(payload["table_data_shapes"]["n_tables"])
-    policy = get_kernel_scaling_policy(
-        out_knl, n_tbl, wrangler.list1_extra_kwargs, box_name="sbox"
-    )
     return (
         payload,
-        policy,
+        get_kernel_scaling_policy(
+            out_knl, n_tbl, wrangler.list1_extra_kwargs, box_name="sbox"
+        ),
         scaling_power_and_log_flag(out_knl, n_tbl, wrangler.list1_extra_kwargs),
     )
 
@@ -147,28 +148,22 @@ def _check_common_compatibility_impl(
     target_filter: Callable[[_ParsedPDEKernel], str | None] | None = None,
     check_custom_table_extent: bool = False,
 ) -> tuple[bool, str, list[_ParsedPDEKernel]]:
-    """Run compatibility checks shared by Sumpy and FMMLib engines."""
     q = int(wrangler.quad_order)
     for bad, msg in (
         (dim not in (2, 3), f"dim={dim} not in (2, 3)"),
         (q < 2, f"quad_order={q} < 2"),
-        (
-            int(getattr(wrangler, "potential_kind", 1)) != 1,
-            f"potential_kind={wrangler.potential_kind} != 1",
-        ),
+        (int(getattr(wrangler, "potential_kind", 1)) != 1,
+         f"potential_kind={wrangler.potential_kind} != 1"),
         (bool(wrangler.source_extra_kwargs), "extra source kwargs present"),
-        (
-            not getattr(device_tree, "sources_are_targets", False),
-            "tree.sources_are_targets is False",
-        ),
+        (not getattr(device_tree, "sources_are_targets", False),
+         "tree.sources_are_targets is False"),
         (not wrangler.tree_indep.target_kernels, "empty target_kernels"),
     ):
         if bad:
             return False, msg, []
 
     target_kernels = wrangler.tree_indep.target_kernels
-    kkw = wrangler.kernel_extra_kwargs or {}
-    parsed_tgts: list[_ParsedPDEKernel] = []
+    kkw, parsed_tgts = wrangler.kernel_extra_kwargs or {}, []
     for knl in target_kernels:
         pk = _parse_pde_kernel(knl, kkw)
         if pk is None or pk.dim != dim:
@@ -197,8 +192,7 @@ def _check_common_compatibility_impl(
             return (
                 False,
                 f"|sigma|*b_max^2={abs(ref0.sigma) * b_max**2:.2f} exceeds "
-                "particular-solver convergence radius",
-                [],
+                "particular-solver convergence radius", [],
             )
 
     for pk, out_knl in zip(parsed_tgts, target_kernels, strict=True):
@@ -219,17 +213,14 @@ def _check_common_compatibility_impl(
         )
         if s_info is None:
             return (
-                False,
-                f"unsupported custom List 1 scaling policy for {out_knl!r}",
-                [],
+                False, f"unsupported custom List 1 scaling policy for {out_knl!r}", []
             )
         exp_pow = pk.base_power - pk.total_deriv_order
         if policy.mode == "canonical_single_table" and s_info[0] != exp_pow:
             return (
                 False,
                 f"List 1 scaling power {s_info[0]} does not match "
-                f"expected {exp_pow} for {out_knl!r}",
-                [],
+                f"expected {exp_pow} for {out_knl!r}", [],
             )
         if (
             check_custom_table_extent
@@ -243,8 +234,7 @@ def _check_common_compatibility_impl(
                     return (
                         False,
                         f"List 1 {policy.mode} table extent {tbl_ext} does not "
-                        f"match active leaf box extent {b_lv} on level {lv}",
-                        [],
+                        f"match active leaf box extent {b_lv} on level {lv}", [],
                     )
     return True, "ok", parsed_tgts
 
@@ -253,7 +243,6 @@ def _check_node_projection_impl(
     self: Any, V_H: np.ndarray, P_H: np.ndarray, deg_H: int, *,
     n_basis_cols: int | None = None,
 ) -> None:
-    """Record rank and Lebesgue constant of ``V_H P_H``; reject unstable ones."""
     lam = _node_projection_lebesgue(V_H, P_H)
     rank = int(round(float(np.real(np.trace(V_H @ P_H)))))
     self.node_lebesgue = max(float(getattr(self, "node_lebesgue", 0.0)), lam)
@@ -264,13 +253,11 @@ def _check_node_projection_impl(
     if not lam <= max_leb:
         raise _PDEConformingFallbackError(
             f"nodal projection onto H_{deg_H} has Lebesgue constant "
-            f"{lam:.3g} > {max_leb:g} "
-            f"(rank {rank} of {n_cols} on {V_H.shape[0]} nodes)"
+            f"{lam:.3g} > {max_leb:g} (rank {rank} of {n_cols} on {V_H.shape[0]} nodes)"
         )
 
 
 def _default_req_tol(cfg: Any, q: int) -> float:
-    """Return requested precision tolerance for *cfg* and *q*."""
     if cfg.precision_tol is not None:
         return float(cfg.precision_tol)
     return 1e-3 if cfg.precision in ("fp16", "fp16_mixed") else (
@@ -282,17 +269,12 @@ def _resolve_precision_state_impl(
     self: Any, dtype: np.dtype[Any], q: int, queue: cl.CommandQueue, *,
     root_extent: float | None = None, min_level: int = 0, max_level: int = 0,
 ) -> None:
-    """Resolve per-stage dtypes and populate ``precision_report``."""
     cfg, pol, w_dt = self.config, self._precision_policy, np.dtype(dtype)
-    is_cplx = w_dt.kind == "c"
-    req_tol = _default_req_tol(cfg, q)
-    dim_w = int(
-        getattr(
-            getattr(self.wrangler, "geometry", None),
-            "dim",
-            getattr(getattr(self.wrangler, "tree", None), "dimensions", 3),
-        )
-    )
+    is_cplx, req_tol = w_dt.kind == "c", _default_req_tol(cfg, q)
+    dim_w = int(getattr(
+        getattr(self.wrangler, "geometry", None), "dim",
+        getattr(getattr(self.wrangler, "tree", None), "dimensions", 3),
+    ))
     is_fp16_mode = cfg.precision in ("fp16", "fp16_mixed")
     eff_tol: float | None = (
         auto_precision_tol_for_quad_order(
@@ -355,14 +337,13 @@ def _resolve_precision_state_impl(
         "fp16": 0.5 if is_cplx else 0.25, "mixed": 0.85,
     }
     out_acc = (
-        work_dt.name
-        if (resolved in ("fp32", "fp16") and cfg.return_work_dtype) else w_dt.name
+        work_dt.name if (resolved in ("fp32", "fp16") and cfg.return_work_dtype)
+        else w_dt.name
     )
     stor_dt = (
-        np.dtype(np.float64) if resolved == "fp64"
-        else (
-            np.dtype(np.float32)
-            if (resolved == "fp16" and not use_fp16) else rep.storage_dtype
+        np.dtype(np.float64) if resolved == "fp64" else (
+            np.dtype(np.float32) if (resolved == "fp16" and not use_fp16)
+            else rep.storage_dtype
         )
     )
     self.precision_report = PrecisionReport(
@@ -399,7 +380,6 @@ def _build_per_kernel_raw_plans_impl(
     trav_nlists_host: np.ndarray, nlists_dev: pyopencl.array.Array,
     engine_name: str,
 ) -> list[_RawKernelEntry]:
-    """Validate tables and construct canonical List 1 CSR plans per target."""
     from volumential.kernels.symmetry import (
         CASE_ENCODING_BIAS_DEFAULT,
         check_single_table_source_levels,
@@ -455,7 +435,6 @@ def _fold_and_pack_octant_impl(
     self: Any, mat: np.ndarray, col_parities: list[int], dtype: np.dtype[Any], *,
     oct_meta: _OctantButterflyMeta | None = None, verify_tol: float = 1e-11,
 ) -> _ParitySparseMatrixDev:
-    """Fold *mat* into positive-octant parity sectors and pack to device."""
     om = self._oct_meta if oct_meta is None else oct_meta
     m_oct = _fold_modal_to_octant_matrix(
         mat, col_parities, om, verify_tol=verify_tol
@@ -471,7 +450,6 @@ def _probe_sumpy_e2p_basis_impl(
     col_indices: list[int] | None = None, probe_dtype: Any,
     out_dtype: np.dtype[Any],
 ) -> np.ndarray:
-    """Evaluate or probe Sumpy ``E2PFromSingleBox`` on a box of extent *b_ext*."""
     e2p_cls = _require_sumpy_e2p()
     pts_sc, kkw = b_ext * pts_c_unit, self.wrangler.kernel_extra_kwargs or {}
     loc_base = loc_exp.with_kernel(out_knl.get_base_kernel())
@@ -488,23 +466,16 @@ def _probe_sumpy_e2p_basis_impl(
     eye[np.arange(n_cols), cols] = 1.0
     tgt = np.tile(pts_sc, (1, n_cols))
     starts = _compact_index_array(np.arange(n_cols + 1, dtype=np.int64) * int(n_q))
-    pot_d = _unwrap_single(
-        e2p_cls(loc_base, [out_knl])(
-            actx,
-            centers=actx.from_numpy(np.zeros((dim, n_cols), dtype=np.float64)),
-            targets=obj_array_1d([
-                actx.from_numpy(np.ascontiguousarray(tgt[a])) for a in range(dim)
-            ]),
-            target_boxes=actx.from_numpy(np.arange(n_cols, dtype=np.int32)),
-            box_target_starts=actx.from_numpy(starts),
-            box_target_counts_nonchild=actx.from_numpy(
-                np.full(n_cols, n_q, dtype=np.int32)
-            ),
-            src_expansions=actx.from_numpy(eye),
-            rscale=float(rscale), src_base_ibox=0, **kkw,
-        )
-    )
-    return np.ascontiguousarray(actx.to_numpy(pot_d).reshape(n_cols, n_q).T)
+    pot_d = _unwrap_single(e2p_cls(loc_base, [out_knl])(
+        actx, centers=actx.from_numpy(np.zeros((dim, n_cols), np.float64)),
+        targets=obj_array_1d([actx.from_numpy(_C(tgt[a])) for a in range(dim)]),
+        target_boxes=actx.from_numpy(np.arange(n_cols, dtype=np.int32)),
+        box_target_starts=actx.from_numpy(starts),
+        box_target_counts_nonchild=actx.from_numpy(np.full(n_cols, n_q, np.int32)),
+        src_expansions=actx.from_numpy(eye), rscale=float(rscale),
+        src_base_ibox=0, **kkw,
+    ))
+    return _C(actx.to_numpy(pot_d).reshape(n_cols, n_q).T)
 
 
 def _compact_unique_case_keys(
@@ -512,31 +483,27 @@ def _compact_unique_case_keys(
     csr_starts_h: np.ndarray, n_orbits: int, is_homogeneous: bool,
     tbox_levels: np.ndarray, active_tgt_levels: list[int],
 ) -> tuple[list[tuple[int, int, int]], np.ndarray]:
-    """Compress ``(tlev, tgt_lv, case_id)`` tuples across all List 1 pairs."""
     if plan.n_pairs <= 0:
-        return [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)], (
-            np.zeros(0, dtype=np.int32)
+        return (
+            [(0, active_tgt_levels[0] if active_tgt_levels else 0, 0)],
+            np.zeros(0, dtype=np.int32),
         )
     p_tl = (pair_mat_h[: plan.n_pairs] // n_orbits).astype(np.int64, copy=False)
     p_c = pair_case_h[: plan.n_pairs].astype(np.int64, copy=False)
     p_lv = (
-        np.zeros(plan.n_pairs, dtype=np.int64)
-        if is_homogeneous
-        else np.repeat(tbox_levels, np.diff(csr_starts_h)).astype(
-            np.int64, copy=False
-        )
+        np.zeros(plan.n_pairs, np.int64) if is_homogeneous
+        else np.repeat(tbox_levels, np.diff(csr_starts_h)).astype(np.int64, copy=False)
     )
     c_sp, lv_sp = max(int(p_c.max()) + 1, 1), max(int(p_lv.max()) + 1, 1)
     packed = (p_tl * lv_sp + p_lv) * c_sp + p_c
-    max_k = int(packed.max())
-    if max_k < 1_000_000:
+    if (max_k := int(packed.max())) < 1_000_000:
         uniq = np.flatnonzero(np.bincount(packed, minlength=max_k + 1) > 0)
         lut = np.empty(max_k + 1, dtype=np.int32)
         lut[uniq] = np.arange(uniq.size, dtype=np.int32)
-        pair_cid = np.ascontiguousarray(lut[packed], dtype=np.int32)
+        pair_cid = _C(lut[packed], dtype=np.int32)
     else:
         uniq, inv = np.unique(packed, return_inverse=True)
-        pair_cid = np.ascontiguousarray(inv, dtype=np.int32)
+        pair_cid = _C(inv, dtype=np.int32)
     u_rem = uniq // c_sp
     return (
         list(zip(
@@ -553,44 +520,38 @@ def _pack_list1_storage(
     t_cases_h: np.ndarray | None, dense_h: dict[int, np.ndarray],
     svd_h: dict[int, tuple[np.ndarray, np.ndarray]], use_fp16: bool, has_disp: bool,
 ) -> tuple[dict[str, Any], int, int, int, bool]:
-    """Pack projected List 1 cases into FP16, SVD, streamed, or resident form."""
     q, cfg, n_src, n_tgt = (
         self.wrangler.queue, self.config, self.n_src, self.n_tgt_H
     )
     case_b = n_src * n_tgt * int(self.dtype.itemsize)
     dense_b = n_comp * case_b
     svd_b = sum(int(u.nbytes + v.nbytes) for u, v in svd_h.values())
-    st_kw: dict[str, Any] = {
-        "T_cases_T_dev": None, "T_cases_T_host": None, "pair_cid_dev": None,
-        "pair_scale_dev": None, "gpu_plan": None, "cpu_plan": None,
-        "stream_plan": None, "svd_factors": None,
-        "T_cases_fp16_bits": None, "T_cases_fp16_scales": None,
-    }
+    st_kw: dict[str, Any] = dict.fromkeys((
+        "T_cases_T_dev", "T_cases_T_host", "pair_cid_dev", "pair_scale_dev",
+        "gpu_plan", "cpu_plan", "stream_plan", "svd_factors",
+        "T_cases_fp16_bits", "T_cases_fp16_scales",
+    ))
     dev_b = 0
 
     def _mk_stream(cpu_tile: int) -> PDEList1StreamPlan:
-        """Build a case-streamed List 1 plan with appropriate tile width."""
         tb = (
             _choose_gpu_stream_tile_b(
                 q, n_tgt, self.dtype, n_src=n_src,
                 gemm_threshold_bytes=cfg.list1_stream_gemm_threshold_bytes,
-            )
-            if tf_kind == "gpu" else cpu_tile
+            ) if tf_kind == "gpu" else cpu_tile
         )
         return build_pde_list1_stream_plan(
             q, csr_starts_h, pair_sbox_h, pair_cid, pair_sc, tile_b=tb
         )
 
     def _pack_svd(dkeys: frozenset[int], use_str: bool, eff_b: int) -> int:
-        """Populate ``st_kw['svd_factors']`` and return device bytes used."""
-        ranks = {c: int(uv[0].shape[1]) for c, uv in svd_h.items()}
         f_dev = None if use_str else {
-            c: (cla.to_device(q, u), cla.to_device(q, v))
-            for c, (u, v) in svd_h.items()
+            c: (cla.to_device(q, u), cla.to_device(q, v)) for c, (u, v) in svd_h.items()
         }
         st_kw["svd_factors"] = PDEList1SVDFactors(
-            ranks=ranks, factors_host=svd_h if use_str else None,
-            factors_dev=f_dev, dense_case_ids=dkeys, n_src=n_src, n_tgt=n_tgt,
+            ranks={c: int(uv[0].shape[1]) for c, uv in svd_h.items()},
+            factors_host=svd_h if use_str else None, factors_dev=f_dev,
+            dense_case_ids=dkeys, n_src=n_src, n_tgt=n_tgt,
             total_dense_bytes=dense_b, total_effective_bytes=eff_b,
         )
         if not use_str:
@@ -605,23 +566,20 @@ def _pack_list1_storage(
         )
         bits_h, sc_h, fp16_b = {}, {}, 0
         for cid, arr in dmap.items():
-            f16_t, sc_c = per_box_rescale(np.ascontiguousarray(arr.T, np.float32))
-            bu = np.ascontiguousarray(f16_t.T.view(np.uint16))
+            f16_t, sc_c = per_box_rescale(_C(arr.T, np.float32))
+            bu = _C(f16_t.T.view(np.uint16))
             bits_h[cid], sc_h[cid] = bu, sc_c
             fp16_b += int(bu.nbytes + sc_c.nbytes)
         tbl_b = fp16_b + svd_b
         use_str = tbl_b > int(cfg.list1_stream_threshold_bytes)
         st_kw["stream_plan"] = _mk_stream(4)
-        if use_str:
-            st_kw["T_cases_fp16_bits"], st_kw["T_cases_fp16_scales"] = bits_h, sc_h
-        else:
-            st_kw["T_cases_fp16_bits"] = {
-                c: cla.to_device(q, b) for c, b in bits_h.items()
-            }
-            st_kw["T_cases_fp16_scales"] = {
-                c: cla.to_device(q, s) for c, s in sc_h.items()
-            }
-            dev_b += fp16_b
+        st_kw["T_cases_fp16_bits"] = (
+            bits_h if use_str else {c: cla.to_device(q, b) for c, b in bits_h.items()}
+        )
+        st_kw["T_cases_fp16_scales"] = (
+            sc_h if use_str else {c: cla.to_device(q, s) for c, s in sc_h.items()}
+        )
+        dev_b += 0 if use_str else fp16_b
         if svd_h:
             dev_b += _pack_svd(frozenset(dmap), use_str, tbl_b)
         dense_h.clear()
@@ -643,8 +601,7 @@ def _pack_list1_storage(
             }
             dev_b += len(dense_h) * case_b
             dense_h.clear()
-        dev_b += _pack_svd(dkeys, use_str, tbl_b)
-        return st_kw, tbl_b, dense_b, dev_b, has_disp
+        return st_kw, tbl_b, dense_b, dev_b + _pack_svd(dkeys, use_str, tbl_b), has_disp
 
     assert t_cases_h is not None
     if use_str:
@@ -674,7 +631,6 @@ def _build_target_kernel_state_impl(
     self: Any, pk: _ParsedPDEKernel, raw_entry: _RawKernelEntry,
     ctx: dict[str, Any],
 ) -> tuple[_TargetKernelState, int, int, int]:
-    """Build compressed List 1 and ``S_up`` state for a single target kernel."""
     cl, cla = _require_pyopencl()
     q, cfg = self.wrangler.queue, self.config
     dim, n_q, n_src, n_tgt = self.dim, self.n_q, self.n_src, self.n_tgt_H
@@ -691,15 +647,12 @@ def _build_target_kernel_state_impl(
         s_up_u = self._fold_and_pack_octant(
             ctx["S_up_u"][d_alpha][1], up_par, self.dtype, oct_meta=om
         )
-        tbox_up_sc = cla.to_device(
-            q, (inv_sc * d_sgn * (ctx["tbox_ext"] ** up_pow)).astype(self.dtype)
-        )
+        tbox_up_sc = _up(q, cla, inv_sc * d_sgn * (ctx["tbox_ext"] ** up_pow), self.dtype)
     else:
         for lv in ctx["act_tgt_levs"]:
             b_l = float(ctx["root_extent"]) * (0.5**lv)
             s_up_lev[lv] = self._fold_and_pack_octant(
-                (inv_sc * d_sgn * (b_l**up_pow))
-                * ctx["S_up_lev"][(lv, d_alpha)][1],
+                (inv_sc * d_sgn * (b_l**up_pow)) * ctx["S_up_lev"][(lv, d_alpha)][1],
                 up_par, self.dtype, oct_meta=om,
             )
 
@@ -731,17 +684,13 @@ def _build_target_kernel_state_impl(
             raise RuntimeError(
                 "Expected mode 0 of Sumpy LinearPDEConforming basis to be constant"
             )
-        int_v = (
-            inv_sc * (float(tbl0.source_box_extent) ** dim) / v0
-        ) * (ctx["w_c_unit"] @ ctx["V_src"])
-        disp_w = cla.to_device(q, np.ascontiguousarray(int_v, dtype=self.dtype))
-        disp_sf = cla.to_device(
-            q, plan.disp_source_factor_dev.get(queue=q).astype(self.dtype)
+        int_v = (inv_sc * (float(tbl0.source_box_extent) ** dim) / v0) * (
+            ctx["w_c_unit"] @ ctx["V_src"]
         )
+        disp_w = _up(q, cla, int_v, self.dtype)
+        disp_sf = _up(q, cla, plan.disp_source_factor_dev.get(queue=q), self.dtype)
 
-    psc = np.ascontiguousarray(
-        plan.pair_scale_dev.get(queue=q)[: plan.n_pairs].astype(self.dtype)
-    )
+    psc = _C(plan.pair_scale_dev.get(queue=q)[: plan.n_pairs], dtype=self.dtype)
     use_fp16 = getattr(self, "_use_fp16_table_storage", self._use_fp16_storage)
     base_kw: dict[str, Any] = {
         "parsed": pk, "n_comp_cases": n_comp,
@@ -775,8 +724,7 @@ def _build_target_kernel_state_impl(
             _choose_gpu_stream_tile_b(
                 q, n_tgt, self.dtype, n_src=n_src,
                 gemm_threshold_bytes=cfg.list1_stream_gemm_threshold_bytes,
-            )
-            if tf_kind == "gpu" else 4
+            ) if tf_kind == "gpu" else 4
         )
         oplan = build_pde_list1_orbit_plan(
             q, csr_h, sbox_h, pcid, psc, orb_tbl, tile_b=tb
@@ -792,10 +740,8 @@ def _build_target_kernel_state_impl(
         )
 
     use_gpu_gemm = (
-        tf_kind == "gpu"
-        and bool(int(q.device.type) & int(cl.device_type.GPU))
-        and int(getattr(q.device, "max_work_group_size", 0)) >= 512
-        and n_q >= 216
+        tf_kind == "gpu" and bool(int(q.device.type) & int(cl.device_type.GPU))
+        and int(getattr(q.device, "max_work_group_size", 0)) >= 512 and n_q >= 216
     )
     dense_h: dict[int, np.ndarray] = {}
     svd_h: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -830,10 +776,7 @@ def _build_target_kernel_state_impl(
         self, cla, tf_kind, n_comp, csr_h, sbox_h, pcid, psc, t_h,
         dense_h, svd_h, use_fp16, disp_w is not None,
     )
-    return (
-        _TargetKernelState(plan=mk_plan(keep), **st_kw, **base_kw),
-        tb_k, td_k, dev_b_k,
-    )
+    return _TargetKernelState(plan=mk_plan(keep), **st_kw, **base_kw), tb_k, td_k, dev_b_k
 
 
 def _setup_common_impl(
@@ -848,7 +791,6 @@ def _setup_common_impl(
     ],
     engine_name: str,
 ) -> dict[str, Any]:
-    """Build shared geometry, Chebyshev/bubble bases, ``H_{deg_H}``, and List 1."""
     _, cla = _require_pyopencl()
     w, cfg, queue = self.wrangler, self.config, self.wrangler.queue
     q, n_q = int(w.quad_order), int(w.quad_order) ** dim
@@ -882,8 +824,8 @@ def _setup_common_impl(
     tbl0_ref, plan0 = per_knl_raw[0][0][0], per_knl_raw[0][4]
     xi_1d, w_1d, _, c_gl_1d = _build_1d_gl_to_cheb(q)
     pts_tbl = (
-        np.asarray(tbl0_ref.q_points, dtype=np.float64).T
-        / float(tbl0_ref.source_box_extent) - 0.5
+        np.asarray(tbl0_ref.q_points, np.float64).T / float(tbl0_ref.source_box_extent)
+        - 0.5
     )
     strides = np.array([q ** (dim - 1 - a) for a in range(dim)], dtype=np.int64)
     tbl_to_c = sum(
@@ -899,7 +841,8 @@ def _setup_common_impl(
 
     bg_src = (
         plan0.box_gather_idx_i32_dev
-        if plan0.box_gather_idx_i32_dev is not None else plan0.box_gather_idx_dev
+        if plan0.box_gather_idx_i32_dev is not None
+        else plan0.box_gather_idx_dev
     )
     tg_src = (
         plan0.target_gather_idx_i32_dev
@@ -916,8 +859,7 @@ def _setup_common_impl(
         w_c_unit = np.multiply.outer(w_c_unit, w_1d)
     w_c_unit = w_c_unit.ravel()
 
-    n_boxes = int(box_levels_host.size)
-    full_bids = np.flatnonzero(act_mask)
+    n_boxes, full_bids = int(box_levels_host.size), np.flatnonzero(act_mask)
     box_to_act = _match_starts_to_compact(
         box_gidx_c, box_starts_src_host, full_bids, n_boxes
     )
@@ -926,8 +868,7 @@ def _setup_common_impl(
     )
     tbox_levs = np.empty(plan0.n_tboxes, dtype=np.int32)
     tbox_act = np.empty(plan0.n_tboxes, dtype=np.int32)
-    tgt_bids = np.flatnonzero(box_to_tgt >= 0)
-    if tgt_bids.size:
+    if (tgt_bids := np.flatnonzero(box_to_tgt >= 0)).size:
         tp = box_to_tgt[tgt_bids]
         tbox_levs[tp] = box_levels_host[tgt_bids].astype(np.int32, copy=False)
         tbox_act[tp] = box_to_act[tgt_bids]
@@ -941,33 +882,25 @@ def _setup_common_impl(
     act_tgt_levs = (
         np.unique(tbox_levs).astype(int).tolist() if tbox_levs.size else []
     )
-
     tgt_pos_lev, tgt_act_lev, tgt_gidx_lev = {}, {}, {}
     if not is_homo:
         for lv in act_tgt_levs:
             pl = np.flatnonzero(tbox_levs == lv).astype(np.int32)
-            tgt_pos_lev[lv] = cla.to_device(queue, np.ascontiguousarray(pl))
-            tgt_act_lev[lv] = cla.to_device(
-                queue, np.ascontiguousarray(tbox_act[pl], np.int32)
-            )
-            tgt_gidx_lev[lv] = cla.to_device(
-                queue, _compact_index_array(tgt_gidx_c[pl])
-            )
+            tgt_pos_lev[lv] = _up(queue, cla, pl)
+            tgt_act_lev[lv] = _up(queue, cla, tbox_act[pl], np.int32)
+            tgt_gidx_lev[lv] = _up(queue, cla, _compact_index_array(tgt_gidx_c[pl]))
 
     om = self._oct_meta = _build_octant_butterfly_meta(queue, dim, q, self.dtype)
     modes_src = select_chebyshev_mode_indices(dim, q, cfg.source_truncation)
     mode_flat = np.array(
-        [sum(m[a] * int(strides[a]) for a in range(dim)) for m in modes_src],
-        dtype=np.int32,
+        [sum(m[a] * int(strides[a]) for a in range(dim)) for m in modes_src], np.int32
     )
-    n_src_raw = len(modes_src)
-    src_raw_par = [_mode_parity(m) for m in modes_src]
+    n_src_raw, src_raw_par = len(modes_src), [_mode_parity(m) for m in modes_src]
     all_alphas = list(dict.fromkeys([pk.total_deriv_alpha for pk in parsed_tgts]))
     pde_kw = {
         "deriv_alphas": all_alphas, "pde_kind": ref0.pde_kind,
         "tensor_comps": ref0.tensor_comps, "mu": ref0.mu, "nu": ref0.nu,
     }
-
     use_strip = bool(cfg.strip_muted) and (is_homo or len(act_src_levs) <= 1)
     if use_strip:
         s_sig = (
@@ -984,20 +917,16 @@ def _setup_common_impl(
     n_src = R_act.shape[1]
 
     v_ax = [chebvander(2.0 * pts_c_unit[a], q - 1) for a in range(dim)]
-    V_src = np.ascontiguousarray(
-        np.column_stack([
-            np.prod([v_ax[a][:, m[a]] for a in range(dim)], axis=0)
-            for m in modes_src
-        ]) @ R_act
-    )
+    V_src = _C(np.column_stack([
+        np.prod([v_ax[a][:, m[a]] for a in range(dim)], axis=0) for m in modes_src
+    ]) @ R_act)
     is_pure = bool(
         np.all(np.sum(np.abs(R_act) > 1e-14, axis=0) == 1)
         and np.allclose(R_act[np.abs(R_act) > 1e-14], 1.0)
     )
     modes_src_act = (
         [modes_src[int(np.flatnonzero(np.abs(R_act[:, c]) > 1e-14)[0])]
-         for c in range(n_src)]
-        if is_pure else None
+         for c in range(n_src)] if is_pure else None
     )
 
     use_orb = False
@@ -1007,8 +936,7 @@ def _setup_common_impl(
         elif dim == 3 and int(cfg.list1_stream_threshold_bytes) >= 1024:
             use_orb = max(
                 (int(np.unique(rp.pair_case_dev.get(queue=queue)[: rp.n_pairs]).size)
-                 for _, _, _, _, rp, _ in per_knl_raw if rp.n_pairs > 0),
-                default=0,
+                 for _, _, _, _, rp, _ in per_knl_raw if rp.n_pairs > 0), default=0,
             ) > 27
     self.uses_folded_list1 = _get_wants_orbit_fold()(
         cfg, dim=dim, quad_order=q, dtype=self.dtype,
@@ -1020,11 +948,7 @@ def _setup_common_impl(
     can_rec = dim == 3 and ref0.pde_order == 2 and (
         ref0.pde_kind == "laplace"
         or (ref0.pde_kind == "yukawa" and is_rsig and float(np.real(sigma)) >= 0.0)
-        or (
-            ref0.pde_kind == "helmholtz"
-            and is_rsig
-            and float(np.real(sigma)) <= 0.0
-        )
+        or (ref0.pde_kind == "helmholtz" and is_rsig and float(np.real(sigma)) <= 0.0)
     )
     eff_pde = ref0.pde_kind if can_rec else None
     deg_H = (
@@ -1060,7 +984,6 @@ def _setup_common_impl(
         )
 
     def _probe_vh(lv: int | None) -> np.ndarray:
-        """Probe raw conforming target basis at level *lv* (or unit box)."""
         b_l = None if lv is None else float(root_extent) * (0.5**lv)
         if use_rec:
             return _eval_3d_recurrence_target_basis(
@@ -1080,7 +1003,6 @@ def _setup_common_impl(
         lv: int | None, vm: np.ndarray, pm: np.ndarray, par: list[int],
         qs: np.ndarray, ps: np.ndarray, m_h2q: Any = None, perms: Any = None,
     ) -> None:
-        """Fold, pack, and record target basis and local ``S_up`` for *lv*."""
         nonlocal V_H_u, P_H_u, V_oct_u, S_up_u, perm_u, m_h2q_u
         vo = self._fold_and_pack_octant(vm, par, self.dtype, oct_meta=om)
         sh = 0.0 if lv is None else ((float(root_extent) * (0.5**lv)) ** 2) * sigma
@@ -1089,13 +1011,10 @@ def _setup_common_impl(
         )
         sp = {
             da: (
-                np.ascontiguousarray(so @ R_act),
+                _C(so @ R_act),
                 _whole_density_particular_operator(
                     so, R_act, P_act, U_mut[da], P_mut, qs, ps
-                )
-                if use_wd else np.ascontiguousarray(
-                    (so @ R_act) @ P_act + U_mut[da] @ P_mut
-                ),
+                ) if use_wd else _C((so @ R_act) @ P_act + U_mut[da] @ P_mut),
             )
             for da, so in up_m.items()
         }
@@ -1117,8 +1036,7 @@ def _setup_common_impl(
         bd_map = {
             lv: build_bd_equivariant_target_basis(
                 _probe_vh(lv), w_c_unit, q, dim, h_par
-            )
-            for lv in lv_keys
+            ) for lv in lv_keys
         }
         if len({(b.n_orth, b.q_par) for b in bd_map.values()}) <= 1 and bd_map:
             rep = next(iter(bd_map.values()))
@@ -1150,8 +1068,7 @@ def _setup_common_impl(
             lev_e[lv] = (vm, pm, qo, po, qp)
         need_o = any(
             float(np.max(np.abs(vm))) * float(np.max(np.abs(pm))) > 1e3
-            or qo.shape[1] < n_tgt_H
-            for vm, pm, qo, _, _ in lev_e.values()
+            or qo.shape[1] < n_tgt_H for vm, pm, qo, _, _ in lev_e.values()
         )
         sigs = {(int(qo.shape[1]), tuple(qp)) for _, _, qo, _, qp in lev_e.values()}
         use_o = need_o and len(sigs) <= 1 and bool(lev_e)
@@ -1160,9 +1077,7 @@ def _setup_common_impl(
             tgt_par = list(rp)
         for lv, (vm, pm, qo, po, _) in lev_e.items():
             if use_o:
-                _store_basis(
-                    lv, qo, po, tgt_par, qo, po, np.ascontiguousarray(po @ vm)
-                )
+                _store_basis(lv, qo, po, tgt_par, qo, po, _C(po @ vm))
             else:
                 _store_basis(lv, vm, pm, h_par, qo, po)
 
@@ -1172,8 +1087,7 @@ def _setup_common_impl(
         default=1.0,
     )
     if (
-        self._use_fp16_table_storage
-        or self._use_fp16_storage
+        self._use_fp16_table_storage or self._use_fp16_storage
         or self._use_fp16_complex_leaf
     ) and not fp16_compressed_table_safe(
         _default_req_tol(cfg, q), quad_order=q, dim=dim, pde_conforming=True,
@@ -1185,34 +1099,26 @@ def _setup_common_impl(
         self.precision_report = replace(
             rc, storage_dtype=self.dtype,
             stage_dtypes={**rc.stage_dtypes, "storage": self.dtype.name},
-            fallback_reason=(
-                rc.fallback_reason or "high_order_fp16_table_promoted_fp32"
-            ),
+            fallback_reason=rc.fallback_reason or "high_order_fp16_table_promoted_fp32",
         )
 
-    sw_tbl = np.ascontiguousarray(np.sqrt(w_c_unit[tbl_to_c]), dtype=np.float64)
+    sw_tbl = _C(np.sqrt(w_c_unit[tbl_to_c]), np.float64)
     tf_kind = resolve_transform_kind(queue, cfg.transform)[0]
     eff_svd = resolve_orbit_svd_tol(
         cfg.orbit_svd_tol, precision_mode=self.precision_mode,
         precision_tol=cfg.precision_tol, list1_svd_tol=cfg.list1_svd_tol,
         dim=dim, quad_order=q, device_kind=tf_kind, orbit_resident=use_orb,
     )
-    if (
-        eff_svd is not None
-        and cfg.orbit_svd_tol == "auto"
-        and use_orb
-        and vh_inf > 1.0
-    ):
+    if eff_svd is not None and cfg.orbit_svd_tol == "auto" and use_orb and vh_inf > 1.0:
         eff_svd = max(eff_svd / vh_inf, 1e-15)
     self.resolved_orbit_svd_tol = eff_svd
     use_svd = eff_svd is not None
     r_u = (
-        np.ascontiguousarray(np.linalg.qr(V_H_u, mode="r"))
+        _C(np.linalg.qr(V_H_u, mode="r"))
         if (use_svd and not use_orb and is_homo and V_H_u is not None) else None
     )
     r_lev = (
-        {lv: np.ascontiguousarray(np.linalg.qr(v, mode="r"))
-         for lv, v in V_H_lev.items()}
+        {lv: _C(np.linalg.qr(v, mode="r")) for lv, v in V_H_lev.items()}
         if (use_svd and not use_orb and not is_homo) else {}
     )
 
@@ -1258,8 +1164,7 @@ def _setup_common_impl(
         or (
             st.T_cases_fp16_bits is not None
             and any(isinstance(v, np.ndarray) for v in st.T_cases_fp16_bits.values())
-        )
-        for st in target_states
+        ) for st in target_states
     )
     self.uses_svd_list1 = any(
         (st.svd_factors is not None and bool(st.svd_factors.ranks))
@@ -1283,9 +1188,9 @@ def _setup_common_impl(
     self._target_states, self._parsed_tgts = target_states, parsed_tgts
     self._active_src_levels, self._active_tgt_levels = act_src_levs, act_tgt_levs
     self._box_to_active, self._box_to_tgt_pos = box_to_act, box_to_tgt
-    self._tbox_active_dev = cla.to_device(queue, tbox_act)
+    self._tbox_active_dev = _up(queue, cla, tbox_act)
     max_r = max(cp0.n_tboxes, cp0.n_active_boxes, 1)
-    self._box_range_dev = cla.to_device(queue, np.arange(max_r, dtype=np.int32))
+    self._box_range_dev = _up(queue, cla, np.arange(max_r, dtype=np.int32))
     self._box_range_slices = {
         cp0.n_tboxes: self._box_range_dev[: cp0.n_tboxes],
         cp0.n_active_boxes: self._box_range_dev[: cp0.n_active_boxes],
@@ -1294,47 +1199,35 @@ def _setup_common_impl(
     self._tgt_act_by_lev_dev = tgt_act_lev
     self._tgt_gidx_by_lev_dev = tgt_gidx_lev
     self._tgt_gidx_c_host = _compact_index_array(tgt_gidx_c)
-    self._box_gidx_c_dev = cla.to_device(queue, box_gidx_c)
+    self._box_gidx_c_dev = _up(queue, cla, box_gidx_c)
     self._tgt_gidx_c_dev = (
-        self._box_gidx_c_dev
-        if np.array_equal(tgt_gidx_c, box_gidx_c)
-        else cla.to_device(queue, tgt_gidx_c)
+        self._box_gidx_c_dev if np.array_equal(tgt_gidx_c, box_gidx_c)
+        else _up(queue, cla, tgt_gidx_c)
     )
-    c1d_h = np.ascontiguousarray(c_gl_1d, dtype=self.dtype)
-    c1d_wh = np.ascontiguousarray(c_gl_1d / w_1d[None, :], dtype=self.dtype)
+    c1d_h, c1d_wh = _C(c_gl_1d, self.dtype), _C(c_gl_1d / w_1d[None, :], self.dtype)
     self._c1d_dev = (
-        attach_transposed_2d_cache(
-            queue, cla.to_device(queue, c1d_h), host_mat=c1d_h
-        ),
+        attach_transposed_2d_cache(queue, _up(queue, cla, c1d_h), host_mat=c1d_h),
     ) * dim
     self._c1d_weighted_dev = (
-        attach_transposed_2d_cache(
-            queue, cla.to_device(queue, c1d_wh), host_mat=c1d_wh
-        ),
+        attach_transposed_2d_cache(queue, _up(queue, cla, c1d_wh), host_mat=c1d_wh),
     ) * dim
-    self._mode_flat_idx_dev = cla.to_device(queue, mode_flat)
+    self._mode_flat_idx_dev = _up(queue, cla, mode_flat)
     self._p_act_parity = (
-        _pack_parity_matrix(queue, np.ascontiguousarray(P_act, dtype=self.dtype))
+        _pack_parity_matrix(queue, _C(P_act, dtype=self.dtype))
         if use_strip and n_src < n_src_raw else None
     )
     self._V_H_oct_unit_dev, self._V_H_oct_by_lev_dev = V_oct_u, V_oct_lev
 
     act_inv = np.zeros(cp0.n_active_boxes, dtype=np.float64)
     if act_bids.size:
-        b_l_arr = float(root_extent) * (
-            0.5 ** box_levels_host[act_bids].astype(np.float64)
-        )
+        b_l_arr = float(root_extent) * (0.5 ** box_levels_host[act_bids].astype(float))
         act_inv[box_to_act[act_bids]] = 1.0 / (b_l_arr**dim)
-    self._act_inv_vol_f64_dev = cla.to_device(
-        queue, np.ascontiguousarray(act_inv, dtype=np.float64)
-    )
+    self._act_inv_vol_f64_dev = _up(queue, cla, act_inv, np.float64)
     self._act_inv_vol_dev = (
         self._act_inv_vol_f64_dev if self.dtype == np.float64
-        else cla.to_device(queue, np.ascontiguousarray(act_inv, dtype=self.dtype))
+        else _up(queue, cla, act_inv, self.dtype)
     )
-    self._inv_w_unit_f64_dev = cla.to_device(
-        queue, np.ascontiguousarray(1.0 / w_c_unit, dtype=np.float64)
-    )
+    self._inv_w_unit_f64_dev = _up(queue, cla, 1.0 / w_c_unit, np.float64)
     self._nsources = int(nsources)
     self._act_inv_vol_host, self._w_c_unit_host = act_inv, w_c_unit
     self._box_gidx_c_host, self._inv_w_tree_host_cache = box_gidx_c, None

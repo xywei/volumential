@@ -23,7 +23,6 @@ MAX_FUSED_BESSEL_ORDER = 64
 _SparseStencil = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 def _freeze(*arrs: np.ndarray) -> None:
-    """Mark all arrays read-only for safe LRU caching."""
     for arr in arrs:
         arr.setflags(write=False)
 
@@ -31,7 +30,6 @@ def _freeze(*arrs: np.ndarray) -> None:
 def _tables_3d_2d(
     order: int, normalization: SolidHarmonicNormalization = "orthonormal_ball"
 ) -> tuple[np.ndarray, ...]:
-    """Return 2D ``(p+1, p+1)`` recurrence tables for linear Loopty indexing."""
     p = int(order)
     a_nm, b_nm, w_nm, sec_c, sub_c = laplace_3d_recurrence_tables(p)
     a_t, b_t, w_t = (np.zeros((p + 1, p + 1)) for _ in range(3))
@@ -52,7 +50,6 @@ def _tables_3d_2d(
 
 @lru_cache(maxsize=128)
 def _bessel_3d_mode_weights(order: int, kind: str, alpha_key: float) -> np.ndarray:
-    """Return 2D ``(p+1, p+1)`` ``[m, n]`` orthonormal weights for 3D Bessel."""
     p, rn = int(order), _radial_l2_norms_bessel(3, int(order), kind, alpha_key)
     w_tab = np.zeros((p + 1, p + 1))
     for n in range(p + 1):
@@ -63,7 +60,6 @@ def _bessel_3d_mode_weights(order: int, kind: str, alpha_key: float) -> np.ndarr
 
 @lru_cache(maxsize=128)
 def _bessel_2d_mode_weights(order: int, kind: str, alpha_key: float) -> np.ndarray:
-    """Return 1D ``(p+1,)`` orthonormal weights for 2D Helmholtz/Yukawa."""
     w_1d = 1.0 / (math.sqrt(math.pi) * _radial_l2_norms_bessel(
         2, int(order), kind, alpha_key))
     w_1d[0] *= math.sqrt(0.5)
@@ -74,7 +70,6 @@ def _pack_2term_stencil(
     n_modes: int, rows: tuple[int, ...], cols: tuple[int, ...],
     vals: tuple[float, ...],
 ) -> _SparseStencil:
-    """Pack an exact ``<= 2`` nonzeros/row operator into four 1D arrays."""
     c0, c1 = np.zeros(n_modes, np.int32), np.zeros(n_modes, np.int32)
     v0, v1, used = np.zeros(n_modes), np.zeros(n_modes), np.zeros(n_modes, np.int8)
     for r_i, c_i, val in zip(rows, cols, vals, strict=True):
@@ -91,7 +86,6 @@ def _pack_2term_stencil(
 
 @lru_cache(maxsize=64)
 def _laplace_3d_orthonormal_diff_ops(order: int) -> tuple[_SparseStencil, ...]:
-    """Return exact :math:`O(p^2)` 2-term sparse differentiation stencils."""
     p = int(order)
     nm, w_nm = (p + 1) ** 2, laplace_3d_recurrence_tables(p)[2]
     fwd, adj = [], []
@@ -104,13 +98,11 @@ def _laplace_3d_orthonormal_diff_ops(order: int) -> tuple[_SparseStencil, ...]:
     return (*fwd, *adj)
 
 def _is_uniform_radius(rad_arr: np.ndarray) -> bool:
-    """Return ``True`` when all box radii agree within a relative ``1e-12`` tol."""
     return rad_arr.size <= 1 or bool(
         np.max(np.abs(rad_arr - float(rad_arr[0]))) <= 1e-12 * float(rad_arr[0]))
 
 @lru_cache(maxsize=128)
 def _idx_2d(order: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return 2D mode index tables ``(idx_c, idx_s)`` of length ``order + 1``."""
     p = int(order)
     ic, is_ = np.zeros(p + 1, np.int32), np.zeros(p + 1, np.int32)
     if p >= 1:
@@ -146,7 +138,6 @@ def _build_chunk_tiles(
     n_chunks_per_box: np.ndarray, box_chunk_offsets: np.ndarray,
     box_chunk_ids: np.ndarray, dtype: np.dtype[Any], *, max_tile: int = 8,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Group each box's SIMD chunks into L1-resident tiles of up to ``max_tile``."""
     nb = int(n_chunks_per_box.shape[0])
     if int(box_chunk_ids.shape[0]) == 0:
         return (np.zeros(nb + 1, np.int32), np.empty(0, np.int32),
@@ -220,7 +211,6 @@ def pack_csr_box_chunks(
 def _pack_point_values(
     chunks: ScatteredBoxChunks, values: np.ndarray, dtype: np.dtype[Any]
 ) -> np.ndarray:
-    """Pack per-point scalar values into ``(n_chunks, vec_w)`` zero-padded array."""
     va = np.asarray(values, dtype=dtype)
     if chunks.is_aligned and chunks.n_chunks > 0:
         return np.ascontiguousarray(va.reshape(chunks.n_chunks, chunks.vec_w), dtype)
@@ -232,7 +222,6 @@ def _pack_point_values(
 def _unpack_point_values(
     chunks: ScatteredBoxChunks, chunk_vals: np.ndarray
 ) -> np.ndarray:
-    """Unpack ``(n_chunks, vec_w)`` array back to ``(n_pts,)``."""
     return np.ascontiguousarray(
         chunk_vals.reshape(chunks.n_pts) if chunks.is_aligned
         else chunk_vals.reshape(-1)[chunks.point_to_chunk_slot])

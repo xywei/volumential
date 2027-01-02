@@ -36,7 +36,6 @@ def _run_l2l_general_host_impl(
     self: Any, hplan: LevelHierarchyPlan, loc_parent: np.ndarray,
     loc_child: np.ndarray,
 ) -> None:
-    """Apply exact per-orthant general L2L on host arrays."""
     _run_hier_general_host(self, hplan, loc_parent, loc_child, upward=False)
 
 
@@ -44,7 +43,6 @@ def _run_l2l_real_array_impl(
     self: Any, hplan: LevelHierarchyPlan, loc_parent: pyopencl.array.Array,
     loc_child: pyopencl.array.Array, wait_for: Sequence[cl.Event],
 ) -> cl.Event:
-    """Apply 8x octant WH (or general / RSR) L2L to one real array pair."""
     return _run_hier_real_array(
         self, hplan, loc_parent, loc_child, wait_for, upward=False
     )
@@ -54,7 +52,6 @@ def _refine_locals_impl(
     self: Any, level_start_target_or_target_parent_box_nrs: BoxIndexArray,
     target_or_target_parent_boxes: BoxIndexArray, local_exps: Any,
 ) -> StageResult:
-    """L2L: propagate parent local expansions downward via 8x WH butterfly."""
     _ = (level_start_target_or_target_parent_box_nrs, target_or_target_parent_boxes)
     return _run_hierarchy_pass(self, local_exps, upward=False)
 
@@ -63,7 +60,6 @@ def _eval_locals_impl(
     self: Any, level_start_target_box_nrs: BoxIndexArray,
     target_boxes: BoxIndexArray, local_exps: Any,
 ) -> StageResult:
-    """L2P: evaluate Cartesian Taylor local expansions at all target leaves."""
     return _run_leaf_stage(
         self, level_start_target_box_nrs, target_boxes, local_exps, is_p2m=False
     )
@@ -72,7 +68,6 @@ def _eval_locals_impl(
 def _scale_fmm_array(
     self: Any, val: Any, fac: float, *, div: bool = False
 ) -> Any:
-    """Rescale an FMM array or object array in float64/complex128."""
     if isinstance(val, np.ndarray) and val.dtype == object:
         return obj_array_1d([_scale_fmm_array(self, x, fac, div=div) for x in val])
     if isinstance(val, (list, tuple)):
@@ -96,7 +91,6 @@ def _solve_impl(
     list1_only: bool = False, exclude_list1: bool = False,
     check_finite: bool = False, canonical_src_weights: bool = False,
 ) -> FMMArray:
-    """Evaluate the volume potential via Wave-9c native traversal and M2L."""
     if src_func is None:
         src_func = src_weights
     gscale = 1.0
@@ -113,8 +107,7 @@ def _solve_impl(
         hin = _hlist(src_weights) + (
             [] if src_func is src_weights else _hlist(src_func)
         )
-        gscale = compute_linear_rescale_factor(hin)
-        if gscale != 1.0:
+        if (gscale := compute_linear_rescale_factor(hin)) != 1.0:
             same = src_func is src_weights
             src_weights = _scale_fmm_array(self, src_weights, gscale, div=True)
             src_func = (
@@ -155,7 +148,6 @@ def _solve_in_memory_impl(
     reorder_sources: bool, reorder_potentials: bool, exclude_list1: bool,
     check_finite: bool, canonical_src_weights: bool,
 ) -> FMMArray:
-    """Run the stages of :meth:`solve` in one pass."""
     from volumential.fmm import driver as _dr, native_driver as _nd
 
     ad, rec, ns = self.traversal, _dr.TimingRecorder(), int(self.tree.nsources)
@@ -212,8 +204,7 @@ def _solve_in_memory_impl(
         if self._use_native_c:
             l3 = self._ensure_nc_l3_inputs()
             mp_res, fut = (
-                self.eval_multipoles(*l3, mps) if l3 is not None
-                else (None, None)
+                self.eval_multipoles(*l3, mps) if l3 is not None else (None, None)
             )
             if l3 is None:
                 self._last_stage_zero = True
@@ -284,9 +275,9 @@ def _solve_in_memory_impl(
 def _validate_batch_inputs(
     eng: Any, sw_in: Any, sf_in: Any, rhs_axis: int
 ) -> tuple[np.ndarray, np.ndarray, bool, int, int]:
-    """Validate and convert ``solve_batch`` inputs to 2D host arrays."""
-    sw_h = np.asarray(to_host(eng.queue, sw_in))
-    sf_h = np.asarray(to_host(eng.queue, sf_in))
+    sw_h, sf_h = (
+        np.asarray(to_host(eng.queue, sw_in)), np.asarray(to_host(eng.queue, sf_in))
+    )
     if sw_h.ndim != 2 or sf_h.ndim != 2 or sw_h.shape != sf_h.shape:
         raise ValueError(
             "solve_batch expects 2D matching shapes, "
@@ -311,7 +302,6 @@ def _solve_one_batch_col(
     eng: Any, k: int, sw: np.ndarray, sf: np.ndarray, out: np.ndarray, *,
     tr: bool, totals: dict[str, float] | None, solve_kw: dict[str, Any],
 ) -> None:
-    """Evaluate a single column *k* of ``solve_batch`` and accumulate timings."""
     td: dict[str, Any] | None = {} if totals is not None else None
     res = eng.solve(
         np.ascontiguousarray(sw[:, k] if tr else sw[k]),
@@ -338,7 +328,6 @@ def _solve_batch_impl(
     reorder_potentials: bool = True, list1_only: bool = False,
     exclude_list1: bool = False, max_k_chunk: int | None = None,
 ) -> np.ndarray:
-    """Evaluate ``K`` simultaneous RHS densities reusing M2L & List-1 tables."""
     if self._use_native_c and not self.native_plan.out_of_core:
         from volumential.fmm.taylor_m2l._batch_native_c import (
             run_taylor_solve_batch_native_c,
@@ -358,8 +347,7 @@ def _solve_batch_impl(
     out = np.empty((n_pts, n_rhs) if tr else (n_rhs, n_pts), dtype=self.dtype)
     totals: dict[str, float] | None = {} if timing_data is not None else None
     skw = {
-        "reorder_sources": reorder_sources,
-        "reorder_potentials": reorder_potentials,
+        "reorder_sources": reorder_sources, "reorder_potentials": reorder_potentials,
         "list1_only": list1_only, "exclude_list1": exclude_list1,
     }
     for k in range(n_rhs):

@@ -42,7 +42,6 @@ class ExpM2LFarFieldEngine(TaylorM2LFarFieldEngine):
     _get_leaf_box_gather_and_mats = _es._get_leaf_box_gather_and_mats_impl
     _get_hierarchy_plan = _es._get_hierarchy_plan_impl  # type: ignore[assignment]
     _get_m2l_level_plan = _es._get_m2l_level_plan_impl  # type: ignore[assignment]
-    form_multipoles = _ef._form_multipoles_impl
     coarsen_multipoles = _ef._coarsen_multipoles_impl
     _run_level_exp_m2l = _ef._run_level_exp_m2l_impl
     multipole_to_local = _ef._multipole_to_local_impl
@@ -51,24 +50,19 @@ class ExpM2LFarFieldEngine(TaylorM2LFarFieldEngine):
     _split_real_imag_host = _ef._split_real_imag_host_impl
     _split_real_imag_dev = _ef._split_real_imag_dev_impl
     refine_locals = _ed._refine_locals_impl
-    eval_locals = _ed._eval_locals_impl
 
-    def basis_for_level(self, level: int) -> Any:
+    def basis_for_level(self, _level: int) -> Any:
         """Return lightweight spherical-harmonic mode-count proxy for *level*."""
-        del level
         return _eu._ExpBasisProxy(self.n_sh)
 
-    def _unequal_level_modes(self, kind: int, level: int) -> LevelModes:
-        """Describe spherical-harmonic expansions of *level* to ``UnequalLists``."""
-        del kind
+    def _unequal_level_modes(self, _kind: int, level: int) -> LevelModes:
         b_l = self._root_extent * (0.5**level)
-        kappa_b = self.kappa * b_l
+        kb = self.kappa * b_l
         return LevelModes(
             key=0 if self.kappa == 0.0 else level,
-            scale=1.0 / (4.0 * math.pi * b_l),
-            n_modes=self.n_sh,
+            scale=1.0 / (4.0 * math.pi * b_l), n_modes=self.n_sh,
             modes=lambda pts: _h.eval_singular_solid_harmonics(
-                self.order, pts[:, 0], pts[:, 1], pts[:, 2], kappa_b=kappa_b
+                self.order, pts[:, 0], pts[:, 1], pts[:, 2], kappa_b=kb
             ),
         )
 
@@ -84,11 +78,10 @@ class ExpM2LFarFieldEngine(TaylorM2LFarFieldEngine):
 
     def quadrature_rule(self, level: int = 2) -> _q.ExpM2LQuadratureRule:
         """Return the exponential quadrature rule active at tree *level*."""
-        b_l = self._root_extent * (0.5 ** int(level))
-        return _q.build_exp_m2l_quadrature(self.config.tol, kappa_b=self.kappa * b_l)
+        kb = self.kappa * self._root_extent * (0.5 ** int(level))
+        return _q.build_exp_m2l_quadrature(self.config.tol, kappa_b=kb)
 
     def _populate_engine_memory_stats(self, memory_stats: dict[str, Any]) -> None:
-        """Populate ExpM2L-specific mode and order metrics into *memory_stats*."""
         memory_stats.update(
             exp_m2l_mode_counts=self.mode_counts,
             exp_m2l_avg_modes=self.avg_mode_count, exp_m2l_order=self.order,

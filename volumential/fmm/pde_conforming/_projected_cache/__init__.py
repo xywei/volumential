@@ -25,6 +25,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 PROJECTED_CACHE_SCHEMA_VERSION = 1
 
+_C = np.ascontiguousarray
 _MAGIC = b"VPTBL001"
 _FIXED_HEADER_STRUCT = struct.Struct("<8sQ32s")
 _ALIGNMENT = 64
@@ -44,13 +45,11 @@ class _CorruptCacheError(ValueError):
 
 
 def _require(cond: bool, msg: str) -> None:
-    """Raise :class:`_CorruptCacheError` with *msg* when *cond* is false."""
     if not cond:
         raise _CorruptCacheError(msg)
 
 
 def _check_bool(val: Any, name: str, *, allow_none: bool = False) -> None:
-    """Validate that *val* is a ``bool`` (or ``None`` if *allow_none*)."""
     if not ((allow_none and val is None) or isinstance(val, bool)):
         raise TypeError(f"{name} must be a bool, got {type(val).__name__}")
 
@@ -58,7 +57,6 @@ def _check_bool(val: Any, name: str, *, allow_none: bool = False) -> None:
 def _parallel_map(
     fn: Callable[[Any], Any], items: Sequence[Any], max_workers: int | None
 ) -> list[Any]:
-    """Evaluate *fn* over *items* sequentially or on a bounded thread pool."""
     if not items:
         return []
     if max_workers is not None:
@@ -126,27 +124,23 @@ def default_projected_cache_dir(
 
 
 def _sanitize_value(value: Any, *, for_key: bool, field_name: str) -> Any:
-    """Sanitize path-free key or JSON metadata *value*."""
     if isinstance(value, os.PathLike):
         raise TypeError(f"os.PathLike forbidden in cache {field_name}")
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, (np.bool_, np.integer)):
         return value.item()
-    def _hx(x: float) -> str:
-        """Format finite or NaN float as canonical hex string."""
-        return "nan" if math.isnan(x) else (0.0 if x == 0.0 else x).hex()
-
+    hx = lambda x: "nan" if math.isnan(x) else (0.0 if x == 0.0 else x).hex()  # noqa: E731
     if isinstance(value, (float, np.floating)):
         f = float(value)
-        return {"__float__": _hx(f)} if for_key else f
+        return {"__float__": hx(f)} if for_key else f
     if for_key and isinstance(value, (complex, np.complexfloating)):
         c = complex(value)
-        return {"__complex__": [_hx(c.real), _hx(c.imag)]}
+        return {"__complex__": [hx(c.real), hx(c.imag)]}
     if for_key and isinstance(value, np.dtype):
         return {"__dtype__": value.newbyteorder("<").str}
     if for_key and isinstance(value, np.ndarray):
-        arr = np.ascontiguousarray(value)
+        arr = _C(value)
         if arr.dtype.kind == "O":
             raise TypeError("object-dtype numpy arrays forbidden in cache keys")
         if arr.dtype.kind != "U":
@@ -172,8 +166,7 @@ def _sanitize_value(value: Any, *, for_key: bool, field_name: str) -> Any:
         }
     if isinstance(value, (list, tuple)):
         return [
-            _sanitize_value(v, for_key=for_key, field_name=field_name)
-            for v in value
+            _sanitize_value(v, for_key=for_key, field_name=field_name) for v in value
         ]
     if for_key and isinstance(value, (set, frozenset)):
         return sorted(
@@ -184,7 +177,6 @@ def _sanitize_value(value: Any, *, for_key: bool, field_name: str) -> Any:
 
 
 def _freeze_canonical(value: Any) -> Any:
-    """Convert canonical JSON containers into hashable nested tuples."""
     if isinstance(value, list):
         return tuple(_freeze_canonical(v) for v in value)
     if isinstance(value, dict):
@@ -208,7 +200,6 @@ class ProjectedTableKey:
     schema_version: int = PROJECTED_CACHE_SCHEMA_VERSION
 
     def _canonical_payload_bytes(self) -> bytes:
-        """Encode canonical JSON bytes representing this cache key."""
         obj = {
             "pde_key": self.pde_key, "dim": int(self.dim), "q": int(self.q),
             "harm_deg": int(self.harm_deg), "dtype": self.dtype,
@@ -267,7 +258,6 @@ class ProjectedTablePayload:
 def _coerce_payload(
     payload: ProjectedTablePayload | np.ndarray, *, copy_containers: bool = False
 ) -> ProjectedTablePayload:
-    """Coerce raw array or payload into a :class:`ProjectedTablePayload`."""
     if not isinstance(payload, ProjectedTablePayload):
         return ProjectedTablePayload(T_cases=np.asarray(payload), from_cache=False)
     if not copy_containers:
@@ -282,7 +272,6 @@ def _compute_chunked_root_digest(
     header_bytes: bytes, arrays: Sequence[np.ndarray], *,
     max_workers: int | None = None,
 ) -> bytes:
-    """Compute 32-byte BLAKE2b root digest over header and chunked payloads."""
     chunks = [
         memoryview(arr).cast("B")[s : min(s + _HASH_CHUNK_BYTES, arr.nbytes)]
         for arr in arrays if arr.nbytes > 0
@@ -301,20 +290,18 @@ def _compute_chunked_root_digest(
 def _pack_payload_manifest(
     key: ProjectedTableKey, payload: ProjectedTablePayload
 ) -> tuple[dict[str, Any], list[np.ndarray], int]:
-    """Pack *payload* arrays into a 64-byte-aligned JSON manifest."""
     arrays_meta: list[dict[str, Any]] = []
     arrays_list: list[np.ndarray] = []
     cur_off = 0
 
     def _reg(name: str, arr_in: np.ndarray) -> str:
-        """Register little-endian contiguous *arr_in* at aligned offset."""
         nonlocal cur_off
-        arr = np.ascontiguousarray(arr_in)
+        arr = _C(arr_in)
         if arr.dtype.kind == "O":
             raise TypeError("object-dtype arrays cannot be stored in cache")
         le_dt = arr.dtype.newbyteorder("<")
         if arr.dtype != le_dt:
-            arr = np.ascontiguousarray(arr.astype(le_dt, copy=False))
+            arr = _C(arr.astype(le_dt, copy=False))
         cur_off = (cur_off + _ALIGNMENT - 1) & ~(_ALIGNMENT - 1)
         nb = int(arr.nbytes)
         arrays_meta.append({
@@ -391,7 +378,6 @@ def _write_payload_atomic(
     target_path: Path, key: ProjectedTableKey, payload: ProjectedTablePayload, *,
     max_workers: int | None = None,
 ) -> None:
-    """Write *payload* atomically with 64-byte alignment and BLAKE2b root digest."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     manifest, arrays_list, total_nb = _pack_payload_manifest(key, payload)
     hdr = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -433,7 +419,6 @@ def _write_payload_atomic(
 def _read_payload_verified(
     path: Path, key: ProjectedTableKey, *, max_workers: int | None = None
 ) -> ProjectedTablePayload:
-    """Read and cryptographically verify a ``.vpt`` cache file."""
     with open(path, "rb") as fh:
         fsize = os.fstat(fh.fileno()).st_size
         _require(fsize >= _FIXED_HEADER_STRUCT.size, "truncated before header")
@@ -502,12 +487,9 @@ def _read_payload_verified(
     _require(hmac.compare_digest(dig, exp_dig), "BLAKE2b integrity mismatch")
 
     def _req_arr(name: Any, label: str) -> np.ndarray:
-        """Fetch *name* from loaded arrays and normalize to native byte order."""
         _require(name in loaded_map, f"missing {label} {name!r}")
         a = loaded_map[name]
-        if a.dtype.isnative:
-            return a
-        return np.ascontiguousarray(a.astype(a.dtype.newbyteorder("=")))
+        return a if a.dtype.isnative else _C(a.astype(a.dtype.newbyteorder("=")))
 
     t_cases = _req_arr("T_cases", "manifest array")
     ex_names = manifest.get("extra_array_names", [])
@@ -586,7 +568,6 @@ class ProjectedTableCache:
     def _target_path(
         self, key: ProjectedTableKey, override: bool | None
     ) -> Path | None:
-        """Return cache file path for *key* if enabled, else ``None``."""
         _check_bool(override, "use_projected_cache", allow_none=True)
         enabled = (
             override if override is not None
@@ -689,16 +670,28 @@ class ProjectedTableCache:
         return removed
 
 
+def _make_cache(
+    cache_dir: str | os.PathLike[str] | None,
+    table_cache_path: str | os.PathLike[str] | None,
+    use_projected_cache: bool | None, max_workers: int | None,
+) -> ProjectedTableCache:
+    return ProjectedTableCache(
+        cache_dir, table_cache_path=table_cache_path,
+        use_projected_cache=(
+            True if use_projected_cache is None else use_projected_cache
+        ),
+        max_workers=max_workers,
+    )
+
+
 def load_projected_table(
     key: ProjectedTableKey, *, cache_dir: str | os.PathLike[str] | None = None,
     table_cache_path: str | os.PathLike[str] | None = None,
     use_projected_cache: bool | None = None, max_workers: int | None = None,
 ) -> ProjectedTablePayload | None:
     """Convenience wrapper loading a cached projected table for *key*."""
-    flag = True if use_projected_cache is None else use_projected_cache
-    return ProjectedTableCache(
-        cache_dir, table_cache_path=table_cache_path,
-        use_projected_cache=flag, max_workers=max_workers,
+    return _make_cache(
+        cache_dir, table_cache_path, use_projected_cache, max_workers
     ).load(key, use_projected_cache=use_projected_cache)
 
 
@@ -709,10 +702,8 @@ def save_projected_table(
     use_projected_cache: bool | None = None, max_workers: int | None = None,
 ) -> Path | None:
     """Convenience wrapper atomically saving *payload* under *key*."""
-    flag = True if use_projected_cache is None else use_projected_cache
-    return ProjectedTableCache(
-        cache_dir, table_cache_path=table_cache_path,
-        use_projected_cache=flag, max_workers=max_workers,
+    return _make_cache(
+        cache_dir, table_cache_path, use_projected_cache, max_workers
     ).save(key, payload, use_projected_cache=use_projected_cache)
 
 
@@ -724,17 +715,14 @@ def get_or_build_projected_table(
     use_projected_cache: bool | None = None, max_workers: int | None = None,
 ) -> ProjectedTablePayload:
     """Convenience wrapper loading *key* or invoking *builder* and caching it."""
-    flag = True if use_projected_cache is None else use_projected_cache
-    return ProjectedTableCache(
-        cache_dir, table_cache_path=table_cache_path,
-        use_projected_cache=flag, max_workers=max_workers,
+    return _make_cache(
+        cache_dir, table_cache_path, use_projected_cache, max_workers
     ).get_or_build(key, builder, use_projected_cache=use_projected_cache)
 
 
 def _project_bilinear(
     v_p: np.ndarray, mc: np.ndarray, p_pt: np.ndarray
 ) -> np.ndarray:
-    """Compute ``v_p.T @ mc @ p_pt`` in optimal contraction order."""
     return (
         (v_p.T @ (mc @ p_pt))
         if p_pt.shape[1] <= v_p.shape[1] else ((v_p.T @ mc) @ p_pt)
@@ -744,7 +732,6 @@ def _project_bilinear(
 def _ensure_real_if_needed(
     arr: np.ndarray, out_dt: np.dtype[Any], label: str
 ) -> np.ndarray:
-    """Strip negligible imaginary part when *out_dt* is real, else raise."""
     if not np.iscomplexobj(arr) or not arr.size:
         return arr
     max_im = float(np.max(np.abs(np.imag(arr))))
@@ -753,7 +740,7 @@ def _ensure_real_if_needed(
     scale = max(float(np.max(np.abs(np.real(arr)))), 1.0)
     if out_dt.kind != "c" and max_im > 1e-12 * scale:
         raise ValueError(f"{label} has imag part {max_im:.2e} for {out_dt}")
-    return np.ascontiguousarray(np.real(arr), dtype=np.float64)
+    return _C(np.real(arr), dtype=np.float64)
 
 
 def _self_particular_term(
@@ -762,13 +749,12 @@ def _self_particular_term(
     s_up_lev: Mapping[tuple[int, Any], tuple[np.ndarray, np.ndarray]],
     d_alpha: Any, scale: float,
 ) -> np.ndarray:
-    """Return scaled own-box particular-solution correction for *tgt_lv*."""
     if tgt_lv not in self_proj:
         s_act = (
             s_up_unit[d_alpha][0] if is_homogeneous
             else s_up_lev[(tgt_lv, d_alpha)][0]
         )
-        self_proj[tgt_lv] = np.ascontiguousarray((p_use @ s_act).T)
+        self_proj[tgt_lv] = _C((p_use @ s_act).T)
     return scale * self_proj[tgt_lv]
 
 
@@ -778,12 +764,9 @@ def parallel_unpack_orbits(
     max_workers: int | None = None,
 ) -> dict[tuple[int, int], np.ndarray]:
     """Unpack canonical orbit matrices concurrently using a thread pool."""
-    return dict(
-        _parallel_map(
-            lambda k: (k, unpack_orbit_matrix(k[0], k[1])),
-            list(orbit_keys), max_workers,
-        )
-    )
+    return dict(_parallel_map(
+        lambda k: (k, unpack_orbit_matrix(k[0], k[1])), list(orbit_keys), max_workers
+    ))
 
 
 def project_orbits_to_cases_parallel(
@@ -815,7 +798,6 @@ def project_orbits_to_cases_parallel(
     def _project_one(
         item: tuple[tuple[int, int], Sequence[tuple[int, int, int]]]
     ) -> None:
-        """Project all cases sharing canonical orbit *(tlev, oid)*."""
         (tlev, oid), items = item
         mc = unpack_orbit_matrix(tlev, oid)
         ext_p = float(tables[tlev].source_box_extent) ** up_pow
@@ -843,8 +825,7 @@ def is_orbit_svd_profitable(
     """Return ``True`` when factored SVD matmul beats dense FLOPs."""
     ns, nt, r = int(n_src), int(n_tgt), int(rank)
     return (
-        ns > 0 and nt > 0 and r >= 0
-        and r * (ns + nt) < float(rank_ratio) * ns * nt
+        ns > 0 and nt > 0 and r >= 0 and r * (ns + nt) < float(rank_ratio) * ns * nt
     )
 
 
@@ -852,7 +833,6 @@ def _svd_compress_orbit_matrix(
     t_orb: np.ndarray, *, svd_tol: float, svd_rank_ratio: float,
     out_dtype: np.dtype[Any],
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return ``(U_orb, V_orb)`` if *t_orb* compresses below *svd_rank_ratio*."""
     ns, nt = int(t_orb.shape[0]), int(t_orb.shape[1])
     if not (
         ns > 0 and nt > 0
@@ -867,10 +847,9 @@ def _svd_compress_orbit_matrix(
     rv = int(np.sum(s_v > float(svd_tol) * float(s_v[0])))
     if not is_orbit_svd_profitable(ns, nt, rv, rank_ratio=svd_rank_ratio):
         return None
-    u_scaled = (u_m[:, :rv] * s_v[None, :rv]).astype(out_dtype, copy=False)
     return (
-        np.ascontiguousarray(u_scaled),
-        np.ascontiguousarray(vh_m[:rv].astype(out_dtype, copy=False)),
+        _C((u_m[:, :rv] * s_v[None, :rv]).astype(out_dtype, copy=False)),
+        _C(vh_m[:rv].astype(out_dtype, copy=False)),
     )
 
 
@@ -939,19 +918,13 @@ class OrbitResidentProjectedTables:
 
         from volumential.fmm.pde_conforming.basis import _pack_parity_matrix
 
-        def _up(arr: np.ndarray, dt: Any = None) -> Any:
-            """Upload contiguous *arr* (optionally cast to *dt*) to *queue*."""
-            c = (
-                np.ascontiguousarray(arr) if dt is None
-                else np.ascontiguousarray(arr, dt)
-            )
-            return cla.to_device(queue, c)
+        up = lambda a, dt=None: cla.to_device(  # noqa: E731
+            queue, _C(a) if dt is None else _C(a, dt)
+        )
 
         def _up_d(dev_c: Any, host_c: Any) -> tuple[Any, int]:
-            """Upload optional orbit-array dict and return ``(dev_dict, bytes)``."""
             d = dev_c if dev_c is not None else (
-                {k: _up(v) for k, v in host_c.items()}
-                if host_c is not None else None
+                {k: up(v) for k, v in host_c.items()} if host_c is not None else None
             )
             return d, (sum(int(a.nbytes) for a in d.values()) if d else 0)
 
@@ -967,7 +940,7 @@ class OrbitResidentProjectedTables:
                 len(self.T_orbits_host) == n_o > 0
                 and not (self.uses_svd or self.uses_fp16)
             ):
-                t_pk = _up(np.stack([self.T_orbits_host[i] for i in range(n_o)]))
+                t_pk = up(np.stack([self.T_orbits_host[i] for i in range(n_o)]))
                 t_dev = {i: t_pk[i] for i in range(n_o)}
                 dev_b += int(t_pk.nbytes)
             else:
@@ -982,44 +955,36 @@ class OrbitResidentProjectedTables:
         dev_b += nb1 + nb2
         svd_d = self.svd_orbits_dev
         if svd_d is None and self.svd_orbits_host is not None:
-            svd_d = {
-                k: (_up(u), _up(v)) for k, (u, v) in self.svd_orbits_host.items()
-            }
+            svd_d = {k: (up(u), up(v)) for k, (u, v) in self.svd_orbits_host.items()}
         if svd_d is not None:
             dev_b += sum(int(u.nbytes + v.nbytes) for u, v in svd_d.values())
         sp_d = (
             self.src_mode_parity_dev if self.src_mode_parity_dev is not None
-            else _up(self.src_mode_parity, np.uint8)
+            else up(self.src_mode_parity, np.uint8)
         )
         tp_d = (
             self.tgt_mode_parity_dev if self.tgt_mode_parity_dev is not None
-            else _up(self.tgt_mode_parity, np.uint8)
+            else up(self.tgt_mode_parity, np.uint8)
         )
         sg_d = (
             self.src_perm_gather_dev if self.src_perm_gather_dev is not None
-            else _up(self.src_perm_gather, np.int32)
+            else up(self.src_perm_gather, np.int32)
         )
-        sr_d = self.src_perm_rows_dev or tuple(
-            sg_d[i] for i in range(sg_d.shape[0])
-        )
+        sr_d = self.src_perm_rows_dev or tuple(sg_d[i] for i in range(sg_d.shape[0]))
         dev_b += int(sp_d.nbytes + tp_d.nbytes + sg_d.nbytes)
         tm_d = self.tgt_perm_mats_dev or tuple(
-            None if m is None
-            else _pack_parity_matrix(queue, np.ascontiguousarray(m, self.dtype))
+            None if m is None else _pack_parity_matrix(queue, _C(m, self.dtype))
             for m in self.tgt_perm_mats
         )
         dev_b += sum(
             int(
-                p.mat_vals_dev.nbytes
-                + p.row_starts_dev.nbytes
+                p.mat_vals_dev.nbytes + p.row_starts_dev.nbytes
                 + p.col_idx_dev.nbytes
-            )
-            for p in tm_d if p is not None
+            ) for p in tm_d if p is not None
         )
         kh = keep_host
         return replace(
-            self,
-            T_orbits_host=self.T_orbits_host if kh else None,
+            self, T_orbits_host=self.T_orbits_host if kh else None,
             T_orbits_dev=t_dev, T_orbits_packed_dev=t_pk,
             T_orbits_fp16_bits_host=self.T_orbits_fp16_bits_host if kh else None,
             T_orbits_fp16_scales_host=self.T_orbits_fp16_scales_host if kh else None,
@@ -1056,8 +1021,7 @@ def build_orbit_resident_projected_tables(
     dim_i, q_i, out_dt = int(dim), int(q), np.dtype(out_dtype)
     n_q, n_src = int(v_src.shape[0]), int(v_src.shape[1])
     n_tgt = (
-        int(p_tgt_unit.shape[0]) if p_tgt_unit is not None
-        else (
+        int(p_tgt_unit.shape[0]) if p_tgt_unit is not None else (
             int(next(iter(p_tgt_by_lev.values())).shape[0])
             if p_tgt_by_lev else len(tgt_parities)
         )
@@ -1068,13 +1032,12 @@ def build_orbit_resident_projected_tables(
     sp_i32, src_gather, is_sd_src = _b.build_bd_source_mode_maps(
         modes_src_act, dim_i
     )
-    src_par_u8 = np.ascontiguousarray(sp_i32, dtype=np.uint8)
-    tgt_par_u8 = np.ascontiguousarray(tgt_parities, dtype=np.uint8)
+    src_par_u8, tgt_par_u8 = _C(sp_i32, np.uint8), _C(tgt_parities, np.uint8)
     perms, n_perms = _b._BD_PERMS[dim_i], len(_b._BD_PERMS[dim_i])
 
-    def tmats_for(lv: int) -> Sequence[np.ndarray | None] | None:
-        """Return target permutation matrices for level *lv*."""
-        return tgt_perm_mats_unit if is_homogeneous else tgt_perm_mats_by_lev.get(lv)
+    tmats_for = lambda lv: (  # noqa: E731
+        tgt_perm_mats_unit if is_homogeneous else tgt_perm_mats_by_lev.get(lv)
+    )
     active_lvs = {tlv for items in keys_by_orbit.values() for _, tlv, _ in items}
     all_sd = bool(allow_sd) and is_sd_src and bool(active_lvs) and all(
         (ms := tmats_for(lv)) is not None and len(ms) == n_perms
@@ -1086,7 +1049,6 @@ def build_orbit_resident_projected_tables(
     tf_lookup: dict[tuple[int, int], int] = {}
 
     def _get_tf_id(tgt_lv: int, p_idx: int) -> int:
-        """Return deduplicated target-transform slot ID for *(tgt_lv, p_idx)*."""
         if p_idx == 0 or sym_mode != "bd":
             return 0
         ktf = (0 if is_homogeneous else int(tgt_lv), int(p_idx))
@@ -1098,14 +1060,15 @@ def build_orbit_resident_projected_tables(
             tf_lookup[ktf] = 0
             return 0
         tf_id = len(tgt_mats_list)
-        tgt_mats_list.append(np.ascontiguousarray(mp, dtype=out_dt))
+        tgt_mats_list.append(_C(mp, dtype=out_dt))
         tf_lookup[ktf] = tf_id
         return tf_id
 
     n_cases_i = int(n_comp_cases)
-    case_oid = np.zeros(n_cases_i, dtype=np.int32)
-    case_bc = np.zeros(n_cases_i, dtype=np.uint8)
-    case_tf = np.zeros(n_cases_i, dtype=np.int32)
+    case_oid, case_bc, case_tf = (
+        np.zeros(n_cases_i, np.int32), np.zeros(n_cases_i, np.uint8),
+        np.zeros(n_cases_i, np.int32),
+    )
     t_orbs_h: dict[int, np.ndarray] = {}
     svd_h: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     svd_ranks: dict[int, int] = {}
@@ -1120,7 +1083,7 @@ def build_orbit_resident_projected_tables(
         mc_tbl = _ensure_real_if_needed(
             unpack_orbit_matrix(tlev, oid), out_dt, f"orbit ({tlev}, {oid})"
         )
-        mc_c = np.ascontiguousarray(mc_tbl[np.ix_(c2t, c2t)])
+        mc_c = _C(mc_tbl[np.ix_(c2t, c2t)])
         groups: dict[tuple[int, int, bool], list[Any]] = {}
         for idx_k, tgt_lv, cid in orbit_items:
             fwd_c = tbl_to_c[orbit_meta.case_fwd_perm[cid][c2t]]
@@ -1165,24 +1128,19 @@ def build_orbit_resident_projected_tables(
                     case_oid[idx_k], case_tf[idx_k] = slot, 0
                     case_bc[idx_k] = np.uint8(_b.encode_bd_code(id_perm, r_out))
 
-            t_orb = np.ascontiguousarray(
-                (inv_scale_factor * r_t).astype(out_dt, copy=False)
-            )
+            t_orb = _C((inv_scale_factor * r_t).astype(out_dt, copy=False))
             comp = (
                 _svd_compress_orbit_matrix(
                     t_orb, svd_tol=float(svd_tol),
                     svd_rank_ratio=float(svd_rank_ratio), out_dtype=out_dt,
-                )
-                if (svd_tol is not None and not is_self) else None
+                ) if (svd_tol is not None and not is_self) else None
             )
             if comp is not None:
                 svd_h[slot], svd_ranks[slot] = comp, int(comp[0].shape[1])
             elif use_fp16_storage and out_dt == np.dtype(np.float32):
-                f16_t, sc_c = per_box_rescale(
-                    np.ascontiguousarray(t_orb.T, np.float32)
-                )
-                fp16_b_h[slot] = np.ascontiguousarray(f16_t.T.view(np.uint16))
-                fp16_s_h[slot] = np.ascontiguousarray(sc_c, dtype=np.float32)
+                f16_t, sc_c = per_box_rescale(_C(t_orb.T, np.float32))
+                fp16_b_h[slot] = _C(f16_t.T.view(np.uint16))
+                fp16_s_h[slot] = _C(sc_c, dtype=np.float32)
             else:
                 t_orbs_h[slot] = t_orb
 
@@ -1194,13 +1152,13 @@ def build_orbit_resident_projected_tables(
     for mp in tgt_mats_list:
         if mp is not None:
             am = np.abs(mp)
-            if mp.size:
-                lim = 1e-14 * np.minimum(
-                    am.max(1, keepdims=True), am.max(0, keepdims=True)
-                )
-                nnz = int(np.count_nonzero(am > lim))
-            else:
-                nnz = 0
+            nnz = (
+                int(np.count_nonzero(
+                    am > 1e-14 * np.minimum(
+                        am.max(1, keepdims=True), am.max(0, keepdims=True)
+                    )
+                )) if mp.size else 0
+            )
             post_b += nnz * (out_dt.itemsize + 4) + (mp.shape[0] + 1) * 4
     arrs = (*t_orbs_h.values(), *fp16_b_h.values(), *fp16_s_h.values())
     orb_b = (
