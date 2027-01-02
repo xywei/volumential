@@ -849,12 +849,12 @@ def test_plain_list1_fold_validation_and_strict_errors(monkeypatch) -> None:
 
     # 1. Invalid spellings must raise ValueError
     for bad in ("yes", 1, None):
-        eng = ExpM2LFarFieldEngine(
-            queue, trav, quad_order=q, near_field_table=tbl,
-            config=ExpM2LConfig(pde_conforming=False), kernel=knl,
-            list1_extra_kwargs={"list1_fold": bad},
-        )
         with pytest.raises(ValueError, match="list1_fold"):
+            eng = ExpM2LFarFieldEngine(
+                queue, trav, quad_order=q, near_field_table=tbl,
+                config=ExpM2LConfig(pde_conforming=False), kernel=knl,
+                list1_extra_kwargs={"list1_fold": bad},
+            )
             eng.eval_direct(
                 trav.target_boxes,
                 trav.neighbor_source_boxes_starts,
@@ -868,12 +868,12 @@ def test_plain_list1_fold_validation_and_strict_errors(monkeypatch) -> None:
         ({"list1_transform": "cpu", "list1_fold": True}, "list1_transform"),
         ({"list1_transform": "gpu", "list1_fold": True}, "list1_transform"),
     ]:
-        eng = ExpM2LFarFieldEngine(
-            queue, trav, quad_order=q, near_field_table=tbl,
-            config=ExpM2LConfig(pde_conforming=False), kernel=knl,
-            list1_extra_kwargs=extra,
-        )
         with pytest.raises(List1FoldUnsupportedError, match=match):
+            eng = ExpM2LFarFieldEngine(
+                queue, trav, quad_order=q, near_field_table=tbl,
+                config=ExpM2LConfig(pde_conforming=False), kernel=knl,
+                list1_extra_kwargs=extra,
+            )
             eng.eval_direct(
                 trav.target_boxes,
                 trav.neighbor_source_boxes_starts,
