@@ -9,45 +9,47 @@ from typing import Any, Literal
 
 import numpy as np
 
+from volumential.fmm.list1_sog_table import _expansion as _e
 from volumential.fmm.list1_sog_table._expansion import (
-    _MAX_C_Q as _MAX_C_Q,
-    ALL_NONSELF_OFFSETS_3D as ALL_NONSELF_OFFSETS_3D,
-    CANONICAL_NONSELF_OFFSETS_3D as CANONICAL_NONSELF_OFFSETS_3D,
-    MAX_HELMHOLTZ_KH as MAX_HELMHOLTZ_KH,
-    ApplyBackend as ApplyBackend,
-    KernelKind as KernelKind,
+    _MAX_C_Q,
+    ALL_NONSELF_OFFSETS_3D,
+    CANONICAL_NONSELF_OFFSETS_3D,
+    MAX_HELMHOLTZ_KH,
+    ApplyBackend,
+    KernelKind,
     List1SOGConfig,
     SOGFlopReport,
     SOGKernelExpansion,
     SOGMemoryReport,
-    _add_laplacian_tail_numpy as _add_laplacian_tail_numpy,
-    _apply_laplacian_nd_numpy as _apply_laplacian_nd_numpy,
-    _apply_parity_1d_last as _apply_parity_1d_last,
-    _build_1d_gaussian_matrices as _build_1d_gaussian_matrices,
-    _cached_unit_laplace_packed_group as _cached_unit_laplace_packed_group,
-    _centrosymmetric_parity_blocks as _centrosymmetric_parity_blocks,
-    _compute_sog_flop_report as _compute_sog_flop_report,
-    _compute_sog_memory_report as _compute_sog_memory_report,
-    _gl_first_derivative_1d as _gl_first_derivative_1d,
-    _gl_second_derivative_1d as _gl_second_derivative_1d,
-    _hsvd_exponential_fit as _hsvd_exponential_fit,
-    _pack_term_group as _pack_term_group,
-    _PackedTermGroup as _PackedTermGroup,
-    _reweight_packed_group as _reweight_packed_group,
-    _unit_laplace_sog_grid as _unit_laplace_sog_grid,
-    _validate_kernel_and_param as _validate_kernel_and_param,
-    build_1d_gaussian_mats as build_1d_gaussian_mats,
-    build_dmk_local_sog_expansion as build_dmk_local_sog_expansion,
+    _add_laplacian_tail_numpy,
+    _apply_parity_1d_last,
+    _build_1d_gaussian_matrices,
+    _cached_unit_laplace_packed_group,
+    _centrosymmetric_parity_blocks,
+    _compute_sog_flop_report,
+    _compute_sog_memory_report,
+    _gl_second_derivative_1d,
+    _pack_term_group,
+    _PackedTermGroup,
+    _reweight_packed_group,
+    _validate_kernel_and_param,
     build_sog_kernel_expansion,
-    compute_heat_tail_gammas as compute_heat_tail_gammas,
     sog_native_c_available,
 )
+
+
+for _n in (
+    "_apply_laplacian_nd_numpy", "_gl_first_derivative_1d", "_hsvd_exponential_fit",
+    "_unit_laplace_sog_grid", "build_1d_gaussian_mats",
+    "build_dmk_local_sog_expansion", "compute_heat_tail_gammas",
+):
+    globals()[_n] = getattr(_e, _n)
+del _n
 
 
 def _apply_offbox_1d_last(
     grp: _PackedTermGroup, m: int, delta_1d: int, arr: np.ndarray
 ) -> np.ndarray:
-    """Apply 1D off-box factor ``delta_1d in (-1, +1)`` along the last axis."""
     q = grp.q
     if int(grp.off_mode[m]) == 1:
         r, u0, v0 = (
@@ -67,15 +69,13 @@ def _apply_group_sparse_numpy(
     dim: int, q: int, grp: _PackedTermGroup, topology: Any,
     f_nd: np.ndarray, acc: np.ndarray,
 ) -> None:
-    """Pure-NumPy 2D/3D separable sweep for one packed term group."""
     if grp.n_terms == 0:
         return
     perm = (0, 2, 1) if dim == 2 else (0, 2, 3, 1)
     stages = (
         ((topology.x_nbr, topology.n_s1), (topology.y_nbr, topology.n_s0))
         if dim == 2 else (
-            (topology.x_nbr, topology.n_s1),
-            (topology.y_nbr, topology.n_s2),
+            (topology.x_nbr, topology.n_s1), (topology.y_nbr, topology.n_s2),
             (topology.z_nbr, topology.n_s0),
         )
     )
@@ -92,15 +92,14 @@ def _apply_group_sparse_numpy(
         else:
             for nbr, nd in stages:
                 sl = np.transpose(cur, perm)
-                nxt = np.zeros((nd, *((q,) * dim)), dtype=acc.dtype)
+                nxt = np.zeros((nd, *((q,) * dim)), acc.dtype)
                 for col, dax in ((1, 0), (0, +1), (2, -1)):
                     msk = nbr[:, col] >= 0
                     if np.any(msk):
                         si = sl[nbr[msk, col]]
+                        eb, ob = grp.e_blocks[m], grp.o_blocks[m]
                         nxt[msk] += (
-                            _apply_parity_1d_last(
-                                si, grp.e_blocks[m], grp.o_blocks[m]
-                            )
+                            _apply_parity_1d_last(si, eb, ob)
                             if dax == 0 else _apply_offbox_1d_last(grp, m, dax, si)
                         )
                 cur = nxt
@@ -119,10 +118,10 @@ class List1SOGTable:
         self.quad_order = int(config.quad_order)
         self.n_q, self.expansion = self.quad_order**self.dim, expansion
         self._real_group = self._group = real_group
-        self._complex_group = complex_group
-        self._loopty_sog_groups: dict[str, Any] | None = None
-        self._d2_e = np.ascontiguousarray(d2_e, float)
-        self._d2_o = np.ascontiguousarray(d2_o, float)
+        self._complex_group, self._loopty_sog_groups = complex_group, None
+        self._d2_e, self._d2_o = (
+            np.ascontiguousarray(d2_e, float), np.ascontiguousarray(d2_o, float)
+        )
 
     @property
     def n_terms(self) -> int:
@@ -156,10 +155,10 @@ class List1SOGTable:
         nb, dt = int(np.prod(gs)), np.result_type(arr.dtype, self.dtype)
         out = np.zeros((nb, self.n_q), dtype=dt)
         if nb > 0:
-            topo = build_uniform_sweep_topology(*gs, periodic=periodic)
+            fc = np.ascontiguousarray(arr.reshape(nb, self.n_q), dt)
             _apply_sog_sparse_unified(
-                self, topo, np.ascontiguousarray(arr.reshape(nb, self.n_q), dt),
-                out, use_c=use_c,
+                self, build_uniform_sweep_topology(*gs, periodic=periodic),
+                fc, out, use_c=use_c,
             )
         return out.reshape(*gs, self.n_q)
 
@@ -215,10 +214,8 @@ class List1SOGTable:
         dt = np.result_type(arr.dtype, self.dtype)
         f_nd = arr.reshape(*lead, *((self.quad_order,) * self.dim))
         out_nd = np.zeros_like(f_nd, dtype=dt)
-        perm = (
-            [*range(nl), nl + 2, nl, nl + 1]
-            if self.dim == 3 else [*range(nl), nl + 1, nl]
-        )
+        tail_p = (nl + 2, nl, nl + 1) if self.dim == 3 else (nl + 1, nl)
+        perm = [*range(nl), *tail_p]
         for grp in (self._real_group, self._complex_group):
             for m in range(grp.n_terms):
                 if grp.weights[m] == 0.0:
@@ -229,9 +226,8 @@ class List1SOGTable:
                         cur, ax - self.dim, -1
                     )
                     if di[ax] == 0:
-                        cur = _apply_parity_1d_last(
-                            sw, grp.e_blocks[m], grp.o_blocks[m]
-                        )
+                        eb, ob = grp.e_blocks[m], grp.o_blocks[m]
+                        cur = _apply_parity_1d_last(sw, eb, ob)
                     elif int(grp.off_mode[m]) == 0:
                         cur = None
                         break
@@ -302,9 +298,8 @@ def build_list1_sog_table(config: List1SOGConfig) -> List1SOGTable:
         bg, d2e, d2o = _cached_unit_laplace_packed_group(
             dim, q, float(config.tol), comp
         )
-        rg, ec = _reweight_packed_group(bg, exp.real_weights), np.zeros(
-            (0, q, q), np.complex128
-        )
+        rg = _reweight_packed_group(bg, exp.real_weights)
+        ec = np.zeros((0, q, q), np.complex128)
         cg = _pack_term_group(
             q, exp.complex_weights, ec, ec, svd_tol=st, compress_offbox_svd=comp
         )
@@ -332,7 +327,6 @@ __all__ = [
     "SOGFlopReport", "SOGKernelExpansion", "SOGMemoryReport",
     "build_list1_sog_table", "build_sog_kernel_expansion", "sog_native_c_available",
 ]
-
 for _nm in __all__:
     _o = globals().get(_nm)
     if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):

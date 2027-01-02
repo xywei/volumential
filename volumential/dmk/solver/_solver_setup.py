@@ -64,27 +64,16 @@ class _DMKSolverSetupBase:
     """Setup, cached topology maps, and proxy-shard storage for DMKBoxTreeSolver."""
 
     def __init__(
-        self,
-        queue: cl.CommandQueue | None,
-        tree: Any,
-        kernel: DMKKernelProtocol,
-        plan: DMKPlanSpec,
-        *,
-        trav: Any | None = None,
-        q_order: int | None = None,
-        n_proxy: int | None = None,
-        transform: str = "auto",
+        self, queue: cl.CommandQueue | None, tree: Any, kernel: DMKKernelProtocol,
+        plan: DMKPlanSpec, *, trav: Any | None = None, q_order: int | None = None,
+        n_proxy: int | None = None, transform: str = "auto",
         local_evaluator: Callable[..., Any] | None = None,
-        exclude_self: bool = True,
-        volume_projection: bool = False,
-        periodic: bool = False,
-        dtype: np.dtype | type = np.float64,
+        exclude_self: bool = True, volume_projection: bool = False,
+        periodic: bool = False, dtype: np.dtype | type = np.float64,
         precision: str | None = None,
         precision_policy: PrecisionPolicy | None = None,
-        return_work_dtype: bool = False,
-        trace_precision: bool = False,
-        max_workspace_bytes: int | None = None,
-        backend: str | None = None,
+        return_work_dtype: bool = False, trace_precision: bool = False,
+        max_workspace_bytes: int | None = None, backend: str | None = None,
         use_native_c: bool = False,
     ) -> None:
         self.backend = normalize_cpu_backend(backend, use_native_c=use_native_c)
@@ -93,6 +82,7 @@ class _DMKSolverSetupBase:
             raise NativeCUnavailableError(
                 "DMKBoxTreeSolver(backend='loopty-c') requires a C99 compiler."
             )
+        cl_mod = cla_mod = cl_tools = None
         if not self._is_native_c:
             cl_mod, cla_mod = _require_pyopencl()
             cl_tools = _require_pyopencl_tools()
@@ -100,8 +90,6 @@ class _DMKSolverSetupBase:
                 raise ValueError(
                     "DMKBoxTreeSolver(backend='opencl') requires an OpenCL queue."
                 )
-        else:
-            cl_mod = cla_mod = cl_tools = None
 
         self.queue: Any = queue
         self._exec_queue: Any = None if self._is_native_c else queue
@@ -109,19 +97,18 @@ class _DMKSolverSetupBase:
         self.transform, self.local_evaluator = transform, local_evaluator
         self.exclude_self = bool(exclude_self)
         self.volume_projection = bool(volume_projection)
-        plan_periodic = bool(getattr(plan, "periodic", False))
-        if periodic and not plan_periodic:
+        plan_per = bool(getattr(plan, "periodic", False))
+        if periodic and not plan_per:
             raise ValueError(
                 "periodic=True requires a periodic DMKPlanSpec "
                 "(select_dmk_parameters(..., periodic=True))."
             )
-        self.periodic = bool(periodic or plan_periodic)
+        self.periodic = bool(periodic or plan_per)
         self.return_work_dtype = bool(return_work_dtype)
         self.trace_precision = bool(trace_precision)
         self.precision_policy: PrecisionPolicy = (
             DEFAULT_PRECISION_POLICY
-            if precision_policy is None
-            else precision_policy
+            if precision_policy is None else precision_policy
         )
         self.last_precision_trace: PrecisionTrace | None = None
         self._last_safety_margin: float | None = None
@@ -135,8 +122,7 @@ class _DMKSolverSetupBase:
             )
         self.max_workspace_bytes = (
             _default_workspace_bytes(self._exec_queue)
-            if max_workspace_bytes is None
-            else int(max_workspace_bytes)
+            if max_workspace_bytes is None else int(max_workspace_bytes)
         )
         if self._exec_queue is not None:
             assert cl_mod is not None and cl_tools is not None
@@ -145,14 +131,16 @@ class _DMKSolverSetupBase:
                 raise ValueError(
                     "DMKBoxTreeSolver requires an in-order OpenCL queue"
                 )
-            imm = cl_tools.ImmediateAllocator(self._exec_queue)
-            self._mem_pool: Any = cl_tools.MemoryPool(imm)
+            self._mem_pool: Any = cl_tools.MemoryPool(
+                cl_tools.ImmediateAllocator(self._exec_queue)
+            )
             self._host_scratch: HostScratchPool | None = None
         else:
             self._mem_pool, self._host_scratch = None, HostScratchPool()
 
-        self.dim = int(kernel.dim)
-        self.n_in, self.n_out = int(kernel.n_in), int(kernel.n_out)
+        self.dim, self.n_in, self.n_out = (
+            int(kernel.dim), int(kernel.n_in), int(kernel.n_out)
+        )
         self.is_complex = bool(kernel.is_complex)
         legacy_dt = None
         if precision is None:
@@ -162,15 +150,11 @@ class _DMKSolverSetupBase:
         cl_dev = getattr(queue, "device", None)
         has_fp16 = (
             device_has_native_fp16(cl_dev, backend=self.backend)
-            if precision == "auto"
-            else device_supports_fp16(cl_dev)
+            if precision == "auto" else device_supports_fp16(cl_dev)
         )
         self.precision_report: PrecisionReport = resolve_precision(
-            precision,
-            eps=float(getattr(plan, "eps", 1e-7)),
-            has_fp16=has_fp16,
-            dtype=legacy_dt,
-            is_complex=self.is_complex,
+            precision, eps=float(getattr(plan, "eps", 1e-7)), has_fp16=has_fp16,
+            dtype=legacy_dt, is_complex=self.is_complex,
             policy=self.precision_policy,
         )
         self.precision_mode = self.precision_report.resolved
@@ -179,15 +163,13 @@ class _DMKSolverSetupBase:
         self.proxy_dtype = self.complex_dtype if self.is_complex else self.real_dtype
         self.output_accum_dtype = (
             np.dtype(np.complex128 if self.is_complex else np.float64)
-            if self.precision_mode == "mixed"
-            else self.proxy_dtype
+            if self.precision_mode == "mixed" else self.proxy_dtype
         )
         self._use_fp16_storage = (
             self.precision_mode == "fp16" and not self.is_complex
         )
         self._root_slot_dev: Any = (
-            np.zeros(1, dtype=np.int32)
-            if self._exec_queue is None
+            np.zeros(1, dtype=np.int32) if self._exec_queue is None
             else cla_mod.to_device(self._exec_queue, np.zeros(1, dtype=np.int32))
         )
 
@@ -307,8 +289,7 @@ class _DMKSolverSetupBase:
             w_zero.append(w_zero[-1] + self.diff_pw_plans[lev].zero_val_host)
         self.w_smooth_at_zero: list[np.ndarray] = w_zero
         self._list1_leaf_pairs_cache: list[tuple[int, int]] | None = (
-            None
-            if self.local_evaluator is not None
+            None if self.local_evaluator is not None
             else _build_list1_leaf_pairs(
                 self.leaf_boxes_host, box_centers, box_levels,
                 self.root_extent, trav, queue=queue, periodic=self.periodic,
@@ -316,7 +297,6 @@ class _DMKSolverSetupBase:
         )
 
     def _select_n_proxy(self, kernel: DMKKernelProtocol, plan: DMKPlanSpec) -> int:
-        """Select minimal Chebyshev proxy order satisfying *plan*'s tolerance."""
         import scipy.special as sp
 
         from volumential.dmk.kernels import DMKKernel
@@ -332,10 +312,12 @@ class _DMKSolverSetupBase:
                 kg = tuple(
                     kp if a == 0 else np.zeros_like(kp) for a in range(self.dim)
                 )
-                norm = _normalize_kernel_eval(
-                    fn(kg), self.n_out, self.n_in, (kp.size,)
+                s_e = np.max(
+                    np.abs(_normalize_kernel_eval(
+                        fn(kg), self.n_out, self.n_in, (kp.size,)
+                    )),
+                    axis=(0, 1),
                 )
-                s_e = np.max(np.abs(norm), axis=(0, 1))
                 env = s_e / max(float(np.max(s_e)) if s_e.size else 1.0, 1e-300)
             else:
                 env = np.ones_like(kp)
@@ -346,11 +328,9 @@ class _DMKSolverSetupBase:
         root_fn = (
             (lambda kg: kernel.eval_periodic_root_fourier(kg, self.sigma_levels[0]))  # type: ignore[attr-defined]
             if self.periodic
-            else (
-                lambda kg: kernel.eval_root_fourier(
-                    kg, self.sigma_levels[0], win_r
-                )
-            )
+            else (lambda kg: kernel.eval_root_fourier(
+                kg, self.sigma_levels[0], win_r
+            ))
         )
         _add_prof(b0, k1_r, root_fn)
         for lev in range(min(self.max_level, len(plan.diff_levels))):
@@ -393,12 +373,9 @@ class _DMKSolverSetupBase:
         return hi
 
     def _init_1d_transfer_mats(
-        self,
-        queue: cl.CommandQueue | None,
-        q_w1d: np.ndarray,
+        self, queue: cl.CommandQueue | None, q_w1d: np.ndarray,
         box_levels: np.ndarray,
     ) -> None:
-        """Upload cached 1D P2Proxy/Proxy2P/Refine/Coarsen/L2P/P2L & GL weights."""
         dt = self.real_dtype
 
         def _build_mats() -> tuple[Any, ...]:
@@ -423,20 +400,23 @@ class _DMKSolverSetupBase:
                 self._m_ref_stack_dev, self._m_coa_stack_dev,
                 self._m_l2p_stack_dev, self._m_p2l_stack_dev,
             ) = _build_mats()
-            self._m_ref_stack_t: Any = np.ascontiguousarray(self._m_ref_stack_dev.T)
-            self._m_coa_stack_t: Any = np.ascontiguousarray(self._m_coa_stack_dev.T)
-            self._m_l2p_stack_t: Any = np.ascontiguousarray(self._m_l2p_stack_dev.T)
-            self._m_p2l_stack_t: Any = np.ascontiguousarray(self._m_p2l_stack_dev.T)
+            (
+                self._m_ref_stack_t, self._m_coa_stack_t,
+                self._m_l2p_stack_t, self._m_p2l_stack_t,
+            ) = (
+                np.ascontiguousarray(a.T) for a in (
+                    self._m_ref_stack_dev, self._m_coa_stack_dev,
+                    self._m_l2p_stack_dev, self._m_p2l_stack_dev,
+                )
+            )
         else:
             bucket = _ctx_dev_bucket(queue)
             t_key = (
                 "transfer_1d", self.q_order, self.n_proxy,
                 self.proxy_basis, self.volume_projection, dt.str,
             )
-            c = bucket.get(t_key)
-            if c is None:
-                c = _build_mats()
-                bucket[t_key] = c
+            if (c := bucket.get(t_key)) is None:
+                c = bucket[t_key] = _build_mats()
             m_p2p_d, m_p2q_d = c[0].with_queue(queue), c[1].with_queue(queue)
             m_ref, m_coa, m_l2p, m_p2l = (
                 [m.with_queue(queue) for m in grp] for grp in c[2:6]
@@ -448,24 +428,18 @@ class _DMKSolverSetupBase:
             self._m_ref_stack_t = self._m_coa_stack_t = None
             self._m_l2p_stack_t = self._m_p2l_stack_t = None
 
-        self.p2proxy_mats_dev = tuple([m_p2p_d] * self.dim)
-        self.proxy2p_mats_dev = tuple([m_p2q_d] * self.dim)
+        self.p2proxy_mats_dev = (m_p2p_d,) * self.dim
+        self.proxy2p_mats_dev = (m_p2q_d,) * self.dim
         n_oct = 1 << self.dim
-        self.parent2child_mats_dev = tuple(
-            tuple(m_ref[(s >> ax) & 1] for ax in range(self.dim))
-            for s in range(n_oct)
-        )
-        self.proxy2parent_mats_dev = tuple(
-            tuple(m_coa[(s >> ax) & 1] for ax in range(self.dim))
-            for s in range(n_oct)
-        )
-        self.leaf2parent_mats_dev = tuple(
-            tuple(m_l2p[(s >> ax) & 1] for ax in range(self.dim))
-            for s in range(n_oct)
-        )
-        self.parent2leaf_mats_dev = tuple(
-            tuple(m_p2l[(s >> ax) & 1] for ax in range(self.dim))
-            for s in range(n_oct)
+        (
+            self.parent2child_mats_dev, self.proxy2parent_mats_dev,
+            self.leaf2parent_mats_dev, self.parent2leaf_mats_dev,
+        ) = (
+            tuple(
+                tuple(ms[(s >> ax) & 1] for ax in range(self.dim))
+                for s in range(n_oct)
+            )
+            for ms in (m_ref, m_coa, m_l2p, m_p2l)
         )
 
         self._default_gl_weights_tree_dev: Any | None = None
@@ -505,39 +479,35 @@ class _DMKSolverSetupBase:
     def _slice_leaf_gather_dev(
         self, queue: cl.CommandQueue | None, pos_arr: np.ndarray
     ) -> Any:
-        """Build host/device ``(len(pos_arr), n_q)`` leaf gather indices."""
         if self._uniform_leaf_meta is not None:
             perm0, _, _, begs = self._uniform_leaf_meta
             begs_sub = begs[pos_arr]
             if queue is None or pos_arr.size < _SMALL_TREE_LEAF_THRESHOLD:
-                arr = np.ascontiguousarray(
-                    begs_sub[:, None] + perm0[None, :], dtype=self._leaf_idx_dtype
+                return _upload_host(
+                    queue, np.ascontiguousarray(
+                        begs_sub[:, None] + perm0[None, :], self._leaf_idx_dtype
+                    ),
                 )
-                return _upload_host(queue, arr)
             b_d = _upload_host(
-                queue, np.ascontiguousarray(begs_sub, dtype=self._leaf_idx_dtype)
+                queue, np.ascontiguousarray(begs_sub, self._leaf_idx_dtype)
             )
             p_d = _upload_host(
-                queue, np.ascontiguousarray(perm0, dtype=self._leaf_idx_dtype)
+                queue, np.ascontiguousarray(perm0, self._leaf_idx_dtype)
             )
             return dmk_fill_uniform_leaf_gather(
                 queue, b_d, p_d, idx_dtype=self._leaf_idx_dtype,
                 transform=self.transform,
             )[0]
-        arr = np.ascontiguousarray(
-            self.leaf_gather_idx_host[pos_arr], dtype=self._leaf_idx_dtype
+        return _upload_host(
+            queue, np.ascontiguousarray(
+                self.leaf_gather_idx_host[pos_arr], self._leaf_idx_dtype
+            ),
         )
-        return _upload_host(queue, arr)
 
     def _init_octant_and_leaf_maps(
-        self,
-        queue: cl.CommandQueue | None,
-        box_levels: np.ndarray,
-        box_centers: np.ndarray,
-        box_cids: np.ndarray,
-        b2p: np.ndarray,
+        self, queue: cl.CommandQueue | None, box_levels: np.ndarray,
+        box_centers: np.ndarray, box_cids: np.ndarray, b2p: np.ndarray,
     ) -> None:
-        """Build per-level octant maps and stored/streamed leaf partitions."""
         n_oct = 1 << self.dim
         ch_pa = np.full(self.n_boxes, -1, dtype=np.int32)
         ch_oct = np.full(self.n_boxes, -1, dtype=np.int32)
@@ -550,8 +520,7 @@ class _DMKSolverSetupBase:
             if pas.size == 0:
                 continue
             cids = box_cids[:, pas]
-            valid = cids != 0
-            if not bool(np.any(valid)):
+            if not bool(np.any(valid := cids != 0)):
                 continue
             vc = cids[valid]
             vp = np.broadcast_to(pas[None, :], cids.shape)[valid]
@@ -561,8 +530,7 @@ class _DMKSolverSetupBase:
                 vs |= bit << ax
             ch_pa[vc], ch_oct[vc] = vp, vs
             vcs = b2p[vc]
-            keep = vcs >= 0
-            if not bool(np.any(keep)):
+            if not bool(np.any(keep := vcs >= 0)):
                 continue
             ks, kc, kp = vs[keep], vcs[keep], b2p[vp[keep]]
             sch = [
@@ -586,18 +554,14 @@ class _DMKSolverSetupBase:
                 if self.dim == 3 and all(c is not None for c in sch):
                     stk = np.stack([c for c in sch if c is not None], axis=1)
                     oct_cd = _upload_host(queue, np.ascontiguousarray(stk, np.int32))
-            self.octant_levels.append(
-                _OctantLevelMap(
-                    lev, tuple(sch_d), tuple(spa_d), sh_pa, sh_sl, oct_cd
-                )
-            )
+            self.octant_levels.append(_OctantLevelMap(
+                lev, tuple(sch_d), tuple(spa_d), sh_pa, sh_sl, oct_cd
+            ))
 
         l_pslots = b2p[self.leaf_boxes_host]
         st_pos = np.flatnonzero(l_pslots >= 0).astype(np.int32)
         sr_pos = np.flatnonzero(l_pslots < 0).astype(np.int32)
-        sr_by_s: list[np.ndarray] = [
-            np.empty(0, dtype=np.int32) for _ in range(n_oct)
-        ]
+        sr_by_s: list[np.ndarray] = [np.empty(0, np.int32) for _ in range(n_oct)]
         sr_pa_s: list[np.ndarray | None] = [None] * n_oct
         if sr_pos.size > 0:
             sb = self.leaf_boxes_host[sr_pos]
@@ -606,8 +570,7 @@ class _DMKSolverSetupBase:
             if bool(np.any((sp < 0) | (so < 0) | (sp_sl < 0))):
                 raise RuntimeError("streamed leaf box has invalid parent/octant")
             for s in range(n_oct):
-                ms = so == s
-                if bool(np.any(ms)):
+                if bool(np.any(ms := so == s)):
                     sr_by_s[s] = sr_pos[ms]
                     sr_pa_s[s] = np.ascontiguousarray(sp_sl[ms], dtype=np.int32)
 
@@ -617,13 +580,11 @@ class _DMKSolverSetupBase:
         )
         self._stored_leaf_pos_dev: Any | None = (
             _upload_host(queue, np.ascontiguousarray(st_pos, dtype=np.int32))
-            if (st_pos.size and self._use_fp16_storage)
-            else None
+            if (st_pos.size and self._use_fp16_storage) else None
         )
         self._stored_leaf_proxy_slots_dev: Any | None = (
             _upload_host(queue, np.ascontiguousarray(l_pslots[st_pos], np.int32))
-            if st_pos.size
-            else None
+            if st_pos.size else None
         )
         self._streamed_slot_gather_idx_dev: tuple[Any | None, ...] = tuple(
             self._slice_leaf_gather_dev(queue, p) if p.size else None
@@ -631,8 +592,7 @@ class _DMKSolverSetupBase:
         )
         self._streamed_slot_leaf_pos_dev: tuple[Any | None, ...] = tuple(
             _upload_host(queue, np.ascontiguousarray(p, dtype=np.int32))
-            if (self._use_fp16_storage and p.size)
-            else None
+            if (self._use_fp16_storage and p.size) else None
             for p in sr_by_s
         )
         sr_pa_d: list[Any | None] = [
@@ -662,7 +622,6 @@ class _DMKSolverSetupBase:
                     self._streamed_oct_lpos_dev = _upload_host(queue, oct_p)
 
     def _init_proxy_shards(self, queue: cl.CommandQueue | None) -> None:
-        """Allocate persistent sharded proxy_q / proxy_u buffers."""
         self._proxy_shard_plan_cache: _WeakCacheDict = _WeakCacheDict()
         self._batch_proxy_cache: Any | None = None
         self._batch_slab_cache: dict[tuple[int, int], tuple[_PWSlabPlan, ...]] = {}
@@ -671,9 +630,7 @@ class _DMKSolverSetupBase:
         if queue is None:
             self._proxy_shard_size = max(1, self.n_proxy_boxes)
             counts = [self.n_proxy_boxes]
-
-            def _alloc(sh: tuple[int, ...], dt: Any) -> Any:
-                return np.zeros(sh, dtype=dt)
+            alloc = lambda sh, dt: np.zeros(sh, dtype=dt)  # noqa: E731
         else:
             _, cla = _require_pyopencl()
             b_per = (
@@ -685,33 +642,27 @@ class _DMKSolverSetupBase:
                 if (sb > 0 and self.n_proxy_boxes * b_per > sb)
                 else max(1, self.n_proxy_boxes)
             )
-            counts = (
-                [0]
-                if self.n_proxy_boxes == 0
-                else [
-                    min(self.n_proxy_boxes, s0 + self._proxy_shard_size) - s0
-                    for s0 in range(0, self.n_proxy_boxes, self._proxy_shard_size)
-                ]
+            counts = [0] if self.n_proxy_boxes == 0 else [
+                min(self.n_proxy_boxes, s0 + self._proxy_shard_size) - s0
+                for s0 in range(0, self.n_proxy_boxes, self._proxy_shard_size)
+            ]
+            alloc = lambda sh, dt: cla.empty(  # noqa: E731
+                queue, sh, dtype=dt, allocator=self._mem_pool
             )
-
-            def _alloc(sh: tuple[int, ...], dt: Any) -> Any:
-                return cla.empty(queue, sh, dtype=dt, allocator=self._mem_pool)
-
-        self._proxy_q_shards: tuple[Any, ...] = tuple(
-            _alloc((c, self.n_in, *psh), sdt) for c in counts
+        self._proxy_q_shards = tuple(
+            alloc((c, self.n_in, *psh), sdt) for c in counts
         )
-        self._proxy_u_shards: tuple[Any, ...] = tuple(
-            _alloc((c, self.n_out, *psh), sdt) for c in counts
+        self._proxy_u_shards = tuple(
+            alloc((c, self.n_out, *psh), sdt) for c in counts
         )
-        self._proxy_q_scales: tuple[Any, ...] | None = (
-            tuple(_alloc((c, self.n_in), np.float32) for c in counts)
-            if self._use_fp16_storage
-            else None
+        self._proxy_q_scales = (
+            tuple(alloc((c, self.n_in), np.float32) for c in counts)
+            if self._use_fp16_storage else None
         )
-        self._proxy_u_scales: tuple[Any, ...] | None = (
-            tuple(_alloc((c, self.n_out), np.float32) for c in counts)
-            if self._use_fp16_storage
-            else None
+        self._proxy_u_scales = (
+            tuple(alloc((c, self.n_out), np.float32) for c in counts)
+            if self._use_fp16_storage else None
         )
-        self._proxy_q_dev = self._proxy_q_shards[0]
-        self._proxy_u_dev = self._proxy_u_shards[0]
+        self._proxy_q_dev, self._proxy_u_dev = (
+            self._proxy_q_shards[0], self._proxy_u_shards[0]
+        )

@@ -47,8 +47,6 @@ _GL32_X, _GL32_W = leggauss(32)
 
 
 class _ParetoDMKLevelSpec(NamedTuple):
-    """Per-level 3D plane-wave discretization spec for :class:`FastNativeBoxDMK`."""
-
     level: int
     box_extent: float
     sigma_fine: float
@@ -60,8 +58,6 @@ class _ParetoDMKLevelSpec(NamedTuple):
 
 
 class _ParetoDMKPlanSpec(NamedTuple):
-    """Multilevel 3D DMK kernel-splitting and plane-wave plan."""
-
     root_extent: float
     nlevels: int
     eps: float
@@ -73,7 +69,6 @@ class _ParetoDMKPlanSpec(NamedTuple):
 def _pareto_root_window_params(
     sig: float, r_trunc: float
 ) -> tuple[float, float, float]:
-    """Return ``(r_mid, s_win, r_support)`` for the smooth 3D root taper."""
     bw = min(max(r_trunc / (math.sqrt(3.0) * sig) + 0.5, 6.0), 9.0)
     r_mid = r_trunc + bw * sig
     return r_mid, sig, r_mid + bw * sig
@@ -82,7 +77,6 @@ def _pareto_root_window_params(
 def _make_trap_grid(
     h_pw: float, k_target: float
 ) -> tuple[int, float, float, np.ndarray]:
-    """Construct symmetric odd 1D trapezoidal Fourier grid."""
     nh = max(1, math.ceil(k_target / h_pw))
     return (
         2 * nh + 1, h_pw, float(nh * h_pw),
@@ -93,18 +87,17 @@ def _make_trap_grid(
 def _pareto_select_dmk_plan(
     root_extent: float, nlevels: int, eps: float
 ) -> _ParetoDMKPlanSpec:
-    """Select 3D scalar DMK splitting scales and Fourier plane-wave grids."""
     l_r, eps_f = float(root_extent), float(eps)
     beta_x = _SQRT2 * float(erfcinv(0.2 * eps_f))
     beta_k = max(beta_x, 2.0)
     for _ in range(6):
-        arg = (2.0 / (3.0 * beta_k * beta_k)) / (0.1 * eps_f)
-        beta_k = math.sqrt(2.0 * math.log(max(arg, math.e)))
+        arg = max((2.0 / (3.0 * beta_k * beta_k)) / (0.1 * eps_f), math.e)
+        beta_k = math.sqrt(2.0 * math.log(arg))
     sig_r = l_r / beta_x
-    _, _, r_supp = _pareto_root_window_params(sig_r, math.sqrt(3.0) * l_r)
-    h_r = (2.0 * math.pi) / (l_r + r_supp)
+    r_supp = _pareto_root_window_params(sig_r, math.sqrt(3.0) * l_r)[2]
     root_s = _ParetoDMKLevelSpec(
-        -1, l_r, sig_r, math.inf, *_make_trap_grid(h_r, beta_k / sig_r)
+        -1, l_r, sig_r, math.inf,
+        *_make_trap_grid((2.0 * math.pi) / (l_r + r_supp), beta_k / sig_r),
     )
     diffs = tuple(
         _ParetoDMKLevelSpec(
@@ -121,65 +114,56 @@ def _eval_pareto_diff_fourier_3d(
     k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
     sigma_fine: float, sigma_coarse: float,
 ) -> np.ndarray:
-    """Evaluate 3D Laplace/Yukawa DMK difference Fourier symbol."""
     k2 = k_grid[0] ** 2 + k_grid[1] ** 2 + k_grid[2] ** 2
     sf2, sc2 = 0.5 * sigma_fine * sigma_fine, 0.5 * sigma_coarse * sigma_coarse
-    if kernel == "laplace":
-        ef, ds = np.exp(-sf2 * k2), sc2 - sf2
-        arg = ds * k2
-        sm, out = arg < 1e-4, np.empty_like(k2)
-        if np.any(sm):
-            a = arg[sm]
-            out[sm] = ef[sm] * ds * (1.0 - 0.5 * a + a * a / 6.0 - a**3 / 24.0)
-        if np.any(~sm):
-            out[~sm] = (ef[~sm] - np.exp(-sc2 * k2[~sm])) / k2[~sm]
-        return out
-    l2 = float(kappa) ** 2
-    return (np.exp(-sf2 * (k2 + l2)) - np.exp(-sc2 * (k2 + l2))) / (k2 + l2)
+    if kernel != "laplace":
+        l2 = float(kappa) ** 2
+        return (np.exp(-sf2 * (k2 + l2)) - np.exp(-sc2 * (k2 + l2))) / (k2 + l2)
+    ds, arg = sc2 - sf2, (sc2 - sf2) * k2
+    sm = arg < 1e-4
+    a = np.where(sm, arg, 0.0)
+    return np.where(
+        sm,
+        np.exp(-sf2 * k2) * ds * (1.0 - 0.5 * a + a * a / 6.0 - a**3 / 24.0),
+        (np.exp(-sf2 * k2) - np.exp(-sc2 * k2)) / np.where(sm, 1.0, k2),
+    )
 
 
 @lru_cache(maxsize=64)
 def _cached_root_radial_quad_3d(
     kernel: str, kappa: float, sig: float, rt: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cached 3D smooth-windowed root radial nodes and weights."""
     r_mid, s_w, r_sup = _pareto_root_window_params(sig, rt)
-    n_p = max(16, math.ceil(r_sup / max(0.35 * sig, 0.05 * rt)))
-    ed = np.linspace(0.0, r_sup, n_p + 1)
+    nseg = max(16, math.ceil(r_sup / max(0.35 * sig, 0.05 * rt)))
+    ed = np.linspace(0.0, r_sup, nseg + 1)
     md, hl = 0.5 * (ed[:-1] + ed[1:]), 0.5 * (ed[1:] - ed[:-1])
     r = (md[:, None] + hl[:, None] * _GL32_X[None]).ravel()
     w = (hl[:, None] * _GL32_W[None]).ravel()
     inv_sw = 1.0 / (_SQRT2 * s_w)
     win = 0.5 * (erfc((r - r_mid) * inv_sw) - erfc((r + r_mid) * inv_sw))
-    w_s = np.empty_like(r)
     c0 = 1.0 / (2.0 * math.pi * math.sqrt(2.0 * math.pi) * sig)
     if kernel == "laplace":
         x = r / (_SQRT2 * sig)
-        sm = x < 1e-4
-        if np.any(sm):
-            x2 = x[sm] ** 2
-            w_s[sm] = c0 * (1.0 - x2 / 3.0 + x2 * x2 / 10.0 - x2**3 / 42.0)
-        if np.any(~sm):
-            w_s[~sm] = erf(x[~sm]) / (4.0 * math.pi * r[~sm])
+        sm, x2 = x < 1e-4, x * x
+        w_s = np.where(
+            sm, c0 * (1.0 - x2 / 3.0 + x2 * x2 / 10.0 - x2**3 / 42.0),
+            erf(x) / (4.0 * math.pi * np.where(sm, 1.0, r)),
+        )
     else:
         lam = float(kappa)
         ls, u, lr = lam * sig / _SQRT2, r / (_SQRT2 * sig), lam * r
         e_ul = np.exp(-u * u - ls * ls)
         tp = e_ul * erfcx(u + ls)
-        tm = (
-            np.exp(-lr) * erfc(ls - u) if np.all(ls - u >= -6.0)
-            else np.where(
-                ls - u >= 0.0, e_ul * erfcx(ls - u),
-                2.0 * np.exp(-lr) - e_ul * erfcx(u - ls),
-            )
+        tm = np.where(
+            ls - u >= 0.0,
+            e_ul * erfcx(np.where(ls - u >= 0.0, ls - u, 0.0)),
+            2.0 * np.exp(-lr) - e_ul * erfcx(np.where(ls - u < 0.0, u - ls, 0.0)),
         )
         sm = r < 1e-6 * sig
-        if np.any(sm):
-            w_s[sm] = math.exp(-ls * ls) * c0 - (lam / (4.0 * math.pi)) * float(
-                erfc(ls)
-            )
-        if np.any(~sm):
-            w_s[~sm] = (tm - tp) / (8.0 * math.pi * r[~sm])
+        w_s = np.where(
+            sm, math.exp(-ls * ls) * c0 - (lam / (4.0 * math.pi)) * float(erfc(ls)),
+            (tm - tp) / (8.0 * math.pi * np.where(sm, 1.0, r)),
+        )
     return _f64(r), _f64(4.0 * math.pi * (r * r) * w_s * win * w)
 
 
@@ -188,7 +172,6 @@ def _eval_pareto_root_fourier_3d(
     k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
     sigma_root: float, r_trunc: float,
 ) -> np.ndarray:
-    """Evaluate smoothly truncated 3D Laplace/Yukawa root Fourier symbol."""
     kn = np.sqrt(k_grid[0] ** 2 + k_grid[1] ** 2 + k_grid[2] ** 2)
     uk, inv = np.unique(kn.ravel(), return_inverse=True)
     rn, wt = _cached_root_radial_quad_3d(
@@ -196,8 +179,7 @@ def _eval_pareto_root_fourier_3d(
     )
     vals = np.empty(uk.size, dtype=np.float64)
     for i0 in range(0, uk.size, 512):
-        i1 = min(uk.size, i0 + 512)
-        vals[i0:i1] = np.sinc(np.outer(uk[i0:i1], rn) * _INV_PI) @ wt
+        vals[i0 : i0 + 512] = np.sinc(np.outer(uk[i0 : i0 + 512], rn) * _INV_PI) @ wt
     return vals[inv].reshape(kn.shape)
 
 
@@ -205,15 +187,13 @@ def _eval_pareto_root_fourier_3d(
 def _select_dmk_proxy_order(
     k_max_times_b: float, sigma_fine_over_b: float, tol: float
 ) -> int:
-    """Select smallest even GL proxy order ``P`` for kernel-weighted PWs."""
     kbm, sfb, tgt = float(k_max_times_b), float(sigma_fine_over_b), 0.3 * float(tol)
     ut, kbs = np.linspace(-1.0, 1.0, 65), np.linspace(0.0, kbm, 25)[1:]
     damp = np.exp(-0.5 * (sfb * kbs) ** 2)
     for pev in range(8, 74, 2):
         xi = leggauss(pev)[0]
-        lm = evaluate_lagrange_basis_1d_all(
-            xi, ut, weights=barycentric_lagrange_weights(xi)
-        ).T
+        bw = barycentric_lagrange_weights(xi)
+        lm = evaluate_lagrange_basis_1d_all(xi, ut, weights=bw).T
         worst = 0.0
         for kb, df in zip(kbs, damp, strict=True):
             om = 0.5 * float(kb)
@@ -231,7 +211,6 @@ def _select_dmk_proxy_order(
 def _build_dmk_1d_transfer_mats(
     q: int, p_proxy: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Cached 1D GL proxy transfer matrices ``(den2pc, pc2pot, c2p0..p2c1)``."""
     xq, (xip, wp) = 0.5 * leggauss(q)[0], leggauss(p_proxy)
     xp, wp_u = 0.5 * xip, 0.5 * wp
     bwq, bwp = barycentric_lagrange_weights(xq), barycentric_lagrange_weights(xp)
@@ -250,7 +229,6 @@ def _build_dmk_1d_transfer_mats(
 def _build_dmk_sym_pw_mats(
     p_proxy: int, n_pw: int, h_pw_times_b: float
 ) -> tuple[np.ndarray, ...]:
-    """Cached real parity-folded PW transforms and 1D colleague shift tables."""
     xph, mh = 0.5 * leggauss(p_proxy)[0][: p_proxy // 2], n_pw // 2
     kh = np.arange(mh + 1, dtype=np.float64) * float(h_pw_times_b)
     kf = np.arange(-mh, mh + 1, dtype=np.float64) * float(h_pw_times_b)
@@ -265,10 +243,9 @@ def _build_dmk_sym_pw_mats(
 def _octant_einsum_3d(
     m0: np.ndarray, m1: np.ndarray, oi: int, arr: np.ndarray
 ) -> np.ndarray:
-    """Contract 3D tensor with per-axis octant matrices ``(m0, m1)``."""
     return np.einsum(
-        "ai,bj,ck,ijk->abc", m1 if (oi & 4) else m0, m1 if (oi & 2) else m0,
-        m1 if (oi & 1) else m0, arr,
+        "ai,bj,ck,ijk->abc", m1 if (oi & 4) else m0,
+        m1 if (oi & 2) else m0, m1 if (oi & 1) else m0, arr,
     )
 
 
@@ -276,7 +253,6 @@ def _apply_axis3_dmk(
     self: Any, m0: np.ndarray, m1: np.ndarray, src: np.ndarray,
     octs: np.ndarray | None, scale: float, ni: int, no: int, tag: str | None,
 ) -> np.ndarray:
-    """Apply separable 3D uniform or octant-selected contractions via Loopty."""
     from volumential.fmm._pareto_kernels import native_c_pareto_kernel
 
     nb = int(src.shape[0])
@@ -330,7 +306,8 @@ class FastNativeBoxDMK:
             self._p2c_0, self._p2c_1,
         ) = _build_dmk_1d_transfer_mats(self.quad_order, self.proxy_order)
         self._leaf2p_0, self._leaf2p_1, self._p2leaf_0, self._p2leaf_1 = (
-            _f64(a @ b) for a, b in (
+            _f64(a @ b)
+            for a, b in (
                 (self._c2p_0, self._den2pc), (self._c2p_1, self._den2pc),
                 (self._pc2pot, self._p2c_0), (self._pc2pot, self._p2c_1),
             )
@@ -342,12 +319,14 @@ class FastNativeBoxDMK:
             cf, sf, ci, si = pm[:4]
             ph, qh = self.proxy_order // 2, self.quad_order // 2
             dh, mh = self._den2pc[ph:, :qh][::-1], self._pc2pot[:qh, ph:][:, ::-1]
-            return tuple(_f64(m) for m in (
-                cf @ (self._den2pc[:ph, :qh] + dh),
-                sf @ (self._den2pc[:ph, :qh] - dh),
-                (self._pc2pot[:qh, :ph] + mh) @ ci,
-                (self._pc2pot[:qh, :ph] - mh) @ si,
-            ))
+            return tuple(
+                _f64(m) for m in (
+                    cf @ (self._den2pc[:ph, :qh] + dh),
+                    sf @ (self._den2pc[:ph, :qh] - dh),
+                    (self._pc2pot[:qh, :ph] + mh) @ ci,
+                    (self._pc2pot[:qh, :ph] - mh) @ si,
+                )
+            )
 
         def _eval_kft(sp: _ParetoDMKLevelSpec, is_r: bool) -> np.ndarray:
             return self._build_half_kft(
@@ -377,9 +356,11 @@ class FastNativeBoxDMK:
             b0, b1 = int(tree.level_starts[lv]), int(tree.level_starts[lv + 1])
             isl = _i32(tree.box_is_leaf[b0:b1])
             self._level_box_is_leaf.append(isl)
-            self._level_box_slot.append(_i32(np.where(
-                isl == 1, tree.box_to_leaf[b0:b1], tree.box_to_internal[b0:b1]
-            )))
+            self._level_box_slot.append(
+                _i32(np.where(
+                    isl == 1, tree.box_to_leaf[b0:b1], tree.box_to_internal[b0:b1]
+                ))
+            )
             im = isl == 0
             if np.any(im):
                 iids = tree.box_to_internal[b0:b1][im]
@@ -394,7 +375,7 @@ class FastNativeBoxDMK:
                         np.where(v, tree.box_to_internal[cs], -1),
                     ))
                     self._parent_level_meta[lv] = (
-                        _i32(tree.box_to_internal[pb]), ci, csl
+                        _i32(tree.box_to_internal[pb]), ci, csl,
                     )
             else:
                 self._level_int_ranges.append((0, 0))
@@ -431,8 +412,9 @@ class FastNativeBoxDMK:
         else:
             self._unit_local_finest = self._unit_local_coarse = None
             if tree.max_level in self._same_topos:
-                hm = tree.root_extent * (0.5**tree.max_level)
-                self._local_sog_finest[tree.max_level] = _mk(hm, sr_f, cross=False)
+                self._local_sog_finest[tree.max_level] = _mk(
+                    tree.root_extent * (0.5**tree.max_level), sr_f, cross=False
+                )
             clvs = {lv for lv in self._same_topos if lv < tree.max_level}
             if need_c:
                 for grp in (tree.cross_list1_c2f, tree.cross_list1_f2c):
@@ -447,11 +429,9 @@ class FastNativeBoxDMK:
         self.last_timing: ParetoVolumeTiming | None = None
 
     def _dmk_tmp(self, slot: str, shape: tuple[int, ...]) -> np.ndarray:
-        """Return a reusable scratch buffer for small DMK tensors (<= 1 MiB)."""
         if 8 * math.prod(shape) <= 1_000_000:
             key = (slot, shape)
-            arr = self._dmk_buf_pool.get(key)
-            if arr is None:
+            if (arr := self._dmk_buf_pool.get(key)) is None:
                 arr = np.empty(shape, float)
                 if len(self._dmk_buf_pool) < 12:
                     self._dmk_buf_pool[key] = arr
@@ -462,15 +442,16 @@ class FastNativeBoxDMK:
         self, k_1d: np.ndarray, h_pw: float, *, is_root: bool,
         sigma_fine: float, sigma_coarse: float,
     ) -> np.ndarray:
-        """Build real half-spectrum ``(npw, npw, nh)`` kernel FT table."""
         kx, ky, kz = np.meshgrid(
             k_1d, k_1d, k_1d[int(k_1d.size) // 2 :], indexing="ij"
         )
         hat = (
             _eval_pareto_root_fourier_3d(
-                self.kernel, self.kappa, (kx, ky, kz), sigma_fine,
-                math.sqrt(3.0) * self.tree.root_extent,
-            ) if is_root else _eval_pareto_diff_fourier_3d(
+                self.kernel, self.kappa, (kx, ky, kz),
+                sigma_fine, math.sqrt(3.0) * self.tree.root_extent,
+            )
+            if is_root
+            else _eval_pareto_diff_fourier_3d(
                 self.kernel, self.kappa, (kx, ky, kz), sigma_fine, sigma_coarse
             )
         )
@@ -480,10 +461,9 @@ class FastNativeBoxDMK:
 
     def _run_tree_pass_loopty(
         self, p_ids: np.ndarray, ch_isl: np.ndarray, ch_slot: np.ndarray,
-        leaf_vol: float, f_2d: np.ndarray, int_buf: np.ndarray, out: np.ndarray,
-        *, upward: bool,
+        leaf_vol: float, f_2d: np.ndarray, int_buf: np.ndarray,
+        out: np.ndarray, *, upward: bool,
     ) -> None:
-        """Execute DMK upward or downward octant proxy pass via Loopty."""
         q, p, np_ = self.quad_order, self.proxy_order, int(p_ids.size)
         if np_ == 0:
             return
@@ -494,14 +474,14 @@ class FastNativeBoxDMK:
             (
                 (1, self._leaf2p_0, self._leaf2p_1, f_2d, leaf_vol, q, p),
                 (0, self._c2p_0, self._c2p_1, int_buf, 1.0, p, p),
-            ) if upward else (
+            )
+            if upward else (
                 (1, self._p2leaf_0, self._p2leaf_1, out, 1.0, p, q),
                 (0, self._p2c_0, self._p2c_1, int_buf, 1.0, p, p),
             )
         )
         for is_l, m0, m1, ab, sc, ni, no in specs:
-            mask = ch_isl == is_l
-            if not np.any(mask):
+            if not np.any(mask := ch_isl == is_l):
                 continue
             slots, octs, pars = ch_slot[mask], o2d[mask], p2d[mask]
             nc = int(slots.size)
@@ -522,10 +502,9 @@ class FastNativeBoxDMK:
 
     def _run_pw_level_numpy(
         self, lev: int, topo: SparseSweepTopology, pw_mats: tuple[np.ndarray, ...],
-        kft: np.ndarray, f_2d: np.ndarray, int_pc: np.ndarray, int_pp: np.ndarray,
-        out: np.ndarray,
+        kft: np.ndarray, f_2d: np.ndarray, int_pc: np.ndarray,
+        int_pp: np.ndarray, out: np.ndarray,
     ) -> None:
-        """Pure-NumPy exact reference for one DMK plane-wave level."""
         _, _, _, _, sfr, sfi, shr, shi = pw_mats
         npw, nh, p = int(sfr.size), int(shr.size), self.proxy_order
         xp = 0.5 * leggauss(p)[0]
@@ -546,7 +525,8 @@ class FastNativeBoxDMK:
                 (bl**3) * _octant_einsum_3d(
                     self._den2pc, self._den2pc, 0,
                     f_2d[si].reshape((self.quad_order,) * 3),
-                ) if isl[b] == 1 else int_pc[si].reshape(p, p, p)
+                )
+                if isl[b] == 1 else int_pc[si].reshape(p, p, p)
             )
             pw0[b] = np.einsum("ai,bj,ck,ijk->abc", ef, ef, eh, pc)
 
@@ -556,13 +536,14 @@ class FastNativeBoxDMK:
             dst = np.zeros((no, npw, npw, nh), np.complex128)
             sh_b = sh[(None,) * ax + (slice(None),) + (None,) * (2 - ax)]
             for col, fac in ((1, 1.0), (0, sh_b), (2, np.conj(sh_b))):
-                msk = nbr[:, col] >= 0
-                if np.any(msk):
+                if np.any(msk := nbr[:, col] >= 0):
                     dst[msk] += fac * src[nbr[msk, col]]
             return dst
 
-        loc = _sh(_sh(_sh(pw0, topo.x_nbr, sh_f, 0, n1), topo.y_nbr, sh_f, 1, n2),
-                  topo.z_nbr, sh_h, 2, n0) * kft[None]
+        loc = _sh(
+            _sh(_sh(pw0, topo.x_nbr, sh_f, 0, n1), topo.y_nbr, sh_f, 1, n2),
+            topo.z_nbr, sh_h, 2, n0,
+        ) * kft[None]
         for b in range(n0):
             pp = np.real(np.einsum("ia,jb,kc,abc->ijk", efi, efi, ehi, loc[b]))
             if isl[b] == 1:
@@ -578,7 +559,6 @@ class FastNativeBoxDMK:
         lf_mats: tuple[np.ndarray, ...] | None, kft: np.ndarray, f_2d: np.ndarray,
         pc_lev: np.ndarray, int_buf: np.ndarray, out: np.ndarray,
     ) -> None:
-        """Execute one DMK plane-wave level pass via Loopty Native-C kernels."""
         from volumential.fmm._pareto_kernels import native_c_pareto_kernel
 
         cf, sf, ci, si, sfr, sfi, shr, shi = pw_mats
@@ -638,8 +618,11 @@ class FastNativeBoxDMK:
         src_l: np.ndarray | None = None
         if l_idx.size:
             rlf = _f64(f_2d[slot[l_idx]])
-            src_l = rlf if lf_mats is not None else _apply_axis3_dmk(
-                self, self._den2pc, self._den2pc, rlf, None, leaf_vol, q, p, None
+            src_l = (
+                rlf if lf_mats is not None
+                else _apply_axis3_dmk(
+                    self, self._den2pc, self._den2pc, rlf, None, leaf_vol, q, p, None
+                )
             )
         xt, yt, zt = _get_split_topo(topo)
         ksx = native_c_pareto_kernel("dmk_pw_shift_x", "<f8", parallel=(n1 >= 4))
@@ -653,15 +636,14 @@ class FastNativeBoxDMK:
         for kz0 in range(0, nh, hchk):
             kz1 = min(nh, kz0 + hchk)
             nhs = kz1 - kz0
-            czf, szf, czi, szi = (
-                _f64(cf[kz0:kz1]), _f64(sf[kz0:kz1]),
-                _f64(ci[:, kz0:kz1]), _f64(si[:, kz0:kz1]),
-            )
-            lczf, lszf, lczi, lszi = (
-                (_f64(lf_mats[0][kz0:kz1]), _f64(lf_mats[1][kz0:kz1]),
-                 _f64(lf_mats[2][:, kz0:kz1]), _f64(lf_mats[3][:, kz0:kz1]))
-                if lf_mats is not None else (czf, szf, czi, szi)
-            )
+            czf, szf = _f64(cf[kz0:kz1]), _f64(sf[kz0:kz1])
+            czi, szi = _f64(ci[:, kz0:kz1]), _f64(si[:, kz0:kz1])
+            if lf_mats is not None:
+                lczf, lszf = _f64(lf_mats[0][kz0:kz1]), _f64(lf_mats[1][kz0:kz1])
+                lczi = _f64(lf_mats[2][:, kz0:kz1])
+                lszi = _f64(lf_mats[3][:, kz0:kz1])
+            else:
+                lczf, lszf, lczi, lszi = czf, szf, czi, szi
             p0r, p0i = np.empty((n0, npw, npw, nhs)), np.empty((n0, npw, npw, nhs))
             for ia, buf, na, cz_, sz_, cf_, sf_, sc_, chk in (
                 (i_idx, src_i, p, czf, szf, cf, sf, 1.0, ichk),
@@ -699,7 +681,8 @@ class FastNativeBoxDMK:
                 )
                 ksz(
                     p2r.reshape(n2, nkx * npw, 1, nhs),
-                    p2i.reshape(n2, nkx * npw, 1, nhs), *zt, shrs, shis,
+                    p2i.reshape(n2, nkx * npw, 1, nhs),
+                    *zt, shrs, shis,
                     lr.reshape(n0, nkx * npw, 1, nhs),
                     li.reshape(n0, nkx * npw, 1, nhs),
                     _f64(kft[kx0:kx1, :, kz0:kz1]).reshape(nkx * npw, nhs),
@@ -710,7 +693,7 @@ class FastNativeBoxDMK:
             loc_r = p0r.reshape(n0, npw * npw, nhs)
             loc_i = p0i.reshape(n0, npw * npw, nhs)
             for ia, dst_a, is_lf, chk in (
-                (i_idx, int_buf, False, ichk), (l_idx, out, True, lchk)
+                (i_idx, int_buf, False, ichk), (l_idx, out, True, lchk),
             ):
                 for c0 in range(0, int(ia.size), chk):
                     sub = ia[c0 : min(int(ia.size), c0 + chk)]
@@ -727,9 +710,10 @@ class FastNativeBoxDMK:
                         )
                         val = (
                             _apply_axis3_dmk(
-                                self, self._pc2pot, self._pc2pot, pp, None, 1.0,
-                                p, q, None,
-                            ) if is_lf else pp
+                                self, self._pc2pot, self._pc2pot, pp, None,
+                                1.0, p, q, None,
+                            )
+                            if is_lf else pp
                         )
                     dst_a[slot[sub]] += val
             del p0r, p0i, loc_r, loc_i
@@ -754,8 +738,7 @@ class FastNativeBoxDMK:
             fl = 0
             lvs = range(tr.max_level - 1, -1, -1) if upward else range(tr.max_level)
             for pl in lvs:
-                meta = self._parent_level_meta.get(pl)
-                if meta is None:
+                if (meta := self._parent_level_meta.get(pl)) is None:
                     continue
                 pids, cisl, csl = meta
                 lvol = (tr.root_extent * (0.5 ** (pl + 1))) ** 3 if upward else 1.0
@@ -767,8 +750,7 @@ class FastNativeBoxDMK:
                     for ip in range(int(pids.size)):
                         pv = ibuf[int(pids[ip])].reshape(p, p, p)
                         for oi in range(8):
-                            kd = int(cisl[ip, oi])
-                            if kd < 0:
+                            if (kd := int(cisl[ip, oi])) < 0:
                                 continue
                             s = int(csl[ip, oi])
                             if upward:
@@ -776,7 +758,8 @@ class FastNativeBoxDMK:
                                     lvol * _octant_einsum_3d(
                                         self._den2pc, self._den2pc, 0,
                                         f_2d[s].reshape(q, q, q),
-                                    ) if kd == 1 else ibuf[s].reshape(p, p, p)
+                                    )
+                                    if kd == 1 else ibuf[s].reshape(p, p, p)
                                 )
                                 pv += _octant_einsum_3d(
                                     self._c2p_0, self._c2p_1, oi, spc
@@ -814,9 +797,7 @@ class FastNativeBoxDMK:
                     pcf = np.zeros_like(ibuf)
                     if i1 > i0:
                         pcf[i0:i1] = pc_src
-                self._run_pw_level_numpy(
-                    ltag, topo, pwm, kft, f_2d, pcf, ibuf, out
-                )
+                self._run_pw_level_numpy(ltag, topo, pwm, kft, f_2d, pcf, ibuf, out)
 
         def _pop_pc(idx: int) -> np.ndarray:
             i0, i1 = self._level_int_ranges[idx]
@@ -877,8 +858,7 @@ class FastNativeBoxDMK:
                     self._unit_local_coarse if self.kernel == "laplace" else None,
                     self._local_sog_coarse, f_2d, out, self.backend,
                 )
-        t_cross = time.perf_counter() - tc0
-        ttot = time.perf_counter() - tt0
+        t_cross, ttot = time.perf_counter() - tc0, time.perf_counter() - tt0
         self.last_timing = ParetoVolumeTiming(
             self.setup_time_s, t_near, t_far, t_cross, ttot, flops,
             (flops / max(ttot, 1e-12)) * 1e-9, _read_vmhwm_mb(),

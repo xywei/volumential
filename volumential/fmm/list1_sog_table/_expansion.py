@@ -36,7 +36,6 @@ _SUPPORTED_SOG_KERNELS = frozenset({"laplace", "yukawa", "helmholtz"})
 def _validate_kernel_and_param(
     kernel: str, param: float
 ) -> tuple[str, float, np.dtype[Any]]:
-    """Validate *kernel* and *param* via canonical registry."""
     msg = f"unsupported kernel={kernel!r}; expected laplace/yukawa/helmholtz"
     try:
         kind = resolve_kernel(str(kernel).lower().strip()).name
@@ -58,7 +57,6 @@ def _validate_kernel_and_param(
 
 @lru_cache(maxsize=64)
 def _gl_first_derivative_1d(q_order: int) -> np.ndarray:
-    """Return exact 1D first-derivative matrix on GL nodes in ``[-0.5, 0.5]``."""
     q = int(q_order)
     if q <= 1:
         return np.zeros((q, q), float)
@@ -73,21 +71,18 @@ def _gl_first_derivative_1d(q_order: int) -> np.ndarray:
 
 @lru_cache(maxsize=64)
 def _gl_second_derivative_1d(q_order: int) -> np.ndarray:
-    """Return exact 1D second-derivative matrix on GL nodes in ``[-0.5, 0.5]``."""
     d1 = _gl_first_derivative_1d(int(q_order))
     return np.ascontiguousarray(d1 @ d1, float)
 
 
 def _centrosymmetric_parity_blocks(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Split a centrosymmetric ``(q, q)`` matrix into exact even/odd blocks."""
     q = int(mat.shape[0])
     qh, qev = q // 2, (q + 1) // 2
     eb, ob = np.empty((qev, qev), mat.dtype), np.empty((qh, qh), mat.dtype)
     if qh > 0:
         rev = mat[:, q - 1 : q - 1 - qh : -1]
-        eb[:, :qh], ob[:, :] = (
-            0.5 * (mat[:qev, :qh] + rev[:qev]), 0.5 * (mat[:qh, :qh] - rev[:qh])
-        )
+        eb[:, :qh] = 0.5 * (mat[:qev, :qh] + rev[:qev])
+        ob[:, :] = 0.5 * (mat[:qh, :qh] - rev[:qh])
     if q & 1:
         eb[:, qh] = mat[:qev, qh]
     return np.ascontiguousarray(eb), np.ascontiguousarray(ob)
@@ -96,7 +91,6 @@ def _centrosymmetric_parity_blocks(mat: np.ndarray) -> tuple[np.ndarray, np.ndar
 def _apply_parity_1d_last(
     arr: np.ndarray, e_blk: np.ndarray, o_blk: np.ndarray
 ) -> np.ndarray:
-    """Apply parity-folded centrosymmetric operator along the last axis."""
     q, qh = int(arr.shape[-1]), int(arr.shape[-1]) // 2
     dt = np.result_type(arr.dtype, e_blk.dtype)
     a, out = np.asarray(arr, dtype=dt), np.empty(arr.shape, dtype=dt)
@@ -104,9 +98,8 @@ def _apply_parity_1d_last(
         lo, hi = a[..., :qh], a[..., q - 1 : q - 1 - qh : -1]
         ve = np.concatenate([lo + hi, a[..., qh : qh + 1]], -1) if q & 1 else lo + hi
         ye, yo = ve @ e_blk.T, (lo - hi) @ o_blk.T
-        out[..., :qh], out[..., q - 1 : q - 1 - qh : -1] = (
-            ye[..., :qh] + yo, ye[..., :qh] - yo,
-        )
+        out[..., :qh] = ye[..., :qh] + yo
+        out[..., q - 1 : q - 1 - qh : -1] = ye[..., :qh] - yo
         if q & 1:
             out[..., qh] = ye[..., qh]
     else:
@@ -117,7 +110,6 @@ def _apply_parity_1d_last(
 def _apply_laplacian_nd_numpy(
     arr_nd: np.ndarray, d2_e: np.ndarray, d2_o: np.ndarray, dim: int
 ) -> np.ndarray:
-    """Apply exact 2D/3D box Laplacian via parity-folded ``D2``."""
     out = _apply_parity_1d_last(arr_nd, d2_e, d2_o)
     for ax in range(-dim, -1):
         out = out + np.swapaxes(
@@ -130,7 +122,6 @@ def _add_laplacian_tail_numpy(
     out_nd: np.ndarray, f_nd: np.ndarray, tail: tuple[float, float, float],
     d2_e: np.ndarray, d2_o: np.ndarray, dim: int,
 ) -> None:
-    """Accumulate ``c0*f + c1*Lap(f) + c2*Lap^2(f)`` into *out_nd*."""
     c0, c1, c2 = tail
     if c0 != 0.0:
         out_nd += c0 * f_nd
@@ -198,8 +189,6 @@ class SOGKernelExpansion:
 
 
 class _PackedTermGroup(NamedTuple):
-    """Compact packed 1D factors for one homogeneous term group."""
-
     is_complex: bool
     q: int
     q_ev: int
@@ -219,17 +208,14 @@ class _PackedTermGroup(NamedTuple):
 
     @property
     def n_coupled(self) -> int:
-        """Number of terms with active off-box neighbor couplings."""
         return int(np.sum(self.off_mode > 0))
 
     @property
     def n_self_only(self) -> int:
-        """Number of terms that act only on the self box."""
         return int(np.sum(self.off_mode == 0))
 
     @property
     def nbytes(self) -> int:
-        """Total array storage bytes held by this packed group."""
         return int(sum(a.nbytes for a in self[5:]))
 
 
@@ -272,7 +258,6 @@ def _compute_sog_memory_report(
     real_grp: _PackedTermGroup, cplx_grp: _PackedTermGroup | None,
     d2_e: np.ndarray, d2_o: np.ndarray, extra_bytes: int = 0,
 ) -> SOGMemoryReport:
-    """Build exact :class:`SOGMemoryReport` for List 1 table or Pareto engine."""
     n_q, n_nbr, isz = q**dim, 3**dim, int(dtype.itemsize)
     d1, cn = n_q * n_q * isz, cplx_grp.n_terms if cplx_grp else 0
     tb = (
@@ -294,7 +279,6 @@ def _compute_sog_flop_report(
     real_grp: _PackedTermGroup, cplx_grp: _PackedTermGroup | None, *,
     input_is_complex: bool = False,
 ) -> SOGFlopReport:
-    """Build exact :class:`SOGFlopReport` for ``dim``-stage separable apply."""
     n_q, nqr, qev, qod = q**dim, q ** (dim - 1), (q + 1) // 2, q // 2
     pf, pa = qev * qev + qod * qod, 4 * qod
 
@@ -330,14 +314,12 @@ def _compute_sog_flop_report(
 
 
 def _sog_t_max(q: int, tol: float, cross_level_margin: bool) -> float:
-    """Return upper Gaussian frequency cutoff ``t_max`` for GL order *q*."""
     db = 0.5 * (1.0 - float(leggauss(q)[0][-1]))
     db *= 0.5 if cross_level_margin else 1.0
     return max(1.6 * math.sqrt(math.log(25.0 / tol)) / db, 50.0 * q)
 
 
 def _sog_w(t: np.ndarray, hs: float, dim: int) -> np.ndarray:
-    """Return 2D/3D Laplace trapezoidal SOG base weights for frequencies *t*."""
     return (
         (hs * t) / (2.0 * math.pi**1.5)
         if dim == 3 else np.full(t.size, hs / (2.0 * math.pi))
@@ -347,14 +329,15 @@ def _sog_w(t: np.ndarray, hs: float, dim: int) -> np.ndarray:
 def _trap_tail_moments(
     h_s: float, k_max: int, dim: int, p2_s: float
 ) -> tuple[float, float, float]:
-    """Compute trapezoidal upper-tail moments ``(m0, m1, m2)`` for ``k > k_max``."""
     t_hi = np.exp(np.arange(k_max + 1, k_max + 221, dtype=np.float64) * h_s)
     a_hi = t_hi * t_hi
-    mb = _sog_w(t_hi, h_s, dim) * np.exp(p2_s / a_hi) * (
-        (math.pi / a_hi) ** (0.5 * dim)
+    mb = (
+        _sog_w(t_hi, h_s, dim) * np.exp(p2_s / a_hi)
+        * ((math.pi / a_hi) ** (0.5 * dim))
     )
-    return float(np.sum(mb)), float(np.sum(mb / (4.0 * a_hi))), float(
-        np.sum(mb / (32.0 * a_hi * a_hi))
+    return (
+        float(np.sum(mb)), float(np.sum(mb / (4.0 * a_hi))),
+        float(np.sum(mb / (32.0 * a_hi * a_hi))),
     )
 
 
@@ -362,7 +345,6 @@ def _hsvd_exponential_fit(
     f_samples: np.ndarray, u_max: float, tol: float, *,
     real_only: bool, sample_weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fit smooth uniform samples ``F(u_n)`` on ``[0, u_max]`` by exponentials."""
     n, lr = int(f_samples.size), int(f_samples.size) // 2
     u_m, sv, _ = svd(
         f_samples[np.arange(lr)[:, None] + np.arange(n - lr + 1)[None]],
@@ -404,8 +386,6 @@ def _hsvd_exponential_fit(
 
 
 class _UnitLaplaceSOGGrid(NamedTuple):
-    """Parameter-independent unit-box width grid shared by Laplace & Yukawa."""
-
     dim: int
     h_s: float
     k_split: int
@@ -426,7 +406,6 @@ class _UnitLaplaceSOGGrid(NamedTuple):
 def _unit_laplace_sog_grid(
     dim: int, quad_order: int, tol: float, cross_level_margin: bool = False
 ) -> _UnitLaplaceSOGGrid:
-    """Build and cache the parameter-independent unit-box Laplace/Yukawa grid."""
     rmax, umax = 2.0 * math.sqrt(float(dim)), 4.0 * float(dim)
     hs = (math.pi * math.pi) / (2.0 * math.log(100.0 / tol))
     kmax = math.ceil(math.log(_sog_t_max(quad_order, tol, cross_level_margin)) / hs)
@@ -437,8 +416,16 @@ def _unit_laplace_sog_grid(
     t_lo = np.exp(np.arange(ksp - 220, ksp, dtype=np.float64) * hs)
     a_lo, w_lo = t_lo * t_lo, _sog_w(t_lo, hs, dim)
     if dim == 3:
-        c_lo, b_lo = _hsvd_exponential_fit(
-            np.exp(-np.outer(ug, a_lo)) @ w_lo, umax, tol * 0.05, real_only=True
+        m_lo = max(6, math.ceil(0.6 * (-math.log10(tol))) + 2)
+        b_lo = np.ascontiguousarray(
+            0.5 * float(a_lo[-1]) * (leggauss(m_lo)[0] + 1.0), float
+        )
+        c_lo = np.asarray(
+            lstsq(
+                np.exp(-np.outer(ug, b_lo)), np.exp(-np.outer(ug, a_lo)) @ w_lo,
+                cond=1e-15, lapack_driver="gelsy",
+            )[0],
+            float,
         )
     else:
         cf, bf = _hsvd_exponential_fit(
@@ -449,28 +436,26 @@ def _unit_laplace_sog_grid(
             -(np.sum(np.exp(-ahr)) + np.sum(np.expm1(-a_lo))) * hs / (2.0 * math.pi)
         )
         if bf.size == 0 or float(bf[0]) > 1e-12:
-            b_lo = np.concatenate([[0.0], bf]).astype(float)
-            c_lo = np.concatenate([[c0], cf]).astype(float)
+            b_lo, c_lo = np.concatenate([[0.0], bf]), np.concatenate([[c0], cf])
         else:
             b_lo, c_lo = bf.copy(), cf.copy()
             b_lo[0], c_lo[0] = 0.0, c_lo[0] + c0
     sn = (kmax + 1) * hs
-    tail = (
-        0.5 * hs * math.exp(-2.0 * sn) / (-math.expm1(-2.0 * hs)),
-        0.125 * hs * math.exp(-4.0 * sn) / (-math.expm1(-4.0 * hs)),
-        (1.0 / 64.0) * hs * math.exp(-6.0 * sn) / (-math.expm1(-6.0 * hs)),
+    tail = tuple(
+        c * hs * math.exp(-k * sn) / (-math.expm1(-k * hs))
+        for c, k in ((0.5, 2.0), (0.125, 4.0), (1.0 / 64.0, 6.0))
     )
     return _UnitLaplaceSOGGrid(
         dim, hs, ksp, kmax, b_lo, a_mid,
         np.ascontiguousarray(np.concatenate([b_lo, a_mid])),
-        w_mid, c_lo, ug, np.exp(-np.outer(ug, b_lo)), a_lo, w_lo, tail,
+        w_mid, c_lo, ug, np.exp(-np.outer(ug, b_lo)), a_lo, w_lo,
+        (tail[0], tail[1], tail[2]),
     )
 
 
 def _yukawa_weights_on_unit_grid(
     grid: _UnitLaplaceSOGGrid, scaled_p: float
 ) -> tuple[np.ndarray, tuple[float, float, float]]:
-    """Compute Yukawa unit-box weights and tail moments on the Laplace grid."""
     p2q = 0.25 * scaled_p * scaled_p
     w_mid = grid.w_mid_lap * np.exp(-p2q / grid.a_mid)
     if grid.dim == 2 and p2q < 1e-3:
@@ -526,26 +511,26 @@ def build_sog_kernel_expansion(
     umax, u0 = 4.0 * float(dim), 1.0e-4
     hs = (math.pi * math.pi) / (2.0 * math.log(1000.0 / tol_f))
     kmax = math.ceil(math.log(_sog_t_max(q, tol_f, cross_level_margin)) / hs)
-    tmin = max(0.85, (0.72 if dim == 3 else 0.65) * sp)
+    tmin = max(0.85, 0.65 * sp)
     kmin = math.floor(math.log(tmin) / hs)
     t_mid = np.exp(np.arange(kmin, kmax + 1, dtype=np.float64) * hs)
     a_mid, p2q = t_mid * t_mid, 0.25 * sp * sp
     w_mid = _sog_w(t_mid, hs, dim) * np.exp(p2q / a_mid)
     ug = np.linspace(u0, umax, max(181, math.ceil(18.0 * tmin * tmin) | 1))
     rg = np.sqrt(ug)
-    k_hi = math.ceil(math.log(8.5 / math.sqrt(u0)) / hs)
-    t_all = np.exp(np.arange(kmin, k_hi + 1, dtype=np.float64) * hs)
-    a_all = t_all * t_all
-    gs = np.exp(-np.outer(ug, a_all)) @ (
-        _sog_w(t_all, hs, dim) * np.exp(p2q / a_all)
+    t_all = np.exp(
+        np.arange(kmin, math.ceil(math.log(8.5 / math.sqrt(u0)) / hs) + 1) * hs
     )
+    a_all = t_all * t_all
+    w_all = _sog_w(t_all, hs, dim) * np.exp(p2q / a_all)
+    gs = np.exp(-np.outer(ug, a_all)) @ w_all
     gex, swf = (
         (np.exp(1j * sp * rg) / (4.0 * math.pi * rg), 4.0 * math.pi * rg)
         if dim == 3 else (0.25j * hankel1(0, sp * rg), np.ones_like(rg))
     )
-    hsvd_tol = max(tol_f * 1e-2, 2e-14) if dim == 3 else max(tol_f * 5e-3, 5e-15)
+    htol = max(tol_f * 1e-2, 2e-14) if dim == 3 else max(tol_f * 5e-3, 5e-15)
     cr, br = _hsvd_exponential_fit(
-        gex - gs, umax - u0, hsvd_tol, real_only=False, sample_weights=swf,
+        gex - gs, umax - u0, htol, real_only=False, sample_weights=swf
     )
     tu = _trap_tail_moments(hs, kmax, dim, p2q)
     return SOGKernelExpansion(
@@ -591,10 +576,9 @@ def build_dmk_local_sog_expansion(
         raise ValueError(f"Helmholtz DMK requires k*h <= {MAX_HELMHOLTZ_KH}")
     tc = _sog_t_max(q, tol, cross_level_margin)
     t_min, t_max = 0.25 / (tc * tc), 0.5 * sigma_over_b * sigma_over_b
-    if kind == "yukawa" and param_b > 0.0:
-        t_max = min(t_max, math.log(100.0 / tol) / (param_b * param_b))
-    elif is_h and param_b > 0.0:
-        t_max = min(t_max, 1.5 / (param_b * param_b))
+    if param_b > 0.0 and kind in ("yukawa", "helmholtz"):
+        cap = (1.5 if is_h else math.log(100.0 / tol)) / (param_b * param_b)
+        t_max = min(t_max, cap)
     t_min = min(t_min, t_max)
     gam = compute_heat_tail_gammas(t_min, param_b, 2, is_helmholtz=is_h)
     pref = (4.0 * math.pi) ** (-0.5 * dim)
@@ -620,7 +604,7 @@ def build_dmk_local_sog_expansion(
             ac, wc = _rule(mc)
             df = np.abs(wc @ np.exp(-np.outer(ac, rt * rt)) - vref)
             err = max(float(np.trapezoid(df * rv, rt)), float(np.max(df * rv * rt)))
-            if err / vn <= 0.05 * tol:
+            if err <= 0.05 * tol * vn:
                 ra, rw = ac, wc
                 break
         heff = (s1 - s0) / max(int(ra.size), 1)
@@ -629,8 +613,7 @@ def build_dmk_local_sog_expansion(
     if is_h:
         u0, uml = 1e-4, 4.0 * float(dim)
         ug = np.linspace(u0, uml, max(161, math.ceil(16 * (1 + param_b**2)) | 1))
-        rg = np.sqrt(ug)
-        slo, shi = math.log(min(t_min, u0 / 100.0)), math.log(t_max)
+        rg, slo, shi = np.sqrt(ug), math.log(min(t_min, u0 / 100.0)), math.log(t_max)
         ed = np.linspace(slo, shi, max(4, math.ceil((shi - slo) / 2.5)) + 1)
         gx, gw = leggauss(32)
         he = 0.5 * (ed[1:, None] - ed[:-1, None])
@@ -659,7 +642,6 @@ def _integrate_1d_gaussian_row(
     xi: np.ndarray, bw: np.ndarray, gx: np.ndarray, gw: np.ndarray,
     alpha: complex | float, tx: float, sc_s: float, *, deriv: bool = False,
 ) -> np.ndarray:
-    """Integrate ``exp(-alpha*(tx - sc_s*y)^2)`` against Lagrange basis."""
     re_a = float(np.real(alpha))
     im_a = float(np.imag(alpha)) if isinstance(alpha, complex) else 0.0
     ea = re_a * sc_s * sc_s
@@ -692,8 +674,9 @@ def build_1d_gaussian_mats(
     """Build 1D Gaussian (or ``d/dx``) box-integral matrices ``(S, A, q, q)``."""
     q, aa = int(q_order), np.asarray(alphas)
     is_c = np.iscomplexobj(aa)
-    out = np.zeros((len(shifts), int(aa.size), q, q),
-                   np.complex128 if is_c else np.float64)
+    out = np.zeros(
+        (len(shifts), int(aa.size), q, q), np.complex128 if is_c else np.float64
+    )
     if out.size == 0:
         return out
     xi = np.ascontiguousarray(0.5 * leggauss(q)[0], float)
@@ -712,9 +695,8 @@ def build_1d_gaussian_mats(
             return out
         except Exception:
             pass
-    xf, wf = 0.5 * gxc, 0.5 * gwc * scale_s
+    xf, wf, s2 = 0.5 * gxc, 0.5 * gwc * scale_s, scale_s * scale_s
     lf = evaluate_lagrange_basis_1d_all(xi, xf, weights=bw)
-    s2 = scale_s * scale_s
     for is_i, sh in enumerate(shifts):
         for m in range(int(aa.size)):
             a = complex(aa[m]) if is_c else float(aa[m])
@@ -737,7 +719,6 @@ def build_1d_gaussian_mats(
 def _build_1d_gaussian_matrices(
     q_order: int, alphas: np.ndarray, *, deriv: bool = False
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build exact 1D box-integral matrices ``(G_0, G_{+1})`` on ``[-0.5, 0.5]``."""
     ms = build_1d_gaussian_mats(q_order, alphas, (0.0, 1.0), 1.0, 1.0, deriv=deriv)
     return np.ascontiguousarray(ms[0]), np.ascontiguousarray(ms[1])
 
@@ -746,7 +727,6 @@ def _pack_term_group(
     q: int, weights: np.ndarray, g0: np.ndarray, gp: np.ndarray, *,
     svd_tol: float, compress_offbox_svd: bool,
 ) -> _PackedTermGroup:
-    """Pack ``(G_0, G_{+1})`` into parity blocks and compressed off-box factors."""
     is_c = np.iscomplexobj(weights) or np.iscomplexobj(g0)
     dt = np.complex128 if is_c else np.float64
     wa = np.ascontiguousarray(weights, dt)
@@ -790,7 +770,6 @@ def _pack_term_group(
 def _reweight_packed_group(
     base_grp: _PackedTermGroup, new_weights: np.ndarray
 ) -> _PackedTermGroup:
-    """Return a zero-copy view of *base_grp* with updated *new_weights*."""
     dt = np.complex128 if base_grp.is_complex else np.float64
     return base_grp._replace(weights=np.ascontiguousarray(new_weights, dt))
 
@@ -800,15 +779,13 @@ def _cached_unit_laplace_packed_group(
     dim: int, quad_order: int, tol: float, compress_offbox_svd: bool,
     cross_level_margin: bool = False,
 ) -> tuple[_PackedTermGroup, np.ndarray, np.ndarray]:
-    """Cache unit-box 1D factors shared by Laplace and all Yukawa parameters."""
     grid = _unit_laplace_sog_grid(dim, quad_order, tol, cross_level_margin)
     g0, gp = _build_1d_gaussian_matrices(quad_order, grid.real_alphas)
     grp = _pack_term_group(
         quad_order, np.concatenate([grid.c_lo_lap, grid.w_mid_lap]), g0, gp,
         svd_tol=0.001 * tol, compress_offbox_svd=compress_offbox_svd,
     )
-    d2e, d2o = _centrosymmetric_parity_blocks(_gl_second_derivative_1d(quad_order))
-    return grp, d2e, d2o
+    return grp, *_centrosymmetric_parity_blocks(_gl_second_derivative_1d(quad_order))
 
 
 def sog_native_c_available() -> bool:

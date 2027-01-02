@@ -57,9 +57,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             cols = [
                 to_host(self.queue, c).astype(np.float64) for c in self.tree.sources
             ]
-            self._tree_sources_host_cache = np.ascontiguousarray(
-                np.stack(cols, axis=0)
-            )
+            self._tree_sources_host_cache = np.ascontiguousarray(np.stack(cols))
         return self._tree_sources_host_cache
 
     @property
@@ -69,8 +67,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             raw = getattr(self.tree, "user_source_ids", None)
             self._user_source_ids_host_cache = (
                 to_host(self.queue, raw).astype(np.int64)
-                if raw is not None
-                else np.arange(self.n_pts, dtype=np.int64)
+                if raw is not None else np.arange(self.n_pts, dtype=np.int64)
             )
         return self._user_source_ids_host_cache
 
@@ -80,14 +77,12 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         if self._sorted_target_ids_host_cache is None:
             raw = getattr(self.tree, "sorted_target_ids", None)
             if raw is not None:
-                self._sorted_target_ids_host_cache = to_host(self.queue, raw).astype(
-                    np.int64
-                )
+                self._sorted_target_ids_host_cache = to_host(
+                    self.queue, raw
+                ).astype(np.int64)
             else:
                 inv = np.empty(self.n_pts, dtype=np.int64)
-                inv[self.user_source_ids_host] = np.arange(
-                    self.n_pts, dtype=np.int64
-                )
+                inv[self.user_source_ids_host] = np.arange(self.n_pts, np.int64)
                 self._sorted_target_ids_host_cache = inv
         return self._sorted_target_ids_host_cache
 
@@ -97,15 +92,11 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         if self._leaf_gather_idx_host_cache is None:
             if self._uniform_leaf_meta is not None:
                 perm0, _, _, begs = self._uniform_leaf_meta
-                self._leaf_gather_idx_host_cache = np.ascontiguousarray(
-                    begs[:, None] + perm0[None, :], dtype=np.int64
-                )
+                arr = begs[:, None] + perm0[None, :]
             else:
                 assert self._leaf_gather_idx_dev_cache is not None
                 arr = to_host(self._exec_queue, self._leaf_gather_idx_dev_cache)
-                self._leaf_gather_idx_host_cache = np.ascontiguousarray(
-                    arr, np.int64
-                )
+            self._leaf_gather_idx_host_cache = np.ascontiguousarray(arr, np.int64)
         return self._leaf_gather_idx_host_cache
 
     @property
@@ -128,8 +119,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                 and self._stored_leaf_gather_idx_dev is not None
             )
             self._leaf_gather_idx_dev_cache = (
-                self._stored_leaf_gather_idx_dev
-                if full
+                self._stored_leaf_gather_idx_dev if full
                 else self._slice_leaf_gather_dev(
                     self._exec_queue, np.arange(self.n_leaves, dtype=np.int32)
                 )
@@ -148,8 +138,8 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
     @property
     def fp64_proxy_memory_bytes(self) -> int:
         """Equivalent FP64 persistent proxy buffer bytes."""
-        n_el = sum(int(a.size) for a in self._proxy_q_shards) + sum(
-            int(a.size) for a in self._proxy_u_shards
+        n_el = sum(
+            int(a.size) for a in (*self._proxy_q_shards, *self._proxy_u_shards)
         )
         return int(n_el * (16 if self.is_complex else 8))
 
@@ -159,8 +149,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         if self.last_precision_trace is not None:
             return self.last_precision_trace
         return PrecisionTrace(
-            report=self.precision_report,
-            table_bytes=self.proxy_memory_bytes,
+            report=self.precision_report, table_bytes=self.proxy_memory_bytes,
             fp64_table_bytes=self.fp64_proxy_memory_bytes,
             dynamic_range_safety_margin=self._last_safety_margin,
             fallback_reason=self.precision_report.fallback_reason,
@@ -169,7 +158,6 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
     def _estimate_persistent_device_bytes(
         self, raw_diff_plans: list[_LevelPWPlan]
     ) -> int:
-        """Return persistent device footprint (bytes) allocated by this solver."""
         pt_b = (
             3 * max(self.n_in, self.n_out) * self.n_pts * self.proxy_dtype.itemsize
         )
@@ -180,12 +168,11 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         )
         total += sum(int(a.nbytes) for a in opts if a is not None)
         seen: list[Any] = []
-        grps = (
+        for grp in (
             self._streamed_slot_parent_slots_dev,
             *(m.slot_parents_dev for m in self.octant_levels),
             *(m.slot_children_dev for m in self.octant_levels),
-        )
-        for grp in grps:
+        ):
             for arr in grp:
                 if arr is not None and not any(arr is s for s in seen):
                     seen.append(arr)
@@ -204,70 +191,57 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         return int(total)
 
     def _get_perm_ids_dev(
-        self,
-        tree_attr: str,
-        cache_attr: str,
+        self, tree_attr: str, cache_attr: str,
         host_fallback: Callable[[], np.ndarray],
     ) -> Any:
-        """Return cached device permutation array for zero-host-sync reordering."""
         _, cla = _require_pyopencl()
-        cached = getattr(self, cache_attr)
-        if cached is None:
+        if (cached := getattr(self, cache_attr)) is None:
             raw: Any = getattr(self.tree, tree_attr, None)
             if raw is not None and isinstance(raw, cla.Array):
                 same_dt = (
                     raw.flags.c_contiguous
                     and np.dtype(raw.dtype) == self._leaf_idx_dtype
                 )
+                rq = raw.with_queue(self._exec_queue)
                 cached = (
-                    raw.with_queue(self._exec_queue)
-                    if same_dt
-                    else raw.with_queue(self._exec_queue).astype(
-                        self._leaf_idx_dtype, queue=self._exec_queue
-                    )
+                    rq if same_dt
+                    else rq.astype(self._leaf_idx_dtype, queue=self._exec_queue)
                 )
             else:
-                arr = np.ascontiguousarray(host_fallback(), self._leaf_idx_dtype)
-                cached = cla.to_device(self._exec_queue, arr)
+                cached = cla.to_device(
+                    self._exec_queue,
+                    np.ascontiguousarray(host_fallback(), self._leaf_idx_dtype),
+                )
             setattr(self, cache_attr, cached)
         return cached
 
     def _get_user_source_ids_dev(self) -> Any:
-        """Return cached device ``user_source_ids``."""
         return self._get_perm_ids_dev(
             "user_source_ids", "_user_source_ids_dev_cache",
             lambda: self.user_source_ids_host,
         )
 
     def _get_sorted_target_ids_dev(self) -> Any:
-        """Return cached device ``sorted_target_ids``."""
         return self._get_perm_ids_dev(
             "sorted_target_ids", "_sorted_target_ids_dev_cache",
             lambda: self.sorted_target_ids_host,
         )
 
     def _permute_channels_device(
-        self,
-        src_dev: pyopencl.array.Array,
-        perm_dev: pyopencl.array.Array,
-        *,
-        out_dtype: np.dtype,
-        transform: str,
-        allocator: Any | None = None,
+        self, src_dev: pyopencl.array.Array, perm_dev: pyopencl.array.Array, *,
+        out_dtype: np.dtype, transform: str, allocator: Any | None = None,
         wait_for: list[cl.Event] | None = None,
     ) -> tuple[pyopencl.array.Array, cl.Event]:
-        """Permute ``(n_ch, n_pts)`` device array along axis 1 on device."""
-        queue = self._exec_queue
-        arr = ensure_contiguous_device(queue, src_dev, wait_for=wait_for)
+        q = self._exec_queue
+        arr = ensure_contiguous_device(q, src_dev, wait_for=wait_for)
         if np.dtype(arr.dtype) != out_dtype:
-            arr = arr.with_queue(queue).astype(out_dtype, queue=queue)
+            arr = arr.with_queue(q).astype(out_dtype, queue=q)
         return dmk_permute_channels(
-            queue, arr, perm_dev, transform=transform,
+            q, arr, perm_dev, transform=transform,
             wait_for=wait_for, allocator=allocator,
         )
 
     def _get_shard_partition(self, slots_dev: Any) -> list[tuple[int, Any, Any]]:
-        """Partition *slots_dev* by proxy buffer shard (cached per slice)."""
         _, cla = _require_pyopencl()
         key = _array_layout_cache_token(slots_dev)
         hit, cached = _weak_cache_get(self._proxy_shard_plan_cache, key)
@@ -276,85 +250,73 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         slots_h = slots_dev.get(queue=self._exec_queue).astype(np.int64, copy=False)
         ssz = self._proxy_shard_size
         sids = slots_h // ssz
-        parts = []
-        for sid in np.unique(sids).tolist():
-            pos = np.flatnonzero(sids == sid).astype(np.int32)
-            loc = np.ascontiguousarray((slots_h[pos] - sid * ssz).astype(np.int32))
-            parts.append((
+        parts = [
+            (
                 int(sid),
-                cla.to_device(self._exec_queue, loc),
+                cla.to_device(
+                    self._exec_queue,
+                    np.ascontiguousarray(slots_h[pos] - sid * ssz, np.int32),
+                ),
                 cla.to_device(self._exec_queue, np.ascontiguousarray(pos)),
-            ))
+            )
+            for sid in np.unique(sids).tolist()
+            for pos in (np.flatnonzero(sids == sid).astype(np.int32),)
+        ]
         _weak_cache_put(self._proxy_shard_plan_cache, key, parts, (slots_dev,))
         return parts
 
-    def _gather_raw_shards(
+    def _raw_shard_xfer(
         self, shards: tuple[Any, ...], slots_dev: Any, *,
+        src_dev: Any | None = None, accumulate: bool = False,
         transform: str, wait_for: list[Any], allocator: Any,
-    ) -> tuple[Any, Any]:
-        """Gather raw boxes across OpenCL shards without FP16 unpacking."""
+    ) -> Any:
+        """Unified OpenCL raw shard gather (``src_dev=None``) or scatter."""
         cl, cla = _require_pyopencl()
         q = self._exec_queue
+        is_sc = src_dev is not None
         if len(shards) == 1:
+            if is_sc:
+                return scatter_boxes(
+                    q, src_dev, slots_dev, shards[0], accumulate=accumulate,
+                    transform=transform, wait_for=wait_for,
+                )[1]
             return gather_boxes(
                 q, shards[0], slots_dev, transform=transform,
                 wait_for=wait_for, allocator=allocator,
             )
         parts = self._get_shard_partition(slots_dev)
         if len(parts) == 1:
+            sid, lsl, _ = parts[0]
+            if is_sc:
+                return scatter_boxes(
+                    q, src_dev, lsl, shards[sid], accumulate=accumulate,
+                    transform=transform, wait_for=wait_for,
+                )[1]
             return gather_boxes(
-                q, shards[parts[0][0]], parts[0][1], transform=transform,
+                q, shards[sid], lsl, transform=transform,
                 wait_for=wait_for, allocator=allocator,
             )
-        out = cla.empty(
+        ev = cl.enqueue_marker(q, wait_for=wait_for or None)
+        out = None if is_sc else cla.empty(
             q, (int(slots_dev.size), *shards[0].shape[1:]),
             dtype=shards[0].dtype, allocator=allocator,
         )
-        ev = cl.enqueue_marker(q, wait_for=wait_for or None)
-        for sid, lslots, dpos in parts:
+        for sid, lsl, pos in parts:
             sub, ev = gather_boxes(
-                q, shards[sid], lslots, transform=transform,
-                wait_for=[ev], allocator=allocator,
+                q, src_dev if is_sc else shards[sid], pos if is_sc else lsl,
+                transform=transform, wait_for=[ev], allocator=allocator,
             )
             _, ev = scatter_boxes(
-                q, sub, dpos, out, accumulate=False,
+                q, sub, lsl if is_sc else pos, shards[sid] if is_sc else out,
+                accumulate=accumulate if is_sc else False,
                 transform=transform, wait_for=[ev],
             )
+        if is_sc:
+            return ev
         attach_event(out, ev)
         return out, ev
 
-    def _scatter_raw_shards(
-        self, src_dev: Any, slots_dev: Any, shards: tuple[Any, ...], *,
-        accumulate: bool, transform: str, wait_for: list[Any], allocator: Any,
-    ) -> Any:
-        """Scatter (or add) raw boxes into OpenCL shards without FP16 packing."""
-        cl, _ = _require_pyopencl()
-        q = self._exec_queue
-        if len(shards) == 1:
-            return scatter_boxes(
-                q, src_dev, slots_dev, shards[0], accumulate=accumulate,
-                transform=transform, wait_for=wait_for,
-            )[1]
-        parts = self._get_shard_partition(slots_dev)
-        if len(parts) == 1:
-            return scatter_boxes(
-                q, src_dev, parts[0][1], shards[parts[0][0]],
-                accumulate=accumulate, transform=transform, wait_for=wait_for,
-            )[1]
-        ev = cl.enqueue_marker(q, wait_for=wait_for or None)
-        for sid, lslots, spos in parts:
-            sub, ev = gather_boxes(
-                q, src_dev, spos, transform=transform,
-                wait_for=[ev], allocator=allocator,
-            )
-            _, ev = scatter_boxes(
-                q, sub, lslots, shards[sid], accumulate=accumulate,
-                transform=transform, wait_for=[ev],
-            )
-        return ev
-
     def _scales_for_shards(self, shards: tuple[Any, ...]) -> tuple[Any, ...] | None:
-        """Return matching per-box FP16 scale shards for *shards*, if any."""
         if not self._use_fp16_storage:
             return None
         if shards is self._proxy_q_shards:
@@ -365,7 +327,6 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         self, shards: tuple[Any, ...], slots_dev: Any, *,
         transform: str, wait_for: list[Any], allocator: Any,
     ) -> tuple[Any, Any]:
-        """Gather selected proxy boxes (host Native-C or sharded OpenCL)."""
         sc_sh = self._scales_for_shards(shards)
         if self._is_native_c:
             buf = shards[0]
@@ -377,7 +338,7 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                 return unp.reshape(int(slots_dev.shape[0]), n_ch, *psh), None
             return gather_boxes_native_c(buf, slots_dev), None
         if sc_sh is None:
-            return self._gather_raw_shards(
+            return self._raw_shard_xfer(
                 shards, slots_dev, transform=transform,
                 wait_for=wait_for, allocator=allocator,
             )
@@ -386,11 +347,11 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                 self._exec_queue, shards[0], sc_sh[0], slots_dev, accumulate=False,
                 transform=transform, wait_for=wait_for, allocator=allocator,
             )
-        b_d, ev_b = self._gather_raw_shards(
+        b_d, ev_b = self._raw_shard_xfer(
             shards, slots_dev, transform=transform,
             wait_for=wait_for, allocator=allocator,
         )
-        s_d, ev_s = self._gather_raw_shards(
+        s_d, ev_s = self._raw_shard_xfer(
             sc_sh, slots_dev, transform=transform,
             wait_for=wait_for, allocator=allocator,
         )
@@ -408,7 +369,6 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
         self, src_dev: Any, slots_dev: Any, shards: tuple[Any, ...], *,
         accumulate: bool, transform: str, wait_for: list[Any], allocator: Any,
     ) -> Any:
-        """Scatter (or add) proxy boxes into host Native-C or OpenCL shards."""
         sc_sh = self._scales_for_shards(shards)
         if self._is_native_c:
             dst = shards[0]
@@ -425,11 +385,10 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                 return None
             scatter_boxes_native_c(src_dev, slots_dev, dst, accumulate=accumulate)
             return None
-
         cl, cla = _require_pyopencl()
         if sc_sh is None:
-            return self._scatter_raw_shards(
-                src_dev, slots_dev, shards, accumulate=accumulate,
+            return self._raw_shard_xfer(
+                shards, slots_dev, src_dev=src_dev, accumulate=accumulate,
                 transform=transform, wait_for=wait_for, allocator=allocator,
             )
         if len(shards) == 1 and len(sc_sh) == 1:
@@ -447,11 +406,11 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             ev_cp = cl.enqueue_copy(
                 self._exec_queue, comb.data, src_dev.data, wait_for=wait_for or None
             )
-            ob, ev_b = self._gather_raw_shards(
+            ob, ev_b = self._raw_shard_xfer(
                 shards, slots_dev, transform=transform,
                 wait_for=wait_for, allocator=allocator,
             )
-            os_, ev_s = self._gather_raw_shards(
+            os_, ev_s = self._raw_shard_xfer(
                 sc_sh, slots_dev, transform=transform,
                 wait_for=wait_for, allocator=allocator,
             )
@@ -468,23 +427,20 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
             self._exec_queue, p_src.reshape(ns * nc, *tail),
             transform=transform, wait_for=p_wait, allocator=allocator,
         )
-        ev_sb = self._scatter_raw_shards(
-            nb.reshape(ns, nc, *tail), slots_dev, shards, accumulate=False,
+        ev_sb = self._raw_shard_xfer(
+            shards, slots_dev, src_dev=nb.reshape(ns, nc, *tail), accumulate=False,
             transform=transform, wait_for=[ev_p], allocator=allocator,
         )
-        ev_ss = self._scatter_raw_shards(
-            nsc.reshape(ns, nc), slots_dev, sc_sh, accumulate=False,
+        ev_ss = self._raw_shard_xfer(
+            sc_sh, slots_dev, src_dev=nsc.reshape(ns, nc), accumulate=False,
             transform=transform, wait_for=[ev_p], allocator=allocator,
         )
         return cl.enqueue_marker(self._exec_queue, wait_for=[ev_sb, ev_ss])
 
     def _fill_shards_zero(
-        self,
-        shards: tuple[Any, ...],
-        sc_sh: tuple[Any, ...] | None,
+        self, shards: tuple[Any, ...], sc_sh: tuple[Any, ...] | None,
         wait_for: list[Any],
     ) -> Any:
-        """Zero-fill proxy buffer shards (and optional FP16 scale shards)."""
         if self._is_native_c:
             for arr in (*shards, *(sc_sh or ())):
                 zero_array_native_c(arr)
@@ -502,7 +458,6 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
     def _dump_proxy_shards_host(
         self, shards: tuple[Any, ...], *, transform: str, wait_for: list[Any]
     ) -> np.ndarray:
-        """Read all persistent proxy boxes to host for precision tracing."""
         if self.n_proxy_boxes == 0:
             return np.zeros((0,), dtype=np.float64)
         if self._is_native_c:

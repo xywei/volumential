@@ -25,12 +25,10 @@ _E0, _E1 = Fin[_nqo_sog], Fin[_nqo_sog + 1]
 def _emit_parity_axis0(
     src: Any, e_blk: Any, o_blk: Any, *, is_odd: bool, src_box: Any
 ) -> Any:
-    """Emit unit-stride ``p``-innermost parity-folded axis-0 matmul."""
     qd, pd, ed, od = src.dom[0], src.dom[0, 0], e_blk.dom, o_blk.dom
     ve, vo = scratch((ed, pd), dtype=_T), scratch((od, pd), dtype=_T)
     ye, yo = scratch((pd,), dtype=_T), scratch((pd,), dtype=_T)
-    ybuf = scratch((qd, pd), dtype=_T)
-    qe = 2 * _nqo_sog + 1 if is_odd else 2 * _nqo_sog
+    ybuf, qe = scratch((qd, pd), dtype=_T), 2 * _nqo_sog + int(is_odd)
     for j in od:
         for p in pd:
             a, bv = let(src[src_box, j, p]), let(src[src_box, qe - 1 - j, p])
@@ -69,7 +67,6 @@ def _emit_sog_sweep(
     dense_nbrs: tuple[tuple[Any, Any, Any], ...] = (),
     lr_nbrs: tuple[tuple[Any, Any, Any, Any], ...] = (),
 ) -> None:
-    """Emit self, dense-coupled, or low-rank-coupled SOG sweep with rotation."""
     for b in src.dom:
         qd, pd = src.dom[0], src.dom[0, 0]
         ybuf = _emit_parity_axis0(src, e_blk, o_blk, is_odd=is_odd, src_box=b)
@@ -107,7 +104,6 @@ def _emit_sog_sweep(
 
 
 def _build_specialized_sog_kernels() -> dict[tuple[str, bool], Any]:
-    """Build even/odd parity, self, dense, and low-rank SOG Loopty kernels."""
     out: dict[tuple[str, bool], Any] = {}
 
     def _add(is_odd: bool, qd: Any, ed: Any) -> None:
@@ -200,6 +196,19 @@ sog_coupled_lowrank_accum_even_kernel = _SOG_KERNELS[
 sog_coupled_lowrank_accum_odd_kernel = _SOG_KERNELS[("coupled_lowrank_accum", True)]
 
 
+def _apply_c_sched(
+    sched: Schedule, kern: Any, dtype_str: str, parallel: bool,
+    nqo_hint: int | None, nqr_hint: int | None,
+) -> Schedule:
+    if np.dtype(dtype_str).kind == "c":
+        sched = sched.split_complex()
+    if nqo_hint is not None and nqr_hint is not None:
+        sched = sched.assume(
+            (kern.nqo_sog == int(nqo_hint)) & (kern.nqr_sog == int(nqr_hint))
+        )
+    return (sched.parallel(sched.loop("b")) if parallel else sched).with_host_isa()
+
+
 @lru_cache(maxsize=64)
 def sog_schedule(
     kind: str, dtype_str: str, *, target: str = "c", is_odd: bool = False,
@@ -208,15 +217,10 @@ def sog_schedule(
     """Build a checked multi-target :class:`~loopty.Schedule` for one SOG kernel."""
     kern = _SOG_KERNELS[(kind, bool(is_odd))].specialize(T_sog=np.dtype(dtype_str))
     sched = Schedule(kern, target=target)
+    if target == "c":
+        return _apply_c_sched(sched, kern, dtype_str, parallel, nqo_hint, nqr_hint)
     if np.dtype(dtype_str).kind == "c":
         sched = sched.split_complex()
-    if target == "c":
-        if nqo_hint is not None and nqr_hint is not None:
-            sched = sched.assume(
-                (kern.nqo_sog == int(nqo_hint)) & (kern.nqr_sog == int(nqr_hint))
-            )
-        s = sched.parallel(sched.loop("b")) if parallel else sched
-        return s.with_host_isa()
     if target == "opencl":
         cond = (kern.nqo_sog <= 8) & (kern.nqr_sog <= 256)
         if kind in ("coupled_lowrank_write", "coupled_lowrank_accum"):
@@ -232,17 +236,10 @@ def native_c_sog_kernel(
 ) -> NativeCKernel:
     """Compile and cache one Native-C SOG kernel."""
     kern = _SOG_KERNELS[(kind, bool(is_odd))].specialize(T_sog=np.dtype(dtype_str))
-
-    def _sched(s: Schedule) -> Schedule:
-        if np.dtype(dtype_str).kind == "c":
-            s = s.split_complex()
-        if nqo_hint is not None and nqr_hint is not None:
-            s = s.assume(
-                (kern.nqo_sog == int(nqo_hint)) & (kern.nqr_sog == int(nqr_hint))
-            )
-        return (s.parallel(s.loop("b")) if parallel else s).with_host_isa()
-
-    return compile_native_c_kernel(kern, _sched).auto_checking_once()
+    return compile_native_c_kernel(
+        kern,
+        lambda s: _apply_c_sched(s, kern, dtype_str, parallel, nqo_hint, nqr_hint),
+    ).auto_checking_once()
 
 
 @lru_cache(maxsize=64)
@@ -256,15 +253,12 @@ def grid_axis_neighbor_indices(
         ei, ef = np.empty(0, np.int32), np.empty(0, dt)
         return ei, ef, ei, ef
     ndim = len(grid_shape)
-    ax = int(axis)
-    if ax < 0:
-        ax += ndim
+    ax = int(axis) + (ndim if int(axis) < 0 else 0)
     if not (0 <= ax < ndim):
         raise ValueError(f"axis {axis} out of range for ndim={ndim}")
     st, n_ax = int(np.prod(grid_shape[ax + 1 :])), int(grid_shape[ax])
     ax_c = np.indices(grid_shape, dtype=np.int64)[ax].reshape(-1)
-    base = np.arange(n_b, dtype=np.int64)
-    hp, hn = ax_c > 0, ax_c + 1 < n_ax
+    base, hp, hn = np.arange(n_b, dtype=np.int64), ax_c > 0, ax_c + 1 < n_ax
     pi = np.where(hp, base - st, base + (n_ax - 1) * st if periodic else base)
     ni = np.where(hn, base + st, base - (n_ax - 1) * st if periodic else base)
     ps, ns = (

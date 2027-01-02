@@ -12,12 +12,17 @@ from typing import Any
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from scipy.special import erf, erfc, erfcx, exp1, hankel1, i0e, j0, jv, k0
+from scipy.special import erf, erfc, erfcx, exp1, hankel1, i0e, j0, jv
+
+from volumential.kernels.registry import CANONICAL_KERNELS
 
 
 _EULER_GAMMA = 0.577215664901532860606512090082402431
 _SQRT2, _SQRT_2_OVER_PI = math.sqrt(2.0), math.sqrt(2.0 / math.pi)
-_INV_PI, _INV_2PI, _INV_4PI, _INV_8PI, _INV_2PI_32 = 1.0 / math.pi, 1.0 / (2.0 * math.pi), 1.0 / (4.0 * math.pi), 1.0 / (8.0 * math.pi), 1.0 / ((2.0 * math.pi) ** 1.5)
+_INV_PI, _INV_2PI, _INV_4PI, _INV_8PI, _INV_2PI_32 = (
+    1.0 / math.pi, 1.0 / (2.0 * math.pi), 1.0 / (4.0 * math.pi),
+    1.0 / (8.0 * math.pi), 1.0 / ((2.0 * math.pi) ** 1.5),
+)
 _GL32_X, _GL32_W = leggauss(32)
 _GL48_X, _GL48_W = leggauss(48)
 _CHEB_DEG = 24
@@ -29,14 +34,12 @@ _E1_SERIES_COEFFS = tuple(((-1) ** n) / (n * math.factorial(n)) for n in range(1
 
 
 def _validate_dim(dim: int) -> int:
-    """Validate that *dim* is 2 or 3."""
     if dim not in (2, 3):
         raise ValueError(f"DMK kernels support dim in (2, 3), got {dim!r}")
     return int(dim)
 
 
 def _validate_positive(value: float, name: str) -> float:
-    """Validate that *value* is a finite positive float."""
     val = float(value)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be finite and positive, got {value!r}")
@@ -44,7 +47,6 @@ def _validate_positive(value: float, name: str) -> float:
 
 
 def _validate_dx(dx: np.ndarray, dim: int) -> np.ndarray:
-    """Validate and return displacement array of shape ``(dim, N)``."""
     arr = np.asarray(dx, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] != dim:
         raise ValueError(f"dx must have shape ({dim}, N), got {arr.shape}")
@@ -52,14 +54,12 @@ def _validate_dx(dx: np.ndarray, dim: int) -> np.ndarray:
 
 
 def _validate_k_grid(k_grid: tuple[np.ndarray, ...], dim: int) -> tuple[np.ndarray, ...]:
-    """Validate and broadcast a ``dim``-tuple of Fourier coordinate arrays."""
     if len(k_grid) != dim:
         raise ValueError(f"k_grid must have length {dim}, got {len(k_grid)}")
     return tuple(np.broadcast_arrays(*(np.asarray(c, dtype=np.float64) for c in k_grid)))
 
 
 def _validate_diff_args(k_grid: tuple[np.ndarray, ...], dim: int, sf: float, sc: float) -> tuple[tuple[np.ndarray, ...], float, float]:
-    """Validate difference-symbol arguments and enforce ``sigma_coarse > sigma_fine``."""
     ks, sf_v, sc_v = _validate_k_grid(k_grid, dim), _validate_positive(sf, "sigma_fine"), _validate_positive(sc, "sigma_coarse")
     if sc_v <= sf_v:
         raise ValueError("sigma_coarse must be strictly greater than sigma_fine")
@@ -67,31 +67,26 @@ def _validate_diff_args(k_grid: tuple[np.ndarray, ...], dim: int, sf: float, sc:
 
 
 def _assemble_isotropic_tensor(dim: int, vecs: np.ndarray | tuple[np.ndarray, ...], diag_v: np.ndarray | float, outer_v: np.ndarray | float, *, dtype: np.dtype | type) -> np.ndarray:
-    """Assemble ``diag_v * delta_ij + outer_v * vec_i * vec_j``."""
     out = np.empty((dim, dim, *np.asarray(vecs[0]).shape), dtype=dtype)
     for i in range(dim):
-        vi = vecs[i]
         for j in range(dim):
-            t = outer_v * (vi * vecs[j])
+            t = outer_v * (vecs[i] * vecs[j])
             out[i, j] = (diag_v + t) if i == j else t
     return out
 
 
 def _root_window_params(dim: int, sigma_root: float, r_trunc: float) -> tuple[float, float, float]:
-    """Return ``(r_mid, s_win, r_support)`` for the smooth root taper."""
     beta_win = min(max(r_trunc / (math.sqrt(dim) * sigma_root) + 0.5, 6.0), 9.0)
     r_mid = r_trunc + beta_win * sigma_root
     return r_mid, sigma_root, r_mid + beta_win * sigma_root
 
 
 def _smooth_even_window(r: np.ndarray, r_mid: float, s_win: float) -> np.ndarray:
-    """Evaluate the cancellation-free even erfc taper window."""
     inv = 1.0 / (_SQRT2 * s_win)
     return 0.5 * (erfc((r - r_mid) * inv) - erfc((r + r_mid) * inv))
 
 
 def _composite_gl_nodes(breakpoints: list[float], k_max: float, sigma_scale: float, order: int = 32) -> tuple[np.ndarray, np.ndarray]:
-    """Build composite Gauss-Legendre nodes/weights resolving both scale and k."""
     gx, gw = (_GL32_X, _GL32_W) if order == 32 else leggauss(order)
     all_r, all_w = [], []
     for a, b in itertools.pairwise(sorted(set(breakpoints))):
@@ -106,7 +101,6 @@ def _composite_gl_nodes(breakpoints: list[float], k_max: float, sigma_scale: flo
 
 
 def _chunked_radial_transform(k_arr: np.ndarray, r_nodes: np.ndarray, weights: np.ndarray, basis_fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-    """Evaluate ``basis_fn(k * r) @ weights`` in cache-friendly chunks."""
     out = np.empty(k_arr.size, dtype=weights.dtype)
     for s in range(0, k_arr.size, 1024):
         out[s : s + 1024] = basis_fn(k_arr[s : s + 1024, None] * r_nodes[None, :]) @ weights
@@ -114,7 +108,6 @@ def _chunked_radial_transform(k_arr: np.ndarray, r_nodes: np.ndarray, weights: n
 
 
 def _spherical_j2(x: np.ndarray) -> np.ndarray:
-    """Evaluate spherical Bessel ``j_2(x)`` vectorized and cancellation-free at 0."""
     x2 = x * x
     small = x2 < 1e-2
     xs = np.where(small, 1.0, x)
@@ -124,14 +117,12 @@ def _spherical_j2(x: np.ndarray) -> np.ndarray:
 
 
 def _radial_basis(dim: int, order: int) -> tuple[Callable[[np.ndarray], np.ndarray], Callable[[np.ndarray, np.ndarray], np.ndarray]]:
-    """Return ``(basis_fn, measure_fn)`` for 2D/3D degree-0 or degree-2 Bessel FT."""
     if dim == 3:
         return ((lambda kc: np.sinc(kc * _INV_PI)) if order == 0 else _spherical_j2), (lambda r, w: (4.0 * math.pi) * w * (r * r))
     return (j0 if order == 0 else (lambda kc: jv(order, kc))), (lambda r, w: (2.0 * math.pi) * w * r)
 
 
 def _eval_cheb_table(k_flat: np.ndarray, k_hi: float, edges: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
-    """Evaluate a piecewise degree-24 Chebyshev table on ``k_flat`` via Clenshaw."""
     dk = k_hi / coeffs.shape[0]
     pi = np.clip((k_flat / dk).astype(np.int64), 0, coeffs.shape[0] - 1)
     u = 2.0 * (k_flat - edges[pi]) / dk - 1.0
@@ -142,7 +133,6 @@ def _eval_cheb_table(k_flat: np.ndarray, k_hi: float, edges: np.ndarray, coeffs:
 
 
 def _build_cheb_table(radial_fn: Callable[[np.ndarray], np.ndarray], k_hi: float, n_panels: int) -> tuple[np.ndarray, np.ndarray]:
-    """Construct piecewise degree-24 Chebyshev coefficients on ``[0, k_hi]``."""
     edges = np.linspace(0.0, k_hi, n_panels + 1)
     a, b = edges[:-1, None], edges[1:, None]
     f_vals = radial_fn((0.5 * (b - a) * _CHEB_X[None, :] + 0.5 * (b + a)).ravel()).reshape(n_panels, _CHEB_DEG)
@@ -152,7 +142,6 @@ def _build_cheb_table(radial_fn: Callable[[np.ndarray], np.ndarray], k_hi: float
 
 
 def _root_k_bucket(k_hi: float, r_supp: float) -> tuple[int, float]:
-    """Return quantized panel count and upper bound ``k_hi_cap`` for radial caching."""
     n_min = max(1, math.ceil(max(k_hi, 0.0) * r_supp / 6.0))
     step = 1 if n_min <= 16 else (1 << max(2, (n_min - 1).bit_length() - 2))
     n_panels = (1 << (n_min - 1).bit_length()) if n_min <= 16 else (((n_min + step - 1) // step) * step)
@@ -163,7 +152,6 @@ def _root_k_bucket(k_hi: float, r_supp: float) -> tuple[int, float]:
 def _cached_root_radial_quad(
     kernel_tag: tuple[Any, ...], dim: int, sig: float, rt: float, n_panels: int, k_osc: float
 ) -> tuple[float, np.ndarray, tuple[tuple[int, np.ndarray], ...]]:
-    """Build and cache Gauss-Legendre radial nodes and weighted integrands for a root kernel."""
     r_mid, s_win, r_supp = _root_window_params(dim, sig, rt)
     k_hi_cap = (6.0 * n_panels) / r_supp
     r_nodes, w_nodes = _composite_gl_nodes([0.0, min(6.0 * sig, rt), rt, r_mid, r_supp], k_hi_cap + k_osc, sig)
@@ -184,12 +172,11 @@ def _cached_root_radial_quad(
 
 @lru_cache(maxsize=128)
 def _cached_root_cheb_tables(kernel_tag: tuple[Any, ...], dim: int, sig: float, rt: float, n_panels: int, k_osc: float) -> tuple[float, np.ndarray, tuple[np.ndarray, ...]]:
-    """Build and cache piecewise-Chebyshev radial FT tables for a root kernel."""
     k_hi_cap, r_nodes, weighted = _cached_root_radial_quad(kernel_tag, dim, sig, rt, n_panels, k_osc)
     edges_out, coeffs_list = None, []
     for order, weights in weighted:
-        basis_fn = _radial_basis(dim, order)[0]
-        edges_out, coeffs = _build_cheb_table(lambda ka, _w=weights, _b=basis_fn: _chunked_radial_transform(ka, r_nodes, _w, _b), k_hi_cap, n_panels)
+        bf = _radial_basis(dim, order)[0]
+        edges_out, coeffs = _build_cheb_table(lambda ka, _w=weights, _b=bf: _chunked_radial_transform(ka, r_nodes, _w, _b), k_hi_cap, n_panels)
         coeffs_list.append(coeffs)
     assert edges_out is not None
     return k_hi_cap, edges_out, tuple(coeffs_list)
@@ -197,14 +184,12 @@ def _cached_root_cheb_tables(kernel_tag: tuple[Any, ...], dim: int, sig: float, 
 
 @lru_cache(maxsize=256)
 def _cached_root_radial_direct(kernel_tag: tuple[Any, ...], dim: int, sig: float, rt: float, n_panels: int, k_osc: float, u_k_bytes: bytes) -> tuple[np.ndarray, ...]:
-    """Directly evaluate and cache radial root FT on a small unique ``|k|`` vector."""
     _, r_nodes, weighted = _cached_root_radial_quad(kernel_tag, dim, sig, rt, n_panels, k_osc)
     u_k = np.frombuffer(u_k_bytes, dtype=np.float64)
     return tuple(_chunked_radial_transform(u_k, r_nodes, w, _radial_basis(dim, o)[0]) for o, w in weighted)
 
 
 def _eval_cached_root_radial(kernel_tag: tuple[object, ...], dim: int, kmag: np.ndarray, sig: float, rt: float, *, k_osc: float = 0.0) -> tuple[np.ndarray, ...]:
-    """Evaluate cached radial root Fourier table(s) on ``kmag`` (deduplicated)."""
     k_flat = kmag.ravel()
     if k_flat.size == 0:
         return tuple(np.empty(kmag.shape, dtype=np.float64) for _ in range(2 if kernel_tag[0] == "stokes" else 1))
@@ -218,7 +203,6 @@ def _eval_cached_root_radial(kernel_tag: tuple[object, ...], dim: int, kmag: np.
 
 
 def _laplace_diff_symbol(k2: np.ndarray, sf: float, sc: float) -> np.ndarray:
-    """Evaluate ``(exp(-sf^2 k^2 / 2) - exp(-sc^2 k^2 / 2)) / k^2`` stably."""
     ds2 = 0.5 * (sc * sc - sf * sf)
     u = ds2 * k2
     small = u < 1e-5
@@ -226,16 +210,22 @@ def _laplace_diff_symbol(k2: np.ndarray, sf: float, sc: float) -> np.ndarray:
     return ds2 * np.exp(-0.5 * sf * sf * k2) * ratio
 
 
-def _e1_small_z_poly(z: np.ndarray) -> np.ndarray:
-    """Evaluate ``sum_{n=1}^{10} (-z)^n / (n * n!)`` via Horner's method."""
+def _horner_series(z: np.ndarray, coeffs: tuple[float, ...]) -> np.ndarray:
     acc = np.zeros_like(z)
-    for coeff in reversed(_E1_SERIES_COEFFS):
-        acc = (acc + coeff) * z
+    for c in reversed(coeffs):
+        acc = (acc + c) * z
     return acc
 
 
+def _yukawa_3d_terms(r: np.ndarray, lam: float, sig: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    x, c = r / (_SQRT2 * sig), lam * sig / _SQRT2
+    um, gf = x - c, np.exp(-(x * x + c * c))
+    pos = um >= 0.0
+    tm = np.where(pos, gf * erfcx(np.where(pos, um, 0.0)), np.exp(-lam * r) * erfc(np.where(pos, 0.0, um)))
+    return tm, gf * erfcx(x + c), gf
+
+
 def _yukawa_2d_log_integral(r: np.ndarray, lam: float, s_lo: np.ndarray, s_hi: np.ndarray, *, extra_exp_s: float = 0.0) -> np.ndarray:
-    """Evaluate ``(1/(4*pi)) int_{s_lo}^{s_hi} exp(-r^2/4 e^{-s} - lam^2 e^s + extra_exp_s * s) ds``."""
     r_f, lo_f, hi_f = r.ravel(), np.broadcast_to(s_lo, r.shape).ravel(), np.broadcast_to(s_hi, r.shape).ravel()
     out, active = np.zeros(r_f.size, dtype=np.float64), hi_f > lo_f
     if not np.any(active):
@@ -257,18 +247,16 @@ def _yukawa_2d_log_integral(r: np.ndarray, lam: float, s_lo: np.ndarray, s_hi: n
 
 
 def _laplace_smooth_radial(dim: int, r: np.ndarray, sig: float) -> np.ndarray:
-    """Evaluate Laplace ``W_{sigma}(r)`` stably down to ``r = 0``."""
     if dim == 3:
         xi = r / (_SQRT2 * sig)
         sm, xi2 = xi < 1e-4, xi * xi
         return np.where(sm, (_INV_2PI_32 / sig) * (1.0 - xi2 * ((1.0 / 3.0) - xi2 / 10.0)), erf(xi) * (_INV_4PI / np.where(sm, 1.0, r)))
     z = (r * r) / (2.0 * sig * sig)
     sm = z < 1e-3
-    return np.where(sm, _INV_4PI * (_EULER_GAMMA - math.log(2.0 * sig * sig) + _e1_small_z_poly(z)), -_INV_2PI * np.log(np.where(sm, 1.0, r)) - _INV_4PI * exp1(np.where(sm, 1.0, z)))
+    return np.where(sm, _INV_4PI * (_EULER_GAMMA - math.log(2.0 * sig * sig) + _horner_series(z, _E1_SERIES_COEFFS)), -_INV_2PI * np.log(np.where(sm, 1.0, r)) - _INV_4PI * exp1(np.where(sm, 1.0, z)))
 
 
 def _yukawa_smooth_radial(dim: int, lam: float, r: np.ndarray, sig: float) -> np.ndarray:
-    """Evaluate Yukawa ``W_{sigma}(r)`` stably down to ``r = 0``."""
     if dim == 3:
         x, c = r / (_SQRT2 * sig), lam * sig / _SQRT2
         sm, ec2, tisp = x < 1e-2, math.exp(-c * c), 2.0 / math.sqrt(math.pi)
@@ -286,7 +274,6 @@ def _yukawa_smooth_radial(dim: int, lam: float, r: np.ndarray, sig: float) -> np
 
 
 def _stokes_smooth_ab(dim: int, r: np.ndarray, sig: float) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate smooth Stokeslet radial coefficients ``(A(r), B(r))``."""
     if dim == 3:
         xi = r / (_SQRT2 * sig)
         sm, xi2, pref = xi < 1e-2, xi * xi, 1.0 / (4.0 * _SQRT2 * (math.pi**1.5) * sig)
@@ -296,27 +283,23 @@ def _stokes_smooth_ab(dim: int, r: np.ndarray, sig: float) -> tuple[np.ndarray, 
         return np.where(sm, a_sm, inv * (ef + gt)), np.where(sm, b_sm, inv * (ef - gt))
     z = (r * r) / (2.0 * sig * sig)
     sm, ez = z < 1e-3, np.exp(-z)
-    a_sm = _INV_4PI * (0.5 * (_EULER_GAMMA - math.log(2.0 * sig * sig)) + 0.5 * _e1_small_z_poly(z) + ez)
+    a_sm = _INV_4PI * (0.5 * (_EULER_GAMMA - math.log(2.0 * sig * sig)) + 0.5 * _horner_series(z, _E1_SERIES_COEFFS) + ez)
     a_dir = _INV_4PI * (-np.log(np.where(sm, 1.0, r)) - 0.5 * exp1(np.where(sm, 1.0, z)) + ez)
     return np.where(sm, a_sm, a_dir), -_INV_4PI * np.expm1(-z)
 
 
 def _helmholtz_smooth_radial(dim: int, k0_val: float, r: np.ndarray, sig: float) -> np.ndarray:
-    """Evaluate Helmholtz ``W_{sigma}(r)`` stably down to ``r = 0``."""
     if dim == 3:
         return np.cos(k0_val * r) * _laplace_smooth_radial(3, r, sig) + 1j * (k0_val * _INV_4PI) * np.sinc((k0_val * _INV_PI) * r)
     z, kr = (r * r) / (2.0 * sig * sig), k0_val * r
-    sm, j0_kr, hkr2 = (z < 1e-3) & (kr < 0.5), j0(kr), (0.5 * kr) ** 2
-    y0p = np.zeros_like(r)
-    for coeff in reversed(_Y0_COEFFS):
-        y0p = (y0p + coeff) * hkr2
-    w_sm = 0.25j * j0_kr + _INV_4PI * j0_kr * (-_EULER_GAMMA - math.log(0.5 * k0_val * k0_val * sig * sig) + _e1_small_z_poly(z)) + _INV_2PI * y0p
+    sm, j0_kr = (z < 1e-3) & (kr < 0.5), j0(kr)
+    y0p = _horner_series((0.5 * kr) ** 2, _Y0_COEFFS)
+    w_sm = 0.25j * j0_kr + _INV_4PI * j0_kr * (-_EULER_GAMMA - math.log(0.5 * k0_val * k0_val * sig * sig) + _horner_series(z, _E1_SERIES_COEFFS)) + _INV_2PI * y0p
     w_dir = 0.25j * hankel1(0, k0_val * np.where(sm, 1.0, r)) - _INV_4PI * j0_kr * exp1(np.where(sm, 1.0, z))
     return np.where(sm, w_sm, w_dir)
 
 
 def _helmholtz_3d_diff_symbol(kmag: np.ndarray, k0_val: float, sf: float, sc: float) -> np.ndarray:
-    """Evaluate the exact 3D Helmholtz real difference Fourier symbol."""
     tf, tc = 0.5 * sf * sf, 0.5 * sc * sc
     g_fn = lambda w: w * _laplace_diff_symbol(w * w, sf, sc)  # noqa: E731
     sk = (kmag * sc < 1e-3) | (kmag < 1e-3 * k0_val)
@@ -334,8 +317,24 @@ def _helmholtz_3d_diff_symbol(kmag: np.ndarray, k0_val: float, sf: float, sc: fl
     return out
 
 
+def _helmholtz_2d_diff_quad(u_k: np.ndarray, k0_val: float, sf: float, sc: float) -> np.ndarray:
+    tf, tc = 0.5 * sf * sf, 0.5 * sc * sc
+    tm = 0.5 * (tf + tc)
+    t_n = np.concatenate([0.5 * (tm - tf) * _GL32_X + 0.5 * (tm + tf), 0.5 * (tc - tm) * _GL32_X + 0.5 * (tc + tm)])
+    t_w = np.concatenate([0.5 * (tm - tf) * _GL32_W, 0.5 * (tc - tm) * _GL32_W])
+    out = np.empty(u_k.size, dtype=np.float64)
+    for s in range(0, u_k.size, 4096):
+        kc = u_k[s : s + 4096, None]
+        out[s : s + 4096] = (np.exp(-t_n[None, :] * ((kc - k0_val) ** 2)) * i0e(2.0 * t_n[None, :] * kc * k0_val)) @ t_w
+    return out.astype(np.complex128)
+
+
+@lru_cache(maxsize=128)
+def _cached_helmholtz_2d_diff_direct(k0_val: float, sf: float, sc: float, u_k_bytes: bytes) -> np.ndarray:
+    return _helmholtz_2d_diff_quad(np.frombuffer(u_k_bytes, dtype=np.float64), k0_val, sf, sc)
+
+
 def _maxwell_cos_erf_ab(r: np.ndarray, r2: np.ndarray, k0_val: float, sig: float, *, is_smooth: bool) -> tuple[np.ndarray, np.ndarray]:
-    """Compute radial Maxwell ``(a_val, b_over_r2)`` for ``cos(kr)/(4pi r) * {erf|erfc}``."""
     ir, ik2, kr = 1.0 / r, 1.0 / (k0_val * k0_val), k0_val * r
     i4r, ckr, skr = _INV_4PI * ir, np.cos(kr), np.sin(kr)
     g_re, gp_re = ckr * i4r, (-k0_val * skr - ckr * ir) * i4r
@@ -350,6 +349,11 @@ def _maxwell_cos_erf_ab(r: np.ndarray, r2: np.ndarray, k0_val: float, sig: float
     return f + fp * (ik2 * ir), (fpp - fp * ir) * (ik2 / r2)
 
 
+def _scalar_radial_grad(arr: np.ndarray, fac: np.ndarray, *, as_complex: bool = False) -> np.ndarray:
+    res = (arr * fac[None, :])[:, None, None, :]
+    return res.astype(np.complex128) if as_complex else res
+
+
 class DMKKernel(ABC):
     """Abstract base class for DMK kernel-splitting families."""
 
@@ -357,6 +361,7 @@ class DMKKernel(ABC):
     n_in: int
     n_out: int
     is_complex: bool
+    _canon_name: str = ""
 
     @property
     def wavenumber(self) -> float:
@@ -367,6 +372,18 @@ class DMKKernel(ABC):
     def derivative_order(self) -> int:
         """Order of spatial derivatives appearing in the splitting symbol."""
         return 0
+
+    def _canon_param(self) -> Any:
+        return None
+
+    def _eval_canonical_free_space(self, dx: np.ndarray) -> np.ndarray:
+        arr = _validate_dx(dx, self.dim)
+        res = CANONICAL_KERNELS[self._canon_name].fundamental_solution_numpy(
+            arr.T, dim=self.dim, param=self._canon_param(), diag_tol_sq=0.0
+        )
+        if self.n_in > 1 or self.n_out > 1:
+            return np.ascontiguousarray(np.moveaxis(res, 0, -1))
+        return np.asarray(res, dtype=np.complex128 if self.is_complex else np.float64)
 
     @abstractmethod
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
@@ -397,7 +414,6 @@ class DMKKernel(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not implement eval_local_residual_grad")
 
     def _eval_root_fourier_radial(self, tag: tuple[object, ...], k_grid: tuple[np.ndarray, ...], sigma_root: float, r_trunc: float, *, k_osc: float = 0.0, as_complex: bool = False) -> np.ndarray:
-        """Shared cached radial root Fourier symbol evaluator for scalar/Stokes kernels."""
         ks, sig, rt = _validate_k_grid(k_grid, self.dim), _validate_positive(sigma_root, "sigma_root"), _validate_positive(r_trunc, "r_trunc")
         k2 = sum(c * c for c in ks)
         terms = _eval_cached_root_radial(tag, self.dim, np.sqrt(k2), sig, rt, k_osc=k_osc)
@@ -411,13 +427,14 @@ class DMKKernel(ABC):
 class LaplaceDMKKernel(DMKKernel):
     """Laplace Green's function DMK kernel splitting in 2D and 3D."""
 
+    _canon_name = "laplace"
+
     def __init__(self, dim: int) -> None:
         self.dim, self.n_in, self.n_out, self.is_complex = _validate_dim(dim), 1, 1, False
 
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
         """Evaluate the 2D or 3D free-space Laplace Green's function."""
-        r = np.linalg.norm(_validate_dx(dx, self.dim), axis=0)
-        return (_INV_4PI / r) if self.dim == 3 else (-_INV_2PI * np.log(r))
+        return self._eval_canonical_free_space(dx)
 
     def eval_local_residual(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the Laplace short-range local residual."""
@@ -455,29 +472,30 @@ class LaplaceDMKKernel(DMKKernel):
             fac = np.where(nz, -(_INV_4PI / (r2_s * r_s)) * (erfc(xi) + (_SQRT_2_OVER_PI / sig) * r_s * np.exp(-xi * xi)), 0.0)
         else:
             fac = np.where(nz, -(_INV_2PI / r2_s) * np.exp(-r2_s / (2.0 * sig * sig)), 0.0)
-        return (arr * fac[None, :])[:, None, None, :]
+        return _scalar_radial_grad(arr, fac)
 
 
 class YukawaDMKKernel(DMKKernel):
     """Yukawa (modified Helmholtz) DMK kernel splitting in 2D and 3D."""
 
+    _canon_name = "yukawa"
+
     def __init__(self, dim: int, lam: float) -> None:
         self.dim, self.lam, self.n_in, self.n_out, self.is_complex = _validate_dim(dim), _validate_positive(lam, "lam"), 1, 1, False
 
+    def _canon_param(self) -> Any:
+        return self.lam
+
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
         """Evaluate the 2D or 3D free-space Yukawa Green's function."""
-        r = np.linalg.norm(_validate_dx(dx, self.dim), axis=0)
-        return (np.exp(-self.lam * r) * (_INV_4PI / r)) if self.dim == 3 else (_INV_2PI * k0(self.lam * r))
+        return self._eval_canonical_free_space(dx)
 
     def eval_local_residual(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the Yukawa short-range local residual."""
         sig, r = _validate_positive(sigma, "sigma"), np.linalg.norm(_validate_dx(dx, self.dim), axis=0)
         if self.dim == 3:
-            x, c = r / (_SQRT2 * sig), self.lam * sig / _SQRT2
-            um, gf = x - c, np.exp(-(x * x + c * c))
-            pos = um >= 0.0
-            tm = np.where(pos, gf * erfcx(np.where(pos, um, 0.0)), np.exp(-self.lam * r) * erfc(np.where(pos, 0.0, um)))
-            return (_INV_8PI / r) * (tm + gf * erfcx(x + c))
+            tm, tp, _ = _yukawa_3d_terms(r, self.lam, sig)
+            return (_INV_8PI / r) * (tm + tp)
         return _yukawa_2d_log_integral(r, self.lam, np.log((r * r) / 400.0), np.full_like(r, min(math.log(0.5 * sig * sig), math.log(100.0 / (self.lam * self.lam)))))
 
     def eval_diff_fourier(self, k_grid: tuple[np.ndarray, ...], sigma_fine: float, sigma_coarse: float) -> np.ndarray:
@@ -506,20 +524,19 @@ class YukawaDMKKernel(DMKKernel):
         nz = r2 > 0.0
         r2_s, r_s = np.where(nz, r2, 1.0), np.sqrt(np.where(nz, r2, 1.0))
         if self.dim == 3:
-            x, c = r_s / (_SQRT2 * sig), self.lam * sig / _SQRT2
-            um, gf = x - c, np.exp(-(x * x + c * c))
-            pos = um >= 0.0
-            tm = np.where(pos, gf * erfcx(np.where(pos, um, 0.0)), np.exp(-self.lam * r_s) * erfc(np.where(pos, 0.0, um)))
-            tp, lr = gf * erfcx(x + c), self.lam * r_s
+            tm, tp, gf = _yukawa_3d_terms(r_s, self.lam, sig)
+            lr = self.lam * r_s
             fac = np.where(nz, -(_INV_8PI / (r2_s * r_s)) * ((1.0 + lr) * tm + (1.0 - lr) * tp + (2.0 * _SQRT_2_OVER_PI / sig) * r_s * gf), 0.0)
         else:
             s_hi = min(math.log(0.5 * sig * sig), math.log(100.0 / (self.lam * self.lam)))
             fac = np.where(nz, -0.5 * _yukawa_2d_log_integral(r_s, self.lam, np.log(r2_s / 400.0), np.full_like(r_s, s_hi), extra_exp_s=-1.0), 0.0)
-        return (arr * fac[None, :])[:, None, None, :]
+        return _scalar_radial_grad(arr, fac)
 
 
 class StokesDMKKernel(DMKKernel):
     """Stokeslet velocity DMK kernel splitting (Hasimoto/Beenakker) in 2D/3D."""
+
+    _canon_name = "stokes"
 
     def __init__(self, dim: int) -> None:
         self.dim = _validate_dim(dim)
@@ -532,11 +549,7 @@ class StokesDMKKernel(DMKKernel):
 
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
         """Evaluate the 2D or 3D free-space Stokeslet tensor."""
-        arr = _validate_dx(dx, self.dim)
-        r2 = np.sum(arr * arr, axis=0)
-        r = np.sqrt(r2)
-        diag, outer = (_INV_8PI / r, _INV_8PI / (r * r2)) if self.dim == 3 else (-_INV_4PI * np.log(r), _INV_4PI / r2)
-        return _assemble_isotropic_tensor(self.dim, arr, diag, outer, dtype=np.float64)
+        return self._eval_canonical_free_space(dx)
 
     def eval_local_residual(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the Hasimoto short-range Stokeslet local residual."""
@@ -588,22 +601,16 @@ class StokesDMKKernel(DMKKernel):
         return _assemble_isotropic_tensor(self.dim, ks, np.where(nz, phi, 0.0), np.where(nz, -phi / k2_s, 0.0), dtype=np.float64)
 
 
-@lru_cache(maxsize=128)
-def _cached_helmholtz_2d_diff_direct(k0_val: float, sf: float, sc: float, u_k_bytes: bytes) -> np.ndarray:
-    """Evaluate and cache the 2D Helmholtz difference symbol on a small ``|k|`` vector."""
-    tf, tc = 0.5 * sf * sf, 0.5 * sc * sc
-    tm = 0.5 * (tf + tc)
-    t_n = np.concatenate([0.5 * (tm - tf) * _GL32_X + 0.5 * (tm + tf), 0.5 * (tc - tm) * _GL32_X + 0.5 * (tc + tm)])
-    t_w = np.concatenate([0.5 * (tm - tf) * _GL32_W, 0.5 * (tc - tm) * _GL32_W])
-    kc = np.frombuffer(u_k_bytes, dtype=np.float64)[:, None]
-    return ((np.exp(-t_n[None, :] * ((kc - k0_val) ** 2)) * i0e(2.0 * t_n[None, :] * kc * k0_val)) @ t_w).astype(np.complex128)
-
-
 class HelmholtzDMKKernel(DMKKernel):
     """Outgoing Helmholtz Green's function DMK kernel splitting in 2D and 3D."""
 
+    _canon_name = "helmholtz"
+
     def __init__(self, dim: int, k: float) -> None:
         self.dim, self.k, self.n_in, self.n_out, self.is_complex = _validate_dim(dim), _validate_positive(k, "k"), 1, 1, True
+
+    def _canon_param(self) -> Any:
+        return self.k
 
     @property
     def wavenumber(self) -> float:
@@ -612,8 +619,7 @@ class HelmholtzDMKKernel(DMKKernel):
 
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
         """Evaluate the 2D or 3D outgoing Helmholtz Green's function."""
-        r = np.linalg.norm(_validate_dx(dx, self.dim), axis=0)
-        return (np.exp(1j * self.k * r) * (_INV_4PI / r)) if self.dim == 3 else (0.25j * hankel1(0, self.k * r)).astype(np.complex128)
+        return self._eval_canonical_free_space(dx)
 
     def eval_local_residual(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the Helmholtz short-range local residual."""
@@ -627,17 +633,11 @@ class HelmholtzDMKKernel(DMKKernel):
         if self.dim == 3:
             return _helmholtz_3d_diff_symbol(kmag, self.k, sf, sc).astype(np.complex128)
         u_k, inv = np.unique(kmag.ravel(), return_inverse=True)
-        if u_k.size <= 512:
-            return _cached_helmholtz_2d_diff_direct(self.k, sf, sc, np.ascontiguousarray(u_k, dtype=np.float64).tobytes())[inv].reshape(kmag.shape)
-        tf, tc = 0.5 * sf * sf, 0.5 * sc * sc
-        tm = 0.5 * (tf + tc)
-        t_n = np.concatenate([0.5 * (tm - tf) * _GL32_X + 0.5 * (tm + tf), 0.5 * (tc - tm) * _GL32_X + 0.5 * (tc + tm)])
-        t_w = np.concatenate([0.5 * (tm - tf) * _GL32_W, 0.5 * (tc - tm) * _GL32_W])
-        out = np.empty(u_k.size, dtype=np.float64)
-        for s in range(0, u_k.size, 4096):
-            kc = u_k[s : s + 4096, None]
-            out[s : s + 4096] = (np.exp(-t_n[None, :] * ((kc - self.k) ** 2)) * i0e(2.0 * t_n[None, :] * kc * self.k)) @ t_w
-        return out[inv].reshape(kmag.shape).astype(np.complex128)
+        vals = (
+            _cached_helmholtz_2d_diff_direct(self.k, sf, sc, np.ascontiguousarray(u_k, dtype=np.float64).tobytes())
+            if u_k.size <= 512 else _helmholtz_2d_diff_quad(u_k, self.k, sf, sc)
+        )
+        return vals[inv].reshape(kmag.shape)
 
     def eval_smooth(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the smooth Helmholtz kernel :math:`W_\\sigma` down to ``r = 0``."""
@@ -679,15 +679,20 @@ class HelmholtzDMKKernel(DMKKernel):
         else:
             z = r2_s / (2.0 * sig * sig)
             fac = np.where(nz, -(_INV_2PI / r2_s) * j0(kr) * np.exp(-z) - (_INV_4PI * self.k / r_s) * jv(1, kr) * exp1(z), 0.0)
-        return (arr * fac[None, :])[:, None, None, :].astype(np.complex128)
+        return _scalar_radial_grad(arr, fac, as_complex=True)
 
 
 class MaxwellDMKKernel(DMKKernel):
     """3D electric dyadic Maxwell Green's function DMK kernel splitting."""
 
+    _canon_name = "maxwell"
+
     def __init__(self, k: float) -> None:
         self.dim, self.k, self.n_in, self.n_out, self.is_complex = 3, _validate_positive(k, "k"), 3, 3, True
         self._helm3d = HelmholtzDMKKernel(3, self.k)
+
+    def _canon_param(self) -> Any:
+        return self.k
 
     @property
     def wavenumber(self) -> float:
@@ -701,12 +706,7 @@ class MaxwellDMKKernel(DMKKernel):
 
     def eval_free_space(self, dx: np.ndarray) -> np.ndarray:
         """Evaluate the 3D free-space electric dyadic Green's function."""
-        arr = _validate_dx(dx, 3)
-        r2 = np.sum(arr * arr, axis=0)
-        r = np.sqrt(r2)
-        kr = self.k * r
-        ik2, g = 1.0 / (kr * kr), np.exp(1j * kr) * (_INV_4PI / r)
-        return _assemble_isotropic_tensor(3, arr, g * (1.0 + (1j * kr - 1.0) * ik2), g * (-1.0 + (3.0 - 3j * kr) * ik2) / r2, dtype=np.complex128)
+        return self._eval_canonical_free_space(dx)
 
     def eval_local_residual(self, dx: np.ndarray, sigma: float) -> np.ndarray:
         """Evaluate the Maxwell short-range dyadic local residual."""
@@ -727,7 +727,8 @@ class MaxwellDMKKernel(DMKKernel):
         ct = [complex(sum(ae[n] * bc[p - n] for n in range(p + 1)), (kappa * _INV_4PI / _SQRT2) * ((-k2) ** p) / math.factorial(2 * p + 1)) for p in range(8)]
         us = np.where(sm[None, :], arr / (_SQRT2 * sig), 0.0)
         xi2 = np.sum(us * us, axis=0)
-        fh, fph, d2h, xp = np.zeros(r.shape, dtype=np.complex128), np.zeros(r.shape, dtype=np.complex128), np.zeros(r.shape, dtype=np.complex128), np.ones_like(r)
+        fh, fph, d2h, xp = (np.zeros(r.shape, dtype=np.complex128) for _ in range(3)), np.ones_like(r)
+        fh, fph, d2h = fh
         for p in range(8):
             fh = fh + ct[p] * xp
             if p >= 1:
@@ -745,7 +746,6 @@ class MaxwellDMKKernel(DMKKernel):
         return out
 
     def _apply_dyadic_fourier(self, k_grid: tuple[np.ndarray, ...], s_hat: np.ndarray) -> np.ndarray:
-        """Apply ``(I - k k^T / k_0^2)`` to a scalar 3D Fourier symbol."""
         return _assemble_isotropic_tensor(3, k_grid, s_hat, (-1.0 / (self.k * self.k)) * s_hat, dtype=np.complex128)
 
     def eval_diff_fourier(self, k_grid: tuple[np.ndarray, ...], sigma_fine: float, sigma_coarse: float) -> np.ndarray:
