@@ -215,10 +215,10 @@ def compute_biharmonic_extension(
         (ComplexLinearLogKernel(2), rs), (ComplexLinearKernel(2), crs),
         (ComplexFractionalKernel(2), rs * dx),
     )
-    gs1, gs2, gd1 = (sym.IntG(k, (k,), (d,), qbx_forced_limit=None) for k, d in ks)
-    gs1b, gs2b, gd1b = (
-        sym.IntG(k, (k,), (d,), qbx_forced_limit=loc_sign) for k, d in ks
-    )
+    def _gints(lim):
+        return tuple(sym.IntG(k, (k,), (d,), qbx_forced_limit=lim) for k, d in ks)
+    gs1, gs2, gd1 = _gints(None)
+    gs1b, gs2b, gd1b = _gints(loc_sign)
     xp, yp = get_arclength_parametrization_derivative(actx, density_discr)
     dkw = {
         "mu": mu, "arclength_parametrization_derivatives": obj_array_1d([-xp, -yp]),

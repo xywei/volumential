@@ -150,6 +150,10 @@ class _Fit:
         )
 
 class _Geometry(_ub.UniformBoxes):
+    def _chunk_boxes(self, indices: np.ndarray, size: int = 1024):
+        for i in range(0, len(indices), size):
+            yield indices[i : i + size]
+
     def __init__(self, nodes: np.ndarray, body: CurvedBody, node_inside) -> None:
         super().__init__(nodes)
         h, ctr = self.h, self.lower + self.h / 2
@@ -160,11 +164,8 @@ class _Geometry(_ub.UniformBoxes):
             near = np.flatnonzero(np.abs(depth) <= reach)
             st = [
                 x[np.abs(np.asarray(body._distance(x))) <= 0.11 * h]
-                for i in range(0, len(near), 1024)
-                for x in (
-                    (self.lower[near[i : i + 1024]][:, None] + h * _LAT)
-                    .reshape(-1, 3),
-                )
+                for chunk in self._chunk_boxes(near)
+                for x in ((self.lower[chunk][:, None] + h * _LAT).reshape(-1, 3),)
             ]
             x = np.concatenate(st) if st else np.zeros((0, 3))
             key = np.rint((x - self.origin) / h * _COARSE).astype(np.int64)
@@ -199,8 +200,7 @@ class _Geometry(_ub.UniformBoxes):
         self.inside = np.repeat(self.contains(ctr)[:, None], _ub.NODES_PER_BOX, 1)
         cin = self.inside[:, 0].copy()
         cand = np.flatnonzero(np.abs(depth) <= reach + 2 * gap)
-        for i in range(0, len(cand), 1024):
-            p = cand[i : i + 1024]
+        for p in self._chunk_boxes(cand):
             x = self.lower[p][:, None]
             an = self.contains(x + h * _ub.BOX_NODES)
             ol = self.contains(x + h * _LAT)

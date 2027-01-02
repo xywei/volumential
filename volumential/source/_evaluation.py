@@ -164,7 +164,10 @@ def _eval_volume_potentials_boxtree_impl(
         raise ValueError(f"Backend {be!r} supports a single scalar kernel/density")
     if (knl := utks[0]) != knl.get_base_kernel():
         raise ValueError(f"Backend {be!r} does not support derivative {knl!r}")
-    if be in ("dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk"):
+    if be in (
+        "dmk", "box_dmk", "flatiron", "pydmk", "flatiron_pdmk",
+        "wideband_helmholtz", "wideband",
+    ):
         return [self._eval_scalar_solver_backend(
             be, q, tree, trav, knl, dens_bt[0], sargs, skey
         )]
@@ -197,10 +200,158 @@ def _eval_fmm_wrangler_backend_impl(
     items = raw if (isinstance(raw, np.ndarray) and raw.dtype == object) else (raw,)
     return [to_device(q, p, contiguous=True) for p in items]
 
+def _load_wideband_far_field_factory(dim: int) -> Any:
+    """Lazily import ``make_wideband_far_field_evaluator`` for 2D or 3D."""
+    import importlib
+
+    if dim not in (2, 3):
+        raise ValueError(f"wideband_helmholtz supports dim 2 or 3, got {dim}")
+    mod_name = f"volumential.fmm.wideband_helmholtz_{dim}d"
+    try:
+        mod = importlib.import_module(mod_name)
+    except ImportError as exc:
+        raise ImportError(
+            f"backend='wideband_helmholtz' requires {mod_name!r}, which is "
+            "unavailable in this installation."
+        ) from exc
+    fn = getattr(mod, "make_wideband_far_field_evaluator", None)
+    if fn is None:
+        raise ImportError(
+            f"{mod_name!r} does not export 'make_wideband_far_field_evaluator'"
+        )
+    return fn
+
+
+def _eval_helmholtz_green(dim: int, k_val: complex, dx: np.ndarray) -> np.ndarray:
+    """Evaluate 2D/3D free-space Helmholtz Green's function for List-1 correction."""
+    r = np.sqrt(np.sum(dx * dx, axis=0))
+    if dim == 2:
+        from scipy.special import hankel1
+
+        return 0.25j * hankel1(0, k_val * r)
+    return np.exp(1j * k_val * r) / (4.0 * np.pi * r)
+
+
+class _WidebandHelmholtzVolumeEvaluator:
+    """Bridge ``WidebandVolumeFarFieldAdapter`` with List-1 table correction."""
+
+    def __init__(
+        self,
+        queue: Any,
+        tree: Any,
+        trav: Any,
+        *,
+        dim: int,
+        k_val: complex,
+        tol: float,
+        quad_order: int,
+        near_field_table: Any | None,
+        extra_kwargs: dict[str, Any],
+    ) -> None:
+        from volumential._runtime.device import to_host
+        from volumential.tables.list1 import FusedPointQuadList1Correction
+        from volumential.tables.table import _normalize_table_list
+
+        self.queue = queue
+        self.dim = int(dim)
+        self.n_pts = int(tree.nsources)
+        self.eval_dtype = np.dtype(np.complex128)
+        self.sources_tree = np.ascontiguousarray(
+            np.stack([to_host(queue, tree.sources[a]).astype(np.float64)
+                      for a in range(self.dim)])
+        )
+        uid = getattr(tree, "user_source_ids", None)
+        stid = getattr(tree, "sorted_target_ids", None)
+        self.user_source_ids = (
+            to_host(queue, uid).astype(np.int64)
+            if uid is not None
+            else np.arange(self.n_pts, dtype=np.int64)
+        )
+        if stid is not None:
+            self.sorted_target_ids = to_host(queue, stid).astype(np.int64)
+        else:
+            self.sorted_target_ids = np.empty(self.n_pts, dtype=np.int64)
+            self.sorted_target_ids[self.user_source_ids] = np.arange(
+                self.n_pts, dtype=np.int64
+            )
+
+        ex = dict(extra_kwargs)
+        include_nf = bool(ex.pop("include_near_field", True))
+        eff_tol = float(ex.pop("tol", tol))
+        self.include_near_field = include_nf
+
+        if include_nf:
+            assert near_field_table is not None
+            tbls = _normalize_table_list(near_field_table)
+            self._corr: Any | None = FusedPointQuadList1Correction(
+                queue,
+                tree,
+                trav,
+                tbls,
+                lambda dx: _eval_helmholtz_green(self.dim, k_val, dx),
+                scale_rule="none",
+                scaling_power=0.0,
+                log_coeff=0.0,
+                eval_dtype=self.eval_dtype,
+                quad_order=quad_order,
+            )
+            w_tree = self._corr.q_weights_tree
+        else:
+            self._corr = None
+            w_tree = None
+
+        factory = _load_wideband_far_field_factory(self.dim)
+        self.adapter = factory(
+            self.sources_tree,
+            weights=w_tree,
+            k=k_val,
+            tol=eff_tol,
+            normalization="green",
+            include_near_field=include_nf,
+            **ex,
+        )
+
+    def evaluate(
+        self,
+        density: Any,
+        *,
+        q_weights: Any | None = None,
+        return_device: bool = True,
+    ) -> Any:
+        """Evaluate the wideband Helmholtz volume potential on boxtree nodes."""
+        import pyopencl.array as cla
+
+        from volumential._runtime.device import to_host
+
+        q = self.queue
+        f_h = np.asarray(to_host(q, density), dtype=self.eval_dtype).ravel()
+        f_tree = f_h[self.user_source_ids]
+        w_override = None
+        if not self.include_near_field and q_weights is not None:
+            w_h = np.asarray(to_host(q, q_weights), dtype=np.float64).ravel()
+            w_override = w_h[self.user_source_ids]
+        u_pt = np.asarray(
+            self.adapter.apply(f_tree, weights=w_override, pg=1),
+            dtype=self.eval_dtype,
+        )
+        if self._corr is not None:
+            out_dev = cla.to_device(q, np.ascontiguousarray(u_pt, self.eval_dtype))
+            f_dev = cla.to_device(q, np.ascontiguousarray(f_tree, self.eval_dtype))
+            self._corr.accumulate(f_dev, out_dev, queue=q).wait()
+            out_t = out_dev.get(q)
+        else:
+            out_t = u_pt
+        out_f = np.ascontiguousarray(out_t[self.sorted_target_ids], self.eval_dtype)
+        return cla.to_device(q, out_f) if return_device else out_f
+
+
 def _eval_scalar_solver_backend_impl(
     self, backend, q, tree, trav, knl, dens_dev, sargs, skey
 ) -> Any:
-    canon = "pydmk" if backend == "flatiron_pdmk" else backend
+    canon = (
+        "pydmk" if backend == "flatiron_pdmk"
+        else ("wideband_helmholtz" if backend == "wideband" else backend)
+    )
     ckey = (canon, repr(knl), skey, self._dmk_eps)
     if (sol := self._solver_cache.get(ckey)) is None:
         ex = _extra(self, backend)
@@ -225,10 +376,40 @@ def _eval_scalar_solver_backend_impl(
             from volumential.fmm.flatiron import make_flatiron_fmm_solver
 
             if isinstance(knl, HelmholtzKernel):
-                ex["helmholtz_k"] = complex(sargs[knl.helmholtz_k_name])
+                ex["helmholtz_k"] = _h._extract_helmholtz_wavenumber(
+                    sargs, knl, err="flatiron Helmholtz backend"
+                )
             sol = make_flatiron_fmm_solver(
                 q, tree, trav, knl, self._get_table_for_kernel(knl, sargs, q),
                 eps=self._dmk_eps, **ex,
+            )
+        elif canon == "wideband_helmholtz":
+            from sumpy.kernel import HelmholtzKernel
+
+            if not isinstance(knl, HelmholtzKernel):
+                raise ValueError(
+                    "backend='wideband_helmholtz' supports HelmholtzKernel only; "
+                    f"got {knl!r}"
+                )
+            k_val = _h._extract_helmholtz_wavenumber(
+                sargs, knl, err="wideband_helmholtz backend"
+            )
+            include_nf = bool(ex.get("include_near_field", True))
+            nft = (
+                self._get_table_for_kernel(knl, sargs, q)
+                if include_nf
+                else None
+            )
+            sol = _WidebandHelmholtzVolumeEvaluator(
+                q,
+                tree,
+                trav,
+                dim=self.ambient_dim,
+                k_val=k_val,
+                tol=self._dmk_eps,
+                quad_order=self._q_order,
+                near_field_table=nft,
+                extra_kwargs=ex,
             )
         else:
             from sumpy.kernel import YukawaKernel
@@ -242,8 +423,11 @@ def _eval_scalar_solver_backend_impl(
                 eps=self._dmk_eps, quad_order=self._q_order, **ex,
             )
         self._solver_cache[ckey] = sol
-    ekw = {"return_device": True,
-           **({"q_weights": self._q_weights_dev} if canon == "dmk" else {})}
+    ekw = {
+        "return_device": True,
+        **({"q_weights": self._q_weights_dev}
+           if canon in ("dmk", "wideband_helmholtz") else {}),
+    }
     return to_device(q, sol.evaluate(dens_dev, **ekw), contiguous=True)
 
 def _eval_flatiron_bdmk_backend_impl(

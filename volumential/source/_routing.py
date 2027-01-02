@@ -19,6 +19,7 @@ from pytools.obj_array import new_1d as obj_array_1d
 from volumential._runtime.device import attach_event, to_device, to_host
 from volumential._runtime.tensor_ops import scatter_boxes
 from volumential.mesh.interpolation import _compute_interpolation_lookup_tol
+from volumential.source import _helpers as _h
 
 
 _TargetRoutingEntry = make_dataclass(
@@ -30,7 +31,7 @@ _TargetRoutingEntry = make_dataclass(
 )
 
 def _build_target_routing_from_coords_impl(self, q, tgt_h: np.ndarray) -> Any:
-    tree, dim = self._ensure_tree(), self.ambient_dim
+    tree = self._ensure_tree()
     rmin = np.asarray(self._boxtree.root_vertex, np.float64)
     rmax = rmin + float(self._boxtree.root_extent)
     tol = float(_compute_interpolation_lookup_tol(tree))
@@ -39,18 +40,12 @@ def _build_target_routing_from_coords_impl(self, q, tgt_h: np.ndarray) -> Any:
     in_i = np.flatnonzero(in_m).astype(np.int32)
     out_i = np.flatnonzero(~in_m).astype(np.int32)
 
-    def _up(pts):
-        return obj_array_1d([
-            cla.to_device(q, np.array(pts[a], dtype=tree.coord_dtype, copy=True))
-            for a in range(dim)
-        ])
-
     in_c = a_st = a_ls = out_c = None
     if in_i.size > 0:
         from boxtree.area_query import AreaQueryBuilder
         from boxtree.array_context import PyOpenCLArrayContext as BtActx
 
-        in_c = _up(tgt_h[:, in_i])
+        in_c = _h._upload_coord_obj_array(q, tgt_h[:, in_i], tree.coord_dtype)
         rad = cla.to_device(q, np.full(in_i.size, tol, dtype=tree.coord_dtype))
         ba = BtActx(q)
         aq, evt = AreaQueryBuilder(ba)(ba, tree, in_c, rad)
@@ -60,7 +55,7 @@ def _build_target_routing_from_coords_impl(self, q, tgt_h: np.ndarray) -> Any:
     near_bnd, min_d = False, float("inf")
     if out_i.size > 0:
         opts = tgt_h[:, out_i]
-        out_c = _up(opts)
+        out_c = _h._upload_coord_obj_array(q, opts, tree.coord_dtype)
         min_d = float(np.min(np.linalg.norm(
             np.maximum(0.0, rmin[:, None] - opts)
             + np.maximum(0.0, opts - rmax[:, None]), axis=0,
@@ -118,43 +113,41 @@ def _extract_target_coords_host_impl(self, actx, targets) -> np.ndarray:
 
 def _interpolate_impl(self, actx, field, targets) -> Any:
     """Interpolate a box-node field onto arbitrary interior *targets*."""
-    is_obj = isinstance(field, np.ndarray) and field.dtype == object
-    comps = [self._coerce_boxtree_field(actx, c)
-             for c in (field.flat if is_obj else (field,))]
     if targets is self.density_discr:
-        outs = [self.dof_from_boxtree(actx, c) for c in comps]
-    else:
-        is_d = isinstance(targets, Discretization)
-        rt = (self._get_target_routing(actx, "interpolate", targets)
-              if callable(getattr(targets, "nodes", None))
-              else self._build_target_routing_from_coords(
-                  actx.queue, self._extract_target_coords_host(actx, targets)))
-        if rt.out_box_indices.size > 0:
-            raise ValueError(
-                "interpolate requires all targets to lie inside the volume "
-                f"bounding box; {rt.out_box_indices.size}/{rt.n_targets} lie "
-                "outside."
+        return _h._map_obj_array(
+            field,
+            lambda c: self.dof_from_boxtree(
+                actx, self._coerce_boxtree_field(actx, c)
+            ),
+        )
+    is_d = isinstance(targets, Discretization)
+    rt = (
+        self._get_target_routing(actx, "interpolate", targets)
+        if callable(getattr(targets, "nodes", None))
+        else self._build_target_routing_from_coords(
+            actx.queue, self._extract_target_coords_host(actx, targets)
+        )
+    )
+    if rt.out_box_indices.size > 0:
+        raise ValueError(
+            "interpolate requires all targets to lie inside the volume "
+            f"bounding box; {rt.out_box_indices.size}/{rt.n_targets} lie outside."
+        )
+    q, (tree, trav) = actx.queue, self._ensure_tree_and_traversal()
+
+    def _interp_one(raw_c: Any) -> Any:
+        comp = self._coerce_boxtree_field(actx, raw_c)
+        dt = np.result_type(comp.dtype, self.real_dtype)
+        idev = (
+            cla.empty(q, 0, dtype=dt)
+            if rt.n_targets == 0
+            else self._interpolate_in_box(
+                q, tree, trav, rt, _h._cast_device_array(q, comp, dt), dt
             )
-        q, (tree, trav), outs = actx.queue, self._ensure_tree_and_traversal(), []
-        for comp in comps:
-            dt = np.result_type(comp.dtype, self.real_dtype)
-            if rt.n_targets == 0:
-                idev = cla.empty(q, 0, dtype=dt)
-            else:
-                cin = (comp if np.dtype(comp.dtype) == dt else (
-                    cla.to_device(q, np.ascontiguousarray(to_host(q, comp), dt))
-                    if np.dtype(comp.dtype) == np.bool_
-                    else comp.astype(dt, queue=q)))
-                idev = self._interpolate_in_box(q, tree, trav, rt, cin, dt)
-            outs.append(
-                self._unflatten_flat_dof(actx, targets, idev) if is_d else idev
-            )
-    if is_obj:
-        out_a = np.empty(field.shape, dtype=object)
-        for i, v in enumerate(outs):
-            out_a.flat[i] = v
-        return out_a
-    return outs[0]
+        )
+        return self._unflatten_flat_dof(actx, targets, idev) if is_d else idev
+
+    return _h._map_obj_array(field, _interp_one)
 
 def _eval_target_from_boxtree_impl(
     self, actx, target_key, target_or_discr, target_kernel, source_kernels,
@@ -191,8 +184,8 @@ def _eval_target_from_boxtree_impl(
     else:
         assert in_p is not None and out_p is not None
         rdt = np.result_type(in_p.dtype, out_p.dtype)
-        in_c = in_p if np.dtype(in_p.dtype) == rdt else in_p.astype(rdt, queue=q)
-        out_c = out_p if np.dtype(out_p.dtype) == rdt else out_p.astype(rdt, queue=q)
+        in_c = _h._cast_device_array(q, in_p, rdt)
+        out_c = _h._cast_device_array(q, out_p, rdt)
         flat = cla.empty(q, rt.n_targets, dtype=rdt)
         _, ev = scatter_boxes(q, in_c, rt.in_box_indices_dev, flat, accumulate=False)
         _, ev = scatter_boxes(q, out_c, rt.out_box_indices_dev, flat,
