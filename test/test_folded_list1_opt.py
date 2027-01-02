@@ -923,13 +923,13 @@ def test_plain_list1_fold_validation_and_strict_errors(monkeypatch) -> None:
         [knl2],
         exclude_self=True,
     )
-    w2 = FPNDExpansionWrangler(
-        ti2, queue, trav2, np.float64, lambda *_: 6, tbl2, q,
-        pde_conforming=False,
-        list1_extra_kwargs={"list1_fold": True},
-    )
     src2 = cla.zeros(queue, int(tree2.nsources), dtype=np.float64)
     with pytest.raises(List1FoldUnsupportedError, match="dim=3"):
+        w2 = FPNDExpansionWrangler(
+            ti2, queue, trav2, np.float64, lambda *_: 6, tbl2, q,
+            pde_conforming=False,
+            list1_extra_kwargs={"list1_fold": True},
+        )
         w2.eval_direct(
             trav2.target_boxes,
             trav2.neighbor_source_boxes_starts,
@@ -949,12 +949,12 @@ def test_plain_list1_fold_validation_and_strict_errors(monkeypatch) -> None:
         [knl3d],
         exclude_self=True,
     )
-    w3d = FPNDExpansionWrangler(
-        ti3d, queue, trav, np.float64, lambda *_: 6, tbl3d, q,
-        pde_conforming=False,
-        list1_extra_kwargs={"list1_fold": True},
-    )
     with pytest.raises(List1FoldUnsupportedError, match=r"derivative|sign"):
+        w3d = FPNDExpansionWrangler(
+            ti3d, queue, trav, np.float64, lambda *_: 6, tbl3d, q,
+            pde_conforming=False,
+            list1_extra_kwargs={"list1_fold": True},
+        )
         w3d.eval_direct(
             trav.target_boxes,
             trav.neighbor_source_boxes_starts,
