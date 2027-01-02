@@ -1,25 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Idiomatic Loopty kernels for Fast BBQ (Ball + RKE) 3D surface evaluation.
-
-Replaces the polyhedral and affine numerical loops previously embedded as raw
-inline C99 in :mod:`volumential.fmm.bbq_fast_eval` with symbolic,
-precision-generic (``float32``/``float64`` and ``complex64``/``complex128``
-via ``split_complex()``), multi-target (``c``/``opencl``/``wasm``) Loopty
-``@kernel`` definitions and checked :class:`~loopty.Schedule` builders:
-
-1. :func:`bbq_l2p_add_real_kernel` and :func:`bbq_l2p_add_complex_kernel`:
-   batched regular-basis L2P accumulation into panel targets (real basis matrix
-   with real or complex local expansion coefficients).
-2. :func:`octree_m2l_apply_mats_kernel`: target-grouped CSR octree M2L
-   translation matrix application (real and complex via ``split_complex()``).
-3. :func:`bbq_smooth_rows_apply_real_kernel` and
-   :func:`bbq_smooth_rows_apply_helmholtz_kernel`: CSR smooth-quadrature row
-   evaluation for Laplace, Yukawa, and Helmholtz single/double/CFIE layers.
-4. :func:`bbq_bp_loc_reduce_csr_kernel` and
-   :func:`bbq_real_e_complex_l2p_csr_kernel`: factored shared-ball P2L mode
-   reduction and real-basis complex L2P accumulation used alongside
-   :mod:`volumential.fmm._surface_bie_kernels` for hybrid near-field apply.
-"""
+"""Idiomatic Loopty kernels for Fast BBQ (Ball + RKE) 3D surface evaluation."""
 
 from __future__ import annotations
 
@@ -40,50 +20,34 @@ from loopty import (
 )
 from loopty.math import cos, exp, sin, sqrt, where
 
-from volumential.fmm._surface_bie_kernels import (
-    _make_cached_registry,
+from volumential.fmm._bie_common.dispatch import (
+    make_cached_registry,
     make_rows as make_bbq_rows,
 )
 
 
 (
-    _n_balls,
-    _m_b,
-    _n_modes,
-    _n_tgt_boxes,
-    _n_src_boxes,
-    _n_grps,
-    _n_panels,
-    _n_b,
-    _m_src,
-    _n_loc,
-    _n_bp_rows,
+    _n_balls, _m_b, _n_modes, _n_tgt_boxes, _n_src_boxes, _n_grps,
+    _n_panels, _n_b, _m_src, _n_loc, _n_bp_rows,
 ) = dims(
     "n_balls m_b n_modes n_tgt_boxes n_src_boxes n_grps "
     "n_panels n_b m_src n_loc n_bp_rows"
 )
-
-_r_m2l = Ragged("bbq_m2l")
-_r_smooth = Ragged("bbq_smooth")
-_r_loc = Ragged("bbq_bp_loc")
-_r_l2p = Ragged("bbq_bp_l2p")
-
-_T_bbq = DType("T_bbq")
-_T_r = DType("T_r")
-
+_r_m2l, _r_smooth = Ragged("bbq_m2l"), Ragged("bbq_smooth")
+_r_loc, _r_l2p = Ragged("bbq_bp_loc"), Ragged("bbq_bp_l2p")
+_T_bbq, _T_r = DType("T_bbq"), DType("T_r")
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 
-
-# ---------------------------------------------------------------------------
-# 1. Batched Ball L2P & Octree M2L Matrix-Apply Loopty @kernels
-# ---------------------------------------------------------------------------
+_B_REG = Arr[Fin[_n_balls], Fin[_m_b], Fin[_n_modes], _T_r]  # pyright: ignore
+_B_LOC = Arr[Fin[_n_balls], Fin[_n_modes], _T_r]  # pyright: ignore
+_B_OUT = Arr[Fin[_n_balls], Fin[_m_b], _T_r]  # pyright: ignore
+_P_T = Arr[Fin[_n_panels], Fin[_n_b], _T_r]  # pyright: ignore
+_P_S = Arr[Fin[_n_panels], Fin[_m_src], _T_r]  # pyright: ignore
 
 
 @kernel
 def bbq_l2p_add_real_kernel(
-    reg_mats: Arr[Fin[_n_balls], Fin[_m_b], Fin[_n_modes], _T_r],  # pyright: ignore
-    loc_coeffs: Arr[Fin[_n_balls], Fin[_n_modes], _T_r],  # pyright: ignore
-    out: Arr[Fin[_n_balls], Fin[_m_b], _T_r],  # pyright: ignore
+    reg_mats: _B_REG, loc_coeffs: _B_LOC, out: _B_OUT,  # pyright: ignore
 ):
     """Accumulate real ball local expansions into panel target nodes."""
     for b in out.dom:
@@ -95,11 +59,8 @@ def bbq_l2p_add_real_kernel(
 
 @kernel
 def bbq_l2p_add_complex_kernel(
-    reg_mats: Arr[Fin[_n_balls], Fin[_m_b], Fin[_n_modes], _T_r],  # pyright: ignore
-    loc_re: Arr[Fin[_n_balls], Fin[_n_modes], _T_r],  # pyright: ignore
-    loc_im: Arr[Fin[_n_balls], Fin[_n_modes], _T_r],  # pyright: ignore
-    out_re: Arr[Fin[_n_balls], Fin[_m_b], _T_r],  # pyright: ignore
-    out_im: Arr[Fin[_n_balls], Fin[_m_b], _T_r],  # pyright: ignore
+    reg_mats: _B_REG, loc_re: _B_LOC, loc_im: _B_LOC,  # pyright: ignore
+    out_re: _B_OUT, out_im: _B_OUT,  # pyright: ignore
 ):
     """Accumulate complex ball local expansions via real regular basis."""
     for b in out_re.dom:
@@ -123,49 +84,29 @@ def octree_m2l_apply_mats_kernel(
     """Apply precomputed octree M2L translation matrices grouped by target box."""
     for b in loc_out.dom:
         for k in pair_src.dom[b]:
-            s = let(pair_src[b, k])
-            g = let(pair_grp[b, k])
+            s, g = let(pair_src[b, k]), let(pair_grp[b, k])
             for a in loc_out.dom[0]:
                 loc_out[b, a] += reduce_sum(
                     t_mats[g, a, c] * mult_in[s, c] for c in mult_in.dom[0]
                 )
 
 
-# ---------------------------------------------------------------------------
-# 2. Smooth Quadrature Row Evaluators (Laplace, Yukawa, Helmholtz)
-# ---------------------------------------------------------------------------
-
-
 @kernel
 def bbq_smooth_rows_apply_real_kernel(
     task_tgt_local: Arr[Fin[_n_panels], _r_smooth, Fin[_n_b]],  # pyright: ignore
     task_src_panel: Arr[Fin[_n_panels], _r_smooth, Fin[_n_panels]],  # pyright: ignore
-    tx: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    ty: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    tz: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    sx: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sy: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sz: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    snx: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sny: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    snz: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sw: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_dl: _T_r,  # pyright: ignore
-    gamma_sl: _T_r,  # pyright: ignore
-    out: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    *,
-    is_yukawa: Const[bool] = False,  # pyright: ignore
+    tx: _P_T, ty: _P_T, tz: _P_T,  # pyright: ignore
+    sx: _P_S, sy: _P_S, sz: _P_S,  # pyright: ignore
+    snx: _P_S, sny: _P_S, snz: _P_S, sw: _P_S,  # pyright: ignore
+    param: _T_r, beta_dl: _T_r, gamma_sl: _T_r,  # pyright: ignore
+    out: _P_T, *, is_yukawa: Const[bool] = False,  # pyright: ignore
 ):
     """Evaluate real Laplace/Yukawa smooth quadrature rows grouped by panel."""
     for i in out.dom:
         acc = scratch((Fin[1],), dtype=_T_r)
         for k in task_tgt_local.dom[i]:
-            a = let(task_tgt_local[i, k])
-            j = let(task_src_panel[i, k])
-            x0 = let(tx[i, a])
-            y0 = let(ty[i, a])
-            z0 = let(tz[i, a])
+            a, j = let(task_tgt_local[i, k]), let(task_src_panel[i, k])
+            x0, y0, z0 = let(tx[i, a]), let(ty[i, a]), let(tz[i, a])
             acc[0] = 0.0
             for c in sx.dom[0]:
                 dx = let(x0 - sx[j, c])
@@ -178,8 +119,7 @@ def bbq_smooth_rows_apply_real_kernel(
                 inv_r2 = let(1.0 / safe_r2)
                 ndot = let(dx * snx[j, c] + dy * sny[j, c] + dz * snz[j, c])
                 if is_yukawa:
-                    r = let(safe_r2 * inv_r)
-                    kr = let(param * r)
+                    kr = let(param * (safe_r2 * inv_r))
                     em = let(exp(-kr) * _INV_4PI * inv_r)
                     kval = let(
                         gamma_sl * em + beta_dl * em * (1.0 + kr) * ndot * inv_r2
@@ -197,36 +137,21 @@ def bbq_smooth_rows_apply_real_kernel(
 def bbq_smooth_rows_apply_helmholtz_kernel(
     task_tgt_local: Arr[Fin[_n_panels], _r_smooth, Fin[_n_b]],  # pyright: ignore
     task_src_panel: Arr[Fin[_n_panels], _r_smooth, Fin[_n_panels]],  # pyright: ignore
-    tx: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    ty: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    tz: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    sx: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sy: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sz: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    snx: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sny: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    snz: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sw_re: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    sw_im: Arr[Fin[_n_panels], Fin[_m_src], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_re: _T_r,  # pyright: ignore
-    beta_im: _T_r,  # pyright: ignore
-    gamma_re: _T_r,  # pyright: ignore
-    gamma_im: _T_r,  # pyright: ignore
-    out_re: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    out_im: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
+    tx: _P_T, ty: _P_T, tz: _P_T,  # pyright: ignore
+    sx: _P_S, sy: _P_S, sz: _P_S,  # pyright: ignore
+    snx: _P_S, sny: _P_S, snz: _P_S,  # pyright: ignore
+    sw_re: _P_S, sw_im: _P_S,  # pyright: ignore
+    param: _T_r, beta_re: _T_r, beta_im: _T_r,  # pyright: ignore
+    gamma_re: _T_r, gamma_im: _T_r,  # pyright: ignore
+    out_re: _P_T, out_im: _P_T,  # pyright: ignore
 ):
     """Evaluate complex Helmholtz smooth quadrature rows grouped by panel."""
     for i in out_re.dom:
         acc = scratch((Fin[2],), dtype=_T_r)
         for k in task_tgt_local.dom[i]:
-            a = let(task_tgt_local[i, k])
-            j = let(task_src_panel[i, k])
-            x0 = let(tx[i, a])
-            y0 = let(ty[i, a])
-            z0 = let(tz[i, a])
-            acc[0] = 0.0
-            acc[1] = 0.0
+            a, j = let(task_tgt_local[i, k]), let(task_src_panel[i, k])
+            x0, y0, z0 = let(tx[i, a]), let(ty[i, a]), let(tz[i, a])
+            acc[0], acc[1] = 0.0, 0.0
             for c in sx.dom[0]:
                 dx = let(x0 - sx[j, c])
                 dy = let(y0 - sy[j, c])
@@ -236,34 +161,23 @@ def bbq_smooth_rows_apply_helmholtz_kernel(
                 safe_r2 = let(where(valid, r2, 1.0))
                 inv_r = let(1.0 / sqrt(safe_r2))
                 inv_r2 = let(1.0 / safe_r2)
-                r = let(safe_r2 * inv_r)
-                kr = let(param * r)
-                cs = let(cos(kr))
-                sn = let(sin(kr))
-                sc = let(_INV_4PI * inv_r)
-                sr = let(sc * cs)
-                si = let(sc * sn)
-                sl_r = let(gamma_re * sr - gamma_im * si)
-                sl_i = let(gamma_re * si + gamma_im * sr)
+                kr = let(param * (safe_r2 * inv_r))
+                cs, sn, sc = let(cos(kr)), let(sin(kr)), let(_INV_4PI * inv_r)
+                sr, si = let(sc * cs), let(sc * sn)
                 ndot = let(dx * snx[j, c] + dy * sny[j, c] + dz * snz[j, c])
                 df = let(sc * ndot * inv_r2)
-                dr = let(df * (cs + kr * sn))
-                di = let(df * (sn - kr * cs))
-                dl_r = let(beta_re * dr - beta_im * di)
-                dl_i = let(beta_re * di + beta_im * dr)
-                kv_r = let(sl_r + dl_r)
-                kv_i = let(sl_i + dl_i)
-                wr = let(sw_re[j, c])
-                wi = let(sw_im[j, c])
+                dr, di = let(df * (cs + kr * sn)), let(df * (sn - kr * cs))
+                kv_r = let(
+                    gamma_re * sr - gamma_im * si + beta_re * dr - beta_im * di
+                )
+                kv_i = let(
+                    gamma_re * si + gamma_im * sr + beta_re * di + beta_im * dr
+                )
+                wr, wi = let(sw_re[j, c]), let(sw_im[j, c])
                 acc[0] += where(valid, kv_r * wr - kv_i * wi, 0.0)
                 acc[1] += where(valid, kv_r * wi + kv_i * wr, 0.0)
             out_re[i, a] += acc[0]
             out_im[i, a] += acc[1]
-
-
-# ---------------------------------------------------------------------------
-# 3. Factored Shared-Ball P2L Mode Reduction & Real-E Complex L2P @kernels
-# ---------------------------------------------------------------------------
 
 
 @kernel
@@ -276,34 +190,26 @@ def bbq_bp_loc_reduce_csr_kernel(
     for m in loc_flat.dom:
         loc_flat[m] = 0.0
         for e in row_ids.dom[m]:
-            r = let(row_ids[m, e])
-            loc_flat[m] += z_bp[r]
+            loc_flat[m] += z_bp[let(row_ids[m, e])]
 
 
 @kernel
 def bbq_real_e_complex_l2p_csr_kernel(
     loc_id: Arr[Fin[_n_panels], _r_l2p, Fin[_n_loc]],  # pyright: ignore
     e_t_modes: Arr[Fin[_n_loc], Fin[_n_b], _T_r],  # pyright: ignore
-    loc_re: Arr[Fin[_n_loc], _T_r],  # pyright: ignore
-    loc_im: Arr[Fin[_n_loc], _T_r],  # pyright: ignore
-    y_re: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    y_im: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
+    loc_re: Arr[Fin[_n_loc], _T_r], loc_im: Arr[Fin[_n_loc], _T_r],  # pyright: ignore
+    y_re: _P_T, y_im: _P_T,  # pyright: ignore
 ):
     """Accumulate complex shared-ball L2P using real transposed basis rows."""
     for i in y_re.dom:
         for e in loc_id.dom[i]:
             m = let(loc_id[i, e])
-            lr = let(loc_re[m])
-            li = let(loc_im[m])
+            lr, li = let(loc_re[m]), let(loc_im[m])
             for a in y_re.dom[0]:
                 ev = let(e_t_modes[m, a])
                 y_re[i, a] += ev * lr
                 y_im[i, a] += ev * li
 
-
-# ---------------------------------------------------------------------------
-# 4. Multi-Target Checked Schedule & Native-C Compilation Registry
-# ---------------------------------------------------------------------------
 
 _BBQ_KERNELS: dict[str, Any] = {
     "bbq_l2p_add_real": bbq_l2p_add_real_kernel,
@@ -314,14 +220,7 @@ _BBQ_KERNELS: dict[str, Any] = {
     "bbq_bp_loc_reduce_csr": bbq_bp_loc_reduce_csr_kernel,
     "bbq_real_e_complex_l2p_csr": bbq_real_e_complex_l2p_csr_kernel,
 }
-
-_BBQ_COMPLEX_ELIGIBLE = frozenset(
-    {
-        "octree_m2l_apply_mats",
-        "bbq_bp_loc_reduce_csr",
-    }
-)
-
+_BBQ_COMPLEX_ELIGIBLE = frozenset({"octree_m2l_apply_mats", "bbq_bp_loc_reduce_csr"})
 _BBQ_OUTER_LOOP: dict[str, str] = {
     "bbq_l2p_add_real": "b",
     "bbq_l2p_add_complex": "b",
@@ -332,20 +231,10 @@ _BBQ_OUTER_LOOP: dict[str, str] = {
     "bbq_real_e_complex_l2p_csr": "i",
 }
 
-
-(
-    _specialize_bbq_kernel,
-    bbq_schedule,
-    native_c_bbq_kernel,
-) = _make_cached_registry(
-    _BBQ_KERNELS,
-    _BBQ_COMPLEX_ELIGIBLE,
-    _BBQ_OUTER_LOOP,
-    "T_bbq",
-    frozenset({"bbq_smooth_rows_apply_real"}),
-    "BBQ",
+_specialize_bbq_kernel, bbq_schedule, native_c_bbq_kernel = make_cached_registry(
+    _BBQ_KERNELS, _BBQ_COMPLEX_ELIGIBLE, _BBQ_OUTER_LOOP, "T_bbq",
+    frozenset({"bbq_smooth_rows_apply_real"}), "BBQ",
 )
-
 
 __all__ = [
     "bbq_bp_loc_reduce_csr_kernel",

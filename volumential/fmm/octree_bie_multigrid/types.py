@@ -1,22 +1,22 @@
 # SPDX-License-Identifier: MIT
 """Configuration, kernel specs, level containers, and result dataclasses."""
 
-from __future__ import annotations
-
 import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
-from scipy import (
-    linalg as sla,
-    sparse as sps,
-)
+from scipy import linalg as sla, sparse as sps
 
-from volumential.fmm._omg_bie_kernels import (
-    _DUMMY_F64 as _MG_DUMMY_F64,
-    _DUMMY_I32 as _MG_DUMMY_I32,
-    _DUMMY_I64 as _MG_DUMMY_I64,
+from volumential.fmm._bie_common.dispatch import (
+    DUMMY_C128,
+    DUMMY_F64,
+    DUMMY_I32,
+    DUMMY_I64,
+    as_f64,
+    as_i32,
+    as_i64,
+    as_rc,
 )
 from volumential.fmm.nonclassical_pde_fmm import (
     NonClassicalPDESpec,
@@ -25,13 +25,14 @@ from volumential.fmm.nonclassical_pde_fmm import (
 
 
 MGKernelFamily = Literal[
-    "laplace", "yukawa", "helmholtz", "anisotropic_diffusion", "stokes",
-    "navier_elasticity",
+    "laplace", "yukawa", "helmholtz", "anisotropic_diffusion",
+    "stokes", "navier_elasticity",
 ]
 OperatorOrder = Literal[-1, 0, 1]
 CycleType = Literal["V", "W"]
-CycleMode = Literal["vcycle", "wcycle", "symmetric_vcycle", "symmetric_wcycle",
-    "bpx"]
+CycleMode = Literal[
+    "vcycle", "wcycle", "symmetric_vcycle", "symmetric_wcycle", "bpx",
+]
 SmootherMode = Literal[
     "block_jacobi", "damped_jacobi", "jacobi", "vertex_sheet_block",
     "overlapping_schwarz", "list1_strong_coupling", "sym_gauss_seidel",
@@ -44,56 +45,26 @@ TopLevelMode = Literal["additive", "multiplicative"]
 List2BuildMode = Literal["skeleton", "exact_galerkin"]
 MatvecBackendMode = Literal["auto", "dense", "direct", "fmm"]
 
-_VALID_MG_FAMILIES: frozenset[str] = frozenset(
-    {"laplace", "yukawa", "helmholtz", "anisotropic_diffusion", "stokes",
-    "navier_elasticity"}
-)
-_VECTOR_MG_FAMILIES: frozenset[str] = frozenset({"stokes", "navier_elasticity"})
-_VALID_CYCLE_MODES: frozenset[str] = frozenset(
-    {"vcycle", "wcycle", "symmetric_vcycle", "symmetric_wcycle", "bpx"}
-)
-_SPD_CYCLE_MODES: frozenset[str] = frozenset(
-    {"bpx", "symmetric_vcycle", "symmetric_wcycle"}
-)
-_VALID_SMOOTHER_MODES: frozenset[str] = frozenset(
-    {
-        "block_jacobi", "damped_jacobi", "jacobi", "vertex_sheet_block",
-        "overlapping_schwarz", "list1_strong_coupling", "sym_gauss_seidel",
-    }
-)
-_VALID_BASIS_MODES: frozenset[str] = frozenset(
-    {"box_legendre", "box_l2", "trilinear_hat"}
-)
-_VALID_STRONG_NORMS: frozenset[str] = frozenset({"spectral", "frobenius"})
-_VALID_SCHWARZ_VARIANTS: frozenset[str] = frozenset({"auto", "as", "ras"})
-_VALID_SHEET_SPLIT_STRS: frozenset[str] = frozenset({"auto", "topology", "normal"})
+_VECTOR_MG_FAMILIES = frozenset({"stokes", "navier_elasticity"})
+_SPD_CYCLE_MODES = frozenset({"bpx", "symmetric_vcycle", "symmetric_wcycle"})
 
 
 def _mg_arr_f64(arr: np.ndarray | None) -> np.ndarray:
-    """Return a C-contiguous ``float64`` array (or dummy buffer when ``None``)."""
-    return _MG_DUMMY_F64 if (arr is None
-        or arr.size == 0) else np.ascontiguousarray(arr, dtype=np.float64)
+    return DUMMY_F64 if (arr is None or arr.size == 0) else as_f64(arr)
 
 
 def _mg_arr_val(arr: np.ndarray | None, is_complex: bool) -> np.ndarray:
-    """Return a C-contiguous ``float64`` or ``complex128`` array (or dummy)."""
-    if not is_complex:
-        return _mg_arr_f64(arr)
-    return np.zeros(1,
-        dtype=np.complex128) if (arr is None
-        or arr.size == 0) else np.ascontiguousarray(arr, dtype=np.complex128)
+    if arr is None or arr.size == 0:
+        return DUMMY_C128 if is_complex else DUMMY_F64
+    return as_rc(arr, is_complex)
 
 
 def _mg_arr_i64(arr: np.ndarray | None) -> np.ndarray:
-    """Return a C-contiguous ``int64`` array (or dummy buffer when ``None``)."""
-    return _MG_DUMMY_I64 if (arr is None
-        or arr.size == 0) else np.ascontiguousarray(arr, dtype=np.int64)
+    return DUMMY_I64 if (arr is None or arr.size == 0) else as_i64(arr)
 
 
 def _mg_arr_i32(arr: np.ndarray | None) -> np.ndarray:
-    """Return a C-contiguous ``int32`` array (or dummy buffer when ``None``)."""
-    return _MG_DUMMY_I32 if (arr is None
-        or arr.size == 0) else np.ascontiguousarray(arr, dtype=np.int32)
+    return DUMMY_I32 if (arr is None or arr.size == 0) else as_i32(arr)
 
 
 @dataclass(frozen=True)
@@ -109,29 +80,28 @@ class MultigridKernelSpec:
     poisson_ratio: float = 0.3
 
     def __post_init__(self) -> None:
-        if self.family not in _VALID_MG_FAMILIES:
+        valid = (
+            "laplace", "yukawa", "helmholtz", "anisotropic_diffusion",
+            "stokes", "navier_elasticity",
+        )
+        if self.family not in valid:
             raise ValueError(f"Unsupported kernel family: {self.family!r}")
         if self.dim not in (2, 3):
             raise ValueError(f"dim must be 2 or 3, got {self.dim!r}")
         if self.family in ("yukawa", "helmholtz") and self.param <= 0.0:
             raise ValueError(f"{self.family} kernel requires param > 0")
         if self.family == "anisotropic_diffusion" and self.aniso_pde is not None:
-            m_inv = self.aniso_pde.metric_inv
-            if m_inv is not None and m_inv.shape != (self.dim, self.dim):
-                raise ValueError(
-                    f"aniso_pde.metric_inv shape {m_inv.shape} != "
-                    f"({self.dim}, {self.dim})"
-                )
+            mi = self.aniso_pde.metric_inv
+            if mi is not None and mi.shape != (self.dim, self.dim):
+                raise ValueError(f"aniso_pde.metric_inv shape {mi.shape} != dim")
         if self.family == "stokes" and self.viscosity <= 0.0:
             raise ValueError(f"viscosity must be > 0, got {self.viscosity!r}")
         if self.family == "navier_elasticity":
             if self.shear_modulus <= 0.0:
-                raise ValueError(
-                    f"shear_modulus must be > 0, got {self.shear_modulus!r}")
+                raise ValueError(f"shear_modulus > 0 req, {self.shear_modulus!r}")
             if not (-1.0 < float(self.poisson_ratio) < 0.5):
                 raise ValueError(
-                    f"poisson_ratio must lie in (-1, 0.5), "
-                    f"got {self.poisson_ratio!r}"
+                    f"poisson_ratio in (-1, 0.5), {self.poisson_ratio!r}"
                 )
 
     @property
@@ -153,31 +123,24 @@ class MultigridKernelSpec:
     def resolved_aniso_pde(self) -> NonClassicalPDESpec:
         """Return the resolved 2D or 3D anisotropic diffusion PDE descriptor."""
         if self.family != "anisotropic_diffusion":
-            raise ValueError(
-                "resolved_aniso_pde is only valid for anisotropic_diffusion")
+            raise ValueError("resolved_aniso_pde requires anisotropic_diffusion")
         if self.aniso_pde is not None:
             return self.aniso_pde
         if self.dim == 2:
             c, s = math.cos(0.45), math.sin(0.45)
             rot = np.array([[c, -s], [s, c]], dtype=np.float64)
-            a_inv = np.ascontiguousarray(rot @ np.diag([1.0, 0.25]) @ rot.T)
-            pref = math.sqrt(float(np.linalg.det(a_inv))) / (2.0 * math.pi)
+            ai = as_f64(rot @ np.diag([1.0, 0.25]) @ rot.T)
+            pf = math.sqrt(float(np.linalg.det(ai))) / (2.0 * math.pi)
 
-            def _eval_2d(diff: np.ndarray) -> np.ndarray:
-                q = np.einsum("...i,ij,...j->...", diff, a_inv, diff)
+            def _ev2(diff: np.ndarray) -> np.ndarray:
+                q = np.einsum("...i,ij,...j->...", diff, ai, diff)
                 nz = q > 1e-28
-                return np.where(nz, -0.5 * pref * np.log(np.where(nz, q, 1.0)), 0.0)
+                return np.where(nz, -0.5 * pf * np.log(np.where(nz, q, 1.0)), 0.0)
 
             return NonClassicalPDESpec(
-                name="anisotropic_diffusion_2d",
-                pde_order=2,
-                n_components=1,
-                is_homogeneous=False,
-                homogeneity_power=0,
-                is_self_adjoint=True,
-                kernel_eval=_eval_2d,
-                metric_inv=a_inv,
-                mac_ratio=4.0 / math.sqrt(2.0),
+                name="anisotropic_diffusion_2d", pde_order=2, n_components=1,
+                is_homogeneous=False, homogeneity_power=0, is_self_adjoint=True,
+                kernel_eval=_ev2, metric_inv=ai, mac_ratio=4.0 / math.sqrt(2.0),
                 is_isotropic=False,
             )
         return make_anisotropic_diffusion_pde()
@@ -222,7 +185,7 @@ class OctreeMultigridConfig:
     list2_mode: List2BuildMode = "skeleton"
 
     def __post_init__(self) -> None:
-        for name, val, lo in (
+        for nm, val, lo in (
             ("poly_degree", self.poly_degree, 0),
             ("max_leaf_nodes", self.max_leaf_nodes, 2),
             ("max_bottom_dofs", self.max_bottom_dofs, 4),
@@ -233,55 +196,52 @@ class OctreeMultigridConfig:
             ("n_cycles", self.n_cycles, 1),
         ):
             if val < lo:
-                raise ValueError(f"{name} must be >= {lo}, got {val!r}")
-        for name, val, allowed in (
+                raise ValueError(f"{nm} must be >= {lo}, got {val!r}")
+        for nm, val, al in (
             ("cycle_type", self.cycle_type, ("V", "W")),
-            ("cycle", self.cycle, _VALID_CYCLE_MODES),
-            ("smoother", self.smoother, _VALID_SMOOTHER_MODES),
-            ("basis", self.basis, _VALID_BASIS_MODES),
-            ("strong_coupling_norm", self.strong_coupling_norm, _VALID_STRONG_NORMS),
-            ("schwarz_variant", self.schwarz_variant, _VALID_SCHWARZ_VARIANTS),
+            ("cycle", self.cycle, (
+                "vcycle", "wcycle", "symmetric_vcycle", "symmetric_wcycle", "bpx",
+            )),
+            ("smoother", self.smoother, (
+                "block_jacobi", "damped_jacobi", "jacobi", "vertex_sheet_block",
+                "overlapping_schwarz", "list1_strong_coupling", "sym_gauss_seidel",
+            )),
+            ("basis", self.basis, ("box_legendre", "box_l2", "trilinear_hat")),
+            ("strong_coupling_norm", self.strong_coupling_norm,
+             ("spectral", "frobenius")),
+            ("schwarz_variant", self.schwarz_variant, ("auto", "as", "ras")),
             ("top_level_mode", self.top_level_mode, ("additive", "multiplicative")),
         ):
-            if val not in allowed:
-                raise ValueError(
-                    f"{name} must be one of {sorted(allowed)}, got {val!r}")
+            if val not in al:
+                raise ValueError(f"{nm} must be in {sorted(al)}, got {val!r}")
         if self.smoother == "jacobi":
             object.__setattr__(self, "smoother", "damped_jacobi")
         if self.basis == "box_l2":
             object.__setattr__(self, "basis", "box_legendre")
         if self.strong_coupling_tol <= 0.0:
             raise ValueError(
-                f"strong_coupling_tol must be > 0, got {self.strong_coupling_tol!r}")
-        if self.energy_orthonormal and self.basis == "trilinear_hat":
-            raise ValueError(
-                "energy_orthonormal=True requires basis='box_legendre'"
+                f"strong_coupling_tol > 0 req, {self.strong_coupling_tol!r}"
             )
+        if self.energy_orthonormal and self.basis == "trilinear_hat":
+            raise ValueError("energy_orthonormal=True requires basis='box_legendre'")
         if (
             self.smoother in ("overlapping_schwarz", "list1_strong_coupling")
-            and self.schwarz_variant == "ras"
-            and self.cycle in _SPD_CYCLE_MODES
+            and self.schwarz_variant == "ras" and self.cycle in _SPD_CYCLE_MODES
         ):
             raise ValueError(
-                f"schwarz_variant='ras' is non-symmetric and unsupported "
-                f"for SPD cycle={self.cycle!r}"
+                f"non-symmetric schwarz_variant='ras' invalid for {self.cycle!r}"
             )
         if not (
             isinstance(self.sheet_split, bool)
-            or (isinstance(self.sheet_split,
-            str) and self.sheet_split in _VALID_SHEET_SPLIT_STRS)
+            or self.sheet_split in ("auto", "topology", "normal")
         ):
-            raise ValueError(
-                "sheet_split must be bool, 'auto', 'topology', or 'normal', "
-                f"got {self.sheet_split!r}"
-            )
+            raise ValueError(f"Invalid sheet_split: {self.sheet_split!r}")
         if not (-1.0 <= float(self.sheet_crease_cos) < 1.0):
             raise ValueError(
-                "sheet_crease_cos must lie in [-1.0, 1.0), "
-                f"got {self.sheet_crease_cos!r}"
+                f"sheet_crease_cos in [-1, 1), {self.sheet_crease_cos!r}"
             )
         if self.skel_tol is not None and float(self.skel_tol) <= 0.0:
-            raise ValueError(f"skel_tol must be > 0 when set, got {self.skel_tol!r}")
+            raise ValueError(f"skel_tol > 0 req when set, got {self.skel_tol!r}")
 
     @property
     def sheet_split_enabled(self) -> bool:
@@ -309,46 +269,39 @@ class OctreeMultigridConfig:
 
 
 def auto_multigrid_config(
-    operator_order: OperatorOrder,
-    *,
-    n_levels_est: int = 3,
-    is_non_normal: bool = False,
-    poly_degree: int = 2,
-    max_leaf_nodes: int = 64,
-    max_bottom_dofs: int = 512,
-    min_coarse_levels: int = 2,
-    use_compiled_c: bool = True,
-    n_threads: int = 0,
+    operator_order: OperatorOrder, *, n_levels_est: int = 3,
+    is_non_normal: bool = False, poly_degree: int = 2, max_leaf_nodes: int = 64,
+    max_bottom_dofs: int = 512, min_coarse_levels: int = 2,
+    use_compiled_c: bool = True, n_threads: int = 0,
 ) -> OctreeMultigridConfig:
     """Return the fixed zero-knob :class:`OctreeMultigridConfig` by order."""
-    order_i = int(operator_order)
-    if order_i not in (-1, 0, 1):
-        raise ValueError(
-            f"operator_order must be -1, 0, or +1, got {operator_order!r}")
-    shared: dict[str, Any] = {
-        "sheet_split": "auto",
-        "poly_degree": poly_degree,
-        "max_leaf_nodes": max_leaf_nodes,
-        "max_bottom_dofs": max_bottom_dofs,
-        "min_coarse_levels": min_coarse_levels,
-        "use_compiled_c": use_compiled_c,
+    oi = int(operator_order)
+    if oi not in (-1, 0, 1):
+        raise ValueError(f"operator_order must be -1, 0, or +1, got {oi!r}")
+    sh: dict[str, Any] = {
+        "sheet_split": "auto", "poly_degree": poly_degree,
+        "max_leaf_nodes": max_leaf_nodes, "max_bottom_dofs": max_bottom_dofs,
+        "min_coarse_levels": min_coarse_levels, "use_compiled_c": use_compiled_c,
         "n_threads": n_threads,
     }
-    if order_i == 0:
-        cyc: CycleMode = "wcycle" if (int(n_levels_est) >= 3
-            or bool(is_non_normal)) else "vcycle"
+    if oi == 0:
+        cyc: CycleMode = (
+            "wcycle" if (int(n_levels_est) >= 3 or bool(is_non_normal)) else "vcycle"
+        )
         return OctreeMultigridConfig(
             basis="box_legendre", smoother="list1_strong_coupling",
-            strong_coupling_tol=0.2, cycle=cyc, **shared,  # type: ignore[arg-type]
+            strong_coupling_tol=0.2, cycle=cyc, **sh,  # type: ignore[arg-type]
         )
-    if order_i == -1:
+    if oi == -1:
         return OctreeMultigridConfig(
             basis="box_legendre", energy_orthonormal=True, smoother="block_jacobi",
-            cycle="symmetric_wcycle", symmetrize_operator=True, **shared,  # type: ignore[arg-type]
+            cycle="symmetric_wcycle", symmetrize_operator=True,
+            **sh,  # type: ignore[arg-type]
         )
     return OctreeMultigridConfig(
         basis="trilinear_hat", smoother="vertex_sheet_block",
-        cycle="symmetric_vcycle", symmetrize_operator=True, **shared,  # type: ignore[arg-type]
+        cycle="symmetric_vcycle", symmetrize_operator=True,
+        **sh,  # type: ignore[arg-type]
     )
 
 
@@ -489,20 +442,17 @@ class OctreeMGResult:
 
 
 def _slender_bottom_box_guard(
-    pts: np.ndarray, cfg: OctreeMultigridConfig, base_max_bot_boxes: int
+    pts: np.ndarray, cfg: OctreeMultigridConfig, base_max_bot_boxes: int,
 ) -> tuple[int, int]:
-    """Adjust ``(max_bot_boxes, eff_max_bottom_dofs)`` for slender 3D bodies."""
-    eff_bot, max_bot = int(cfg.max_bottom_dofs), int(base_max_bot_boxes)
+    eb, mb = int(cfg.max_bottom_dofs), int(base_max_bot_boxes)
     if not cfg.auto_bottom_dof_guard or pts.shape[0] < 32 or pts.shape[1] != 3:
-        return max_bot, eff_bot
-    centered = pts - np.mean(pts, axis=0, keepdims=True)
-    eigvals = np.maximum(
-        sla.eigvalsh((centered.T @ centered) / float(pts.shape[0]),
-        check_finite=False),
-        0.0,
+        return mb, eb
+    c = pts - np.mean(pts, axis=0, keepdims=True)
+    ev = np.maximum(
+        sla.eigvalsh((c.T @ c) / float(pts.shape[0]), check_finite=False), 0.0,
     )
-    ar = math.sqrt(float(eigvals[-1])) / max(math.sqrt(float(eigvals[0])), 1e-12)
+    ar = math.sqrt(float(ev[-1])) / max(math.sqrt(float(ev[0])), 1e-12)
     if ar > 15.0:
-        max_bot = max(max_bot, min(64, max(32, round(ar * 0.5))))
-        eff_bot = max(eff_bot, min(768, max(512, round(ar * 6.0))))
-    return max_bot, eff_bot
+        mb = max(mb, min(64, max(32, round(ar * 0.5))))
+        eb = max(eb, min(768, max(512, round(ar * 6.0))))
+    return mb, eb

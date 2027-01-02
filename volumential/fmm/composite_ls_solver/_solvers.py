@@ -13,6 +13,7 @@ import numpy as np
 from numpy.polynomial.legendre import legvander
 from scipy.special import sph_harm_y, spherical_jn, spherical_yn
 
+from volumential.fmm._bie_common.quadrature import gl_sphere_quadrature
 from volumential.fmm.composite_ls_solver._core import (
     QuadraticCoeff,
     _ang,
@@ -607,13 +608,8 @@ def compare_lshape_naive_vs_composite(
 
 def _sphere_gl_grid(n_theta: int, l_max: int) -> tuple[_Arr, _Arr, _Arr, _Arr]:
     """Return unit-sphere GL-tensor ``(xyz, weights, y_mat, ell_arr)``."""
-    mu, w_mu = _get_gl(n_theta)
-    n_phi = 2 * n_theta
-    tg, pg = np.meshgrid(np.arccos(mu), _ang(n_phi), indexing="ij")
-    th, ph = tg.ravel(), pg.ravel()
-    w_s2 = np.outer(w_mu, np.full(n_phi, 2.0 * np.pi / n_phi)).ravel()
-    st = np.sin(th)
-    xyz = np.stack([st * np.cos(ph), st * np.sin(ph), np.cos(th)], -1)
+    xyz, w_s2 = gl_sphere_quadrature(n_theta)
+    _, th, ph = _cart_to_sph(xyz)
     return xyz, w_s2, *_real_spherical_harmonics_basis(th, ph, l_max)
 
 

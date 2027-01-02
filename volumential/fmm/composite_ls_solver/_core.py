@@ -3,23 +3,31 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss, legvander
-from scipy.sparse.linalg import LinearOperator, gmres
+from numpy.polynomial.legendre import legvander
 from scipy.special import roots_jacobi
+
+from volumential.fmm._bie_common.quadrature import (
+    _composite_gl,
+    cached_leggauss as _get_gl,
+)
+from volumential.fmm._bie_common.solvers import run_right_precond_gmres
+from volumential.fmm.singular_lifting import (
+    laplace_iterated_kernel_2d as _sl_lap2d,
+    laplace_iterated_kernel_3d as _sl_lap3d,
+)
 
 
 type _Arr = np.ndarray
 type _Curve6 = tuple[_Arr, _Arr, _Arr, _Arr, _Arr, _Arr]
 _GAUSS_CACHE: dict[int, tuple[_Arr, _Arr]] = {}
-_GL_CACHE: dict[int, tuple[_Arr, _Arr, _Arr]] = {}
+_GL_INV_CACHE: dict[int, _Arr] = {}
 
 
 def _ang(n: int) -> _Arr:
@@ -52,27 +60,14 @@ class QuadraticCoeff:
 
 def laplace_2d_iterated_kernel(r: _Arr | float, order: int = 1) -> _Arr:
     """Evaluate 2D Laplace fundamental/iterated kernel ``H^(m)(r)``."""
-    if order < 0:
-        raise ValueError(f"order must be non-negative, got {order}")
-    ra, rs = np.asarray(r, dtype=np.float64), np.maximum(r, 1e-300)
-    if order == 0:
-        return (-0.5 / np.pi) * np.log(rs)
-    hm = sum(1.0 / j for j in range(1, order + 1))
-    den = 2.0 * np.pi * (4**order) * (math.factorial(order) ** 2)
-    return np.where(
-        ra == 0.0, 0.0, (-1.0 / den) * (rs ** (2 * order)) * (np.log(rs) - hm)
-    )
+    return -_sl_lap2d(np.maximum(r, 1e-300) if order == 0 else r, order)
 
 
 def laplace_3d_iterated_kernel(r: _Arr | float, order: int = 1) -> _Arr:
     """Evaluate 3D Laplace fundamental/iterated kernel ``H^(m)(r)``."""
-    if order < 0:
-        raise ValueError(f"order must be non-negative, got {order}")
-    ra = np.asarray(r, dtype=np.float64)
-    if order == 0:
-        return 1.0 / (4.0 * np.pi * np.maximum(ra, 1e-300))
-    den = 4.0 * np.pi * math.factorial(2 * order)
-    return ((-1.0 if order % 2 == 1 else 1.0) / den) * (ra ** (2 * order - 1))
+    ra = np.maximum(r, 1e-300) if order == 0 else r
+    sgn = 1.0 if order % 2 == 1 else -1.0
+    return sgn * _sl_lap3d(ra, order)
 
 
 def helmholtz_3d_iterated_kernel(
@@ -122,25 +117,10 @@ def verify_iterated_kernel_identities(wavenumber: float = 2.0) -> dict[str, Any]
 
 def _get_gl_full(n: int) -> tuple[_Arr, _Arr, _Arr]:
     """Return cached ``(xi, wi, leg_inv)`` on ``n`` Gauss-Legendre nodes."""
-    if n not in _GL_CACHE:
-        xi, wi = leggauss(n)
-        _GL_CACHE[n] = (xi, wi, np.linalg.inv(legvander(xi, n - 1)))
-    return _GL_CACHE[n]
-
-
-def _get_gl(n: int) -> tuple[_Arr, _Arr]:
-    """Return cached Gauss-Legendre nodes and weights on ``[-1, 1]``."""
-    return _get_gl_full(n)[:2]
-
-
-def _composite_gl(edges: _Arr, n_gl: int) -> tuple[_Arr, _Arr]:
-    """Return composite Gauss-Legendre nodes and weights over 1D panel edges."""
-    xi, wi = _get_gl(n_gl)
-    ps = list(itertools.pairwise(edges))
-    return (
-        np.concatenate([0.5 * (a + b) + 0.5 * (b - a) * xi for a, b in ps]),
-        np.concatenate([0.5 * (b - a) * wi for a, b in ps]),
-    )
+    xi, wi = _get_gl(n)
+    if n not in _GL_INV_CACHE:
+        _GL_INV_CACHE[n] = np.linalg.inv(legvander(xi, n - 1))
+    return xi, wi, _GL_INV_CACHE[n]
 
 
 def _eval_box_potential(
@@ -228,20 +208,13 @@ def _run_gmres(
     maxiter: int, label: str,
 ) -> tuple[_Arr, int, float, float]:
     """Solve ``A x = b`` via restarted GMRES and return solution and metrics."""
-    n, iters = len(rhs_vec), 0
-    op = cast(Any, LinearOperator)(shape=(n, n), matvec=matvec, dtype=rhs_vec.dtype)
-    def _cb(_rk: Any) -> None:
-        nonlocal iters
-        iters += 1
-    t0 = time.perf_counter()
-    sol, info = gmres(
-        op, rhs_vec, rtol=rtol, atol=0.0, restart=min(60, maxiter),
-        maxiter=maxiter, callback=_cb, callback_type="pr_norm",
+    info, ms, hist, sol, _, _, _ = run_right_precond_gmres(
+        len(rhs_vec), bool(np.iscomplexobj(rhs_vec)), matvec, rhs_vec,
+        tol=rtol, restart=min(60, maxiter), maxiter=maxiter,
     )
-    ms = (time.perf_counter() - t0) * 1e3
     if info < 0:
         raise RuntimeError(f"{label} GMRES breakdown with info={info}")
-    return sol, iters, _rel_err(matvec(sol) - rhs_vec, rhs_vec), ms
+    return sol, len(hist), _rel_err(matvec(sol) - rhs_vec, rhs_vec), ms
 
 
 def collar_cutoff_chi(u: _Arr | float) -> _Arr:

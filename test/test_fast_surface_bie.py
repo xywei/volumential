@@ -328,3 +328,32 @@ def test_validation_guards() -> None:
         CompiledHybridNearField.from_operator(op_stok)
     with pytest.raises(ValueError, match="scalar kernels"):
         TwoLevelCoarseBIEPreconditioner(op_dl=op_stok, q_coarse=3)
+
+
+def test_constant_dl_identity_diagnostic(
+    ellipsoid_ops: tuple[
+        IntrinsicPatchSurface, dict[tuple[str, str], CompressedBBQOperator]
+    ],
+) -> None:
+    """Verify constant-1 double-layer identity diagnostic catches row drift."""
+    from volumential.fmm._bie_common.solvers import check_dl_constant_identity
+
+    _, ops = ellipsoid_ops
+    bie_op = CompiledSurfaceBIEOperator(
+        alpha=-0.5, op_dl=ops[("laplace", "double")], beta=1.0, n_threads=2
+    )
+    # Coarse m=1, q=6 triaxial ellipsoid satisfies D[1] == -0.5 within 1e-3,
+    # while a tighter 1e-4 threshold catches its ~5.8e-4 near-row drift.
+    diag = bie_op.check_constant_dl_identity(tol=1e-3)
+    assert diag["passed"] is True
+    assert float(diag["max_err"]) < 1e-3
+    assert float(diag["rel_l2_err"]) < 5e-4
+    strict = bie_op.check_constant_dl_identity(tol=1e-4)
+    assert strict["passed"] is False
+
+    # Perturbed operator with 2e-3 drift must be flagged even at tol=1e-3
+    bad = check_dl_constant_identity(
+        lambda v: -0.5 * v + 2e-3, bie_op.surface.n_nodes, tol=1e-3
+    )
+    assert bad["passed"] is False
+    assert float(bad["max_err"]) >= 1.5e-3

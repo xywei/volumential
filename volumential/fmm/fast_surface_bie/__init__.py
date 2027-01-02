@@ -1,32 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Loopty-compiled near-field evaluators and two-level BIE preconditioner.
-
-Accelerates smooth 3D surface boundary integral equations built on
-:mod:`volumential.fmm.compressed_bbq` with two complementary components:
-
-1. **Loopty Native-C Batched Near-Field Evaluators**:
-   Compiles symbolic, precision-generic Loopty ``@kernel`` definitions
-   (``volumential.fmm._surface_bie_kernels``) with automatic pure-NumPy
-   fallback for both:
-
-   - :class:`CompiledDenseNearField` — contiguous target-grouped CSR dense
-     ``(n_b, n_b)`` near-field blocks (matching uncompressed Polar-Duffy near
-     storage and work), and
-   - :class:`CompiledHybridNearField` — target-grouped CSR direct
-     :math:`G_{\\mathrm{full}}` hybrid blocks combining dense blocks (self
-     patches and high-rank edge pairs above break-even) with low-rank Row-ID
-     or :math:`U (V x)` blocks (vertex-sharing and near non-touching pairs).
-
-2. **Two-Level Spectral Coarse-Grid Surface BIE Preconditioner**:
-   :class:`TwoLevelCoarseBIEPreconditioner` restricts fine patch densities
-   (:math:`q = 10\\text{--}12`) to coarse Legendre modes
-   (:math:`q_{\\mathrm{coarse}} = 4\\text{--}5`) via exact separable 1D
-   :math:`L^2`-orthogonal spectral restriction, assembles the coarse BIE
-   operator by exact Galerkin projection of the fine near-field blocks plus
-   compiled coarse far-field evaluation, factors the small coarse matrix via
-   dense LU, and applies right preconditioning with optional block-diagonal
-   self-patch high-frequency smoothing.
-"""
+"""Loopty-compiled near-field evaluators and two-level BIE preconditioner."""
 
 from __future__ import annotations
 
@@ -91,34 +64,20 @@ from volumential.fmm.fast_surface_bie.preconditioner import (
 
 
 __all__ = [
-    "CompiledDenseNearField",
-    "CompiledFarFieldDirect",
-    "CompiledHybridNearField",
-    "CompiledNearFieldBenchmark",
-    "CompiledNearFieldStats",
-    "CompiledSurfaceBIEOperator",
-    "LowRankFormat",
-    "NearBackendMode",
-    "PreconditionedGMRESBenchmark",
-    "SurfaceBIEGMRESResult",
-    "TwoLevelCoarseBIEPreconditioner",
-    "TwoLevelPreconditionerStats",
-    "benchmark_compiled_near_field",
-    "benchmark_two_level_gmres",
-    "build_spectral_grid_transfer_1d",
-    "compiled_backend_available",
-    "compiled_backend_info",
-    "make_smooth_torus_patch_surface",
-    "prolongate_patch_field",
-    "restrict_patch_field",
-    "solve_surface_bie_gmres",
+    "CompiledDenseNearField", "CompiledFarFieldDirect", "CompiledHybridNearField",
+    "CompiledNearFieldBenchmark", "CompiledNearFieldStats",
+    "CompiledSurfaceBIEOperator", "LowRankFormat", "NearBackendMode",
+    "PreconditionedGMRESBenchmark", "SurfaceBIEGMRESResult",
+    "TwoLevelCoarseBIEPreconditioner", "TwoLevelPreconditionerStats",
+    "benchmark_compiled_near_field", "benchmark_two_level_gmres",
+    "build_spectral_grid_transfer_1d", "compiled_backend_available",
+    "compiled_backend_info", "make_smooth_torus_patch_surface",
+    "prolongate_patch_field", "restrict_patch_field", "solve_surface_bie_gmres",
 ]
 
-for _export_name in __all__:
-    _export_obj = globals().get(_export_name)
-    if _export_obj is not None and getattr(_export_obj, "__module__", "").startswith(
-        f"{__name__}."
-    ):
+for _n in __all__:
+    _o = globals().get(_n)
+    if _o is not None and getattr(_o, "__module__", "").startswith(f"{__name__}."):
         with contextlib.suppress(AttributeError, TypeError):
-            _export_obj.__module__ = __name__
-del _export_name, _export_obj
+            _o.__module__ = __name__
+del _n, _o

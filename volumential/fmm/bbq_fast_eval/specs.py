@@ -14,51 +14,22 @@ from volumential.kernels.registry import KernelSpec, resolve_kernel
 
 
 FastKernelFamily = str
-
 HybridCompressionMode = Literal["ball_p2l_l2p", "adaptive_svd", "dense"]
-
 FarFieldMode = Literal["fmm", "direct"]
-
 FastBBQMode = Literal["ball_local", "target_specific", "hybrid_precompute", "auto"]
-
 BallCenterMode = Literal["off_surface", "patch_center"]
-
 ReduciblePDEKind = str
-
 PairClassKind = Literal[
     "self", "edge_sharing", "vertex_sharing", "near_non_touching"
 ]
 
-_KERNEL_LAPLACE = 0
-_KERNEL_YUKAWA = 1
-_KERNEL_HELMHOLTZ = 2
-
-_FAMILY_TO_CODE: dict[str, int] = {
-    "laplace": _KERNEL_LAPLACE,
-    "yukawa": _KERNEL_YUKAWA,
-    "helmholtz": _KERNEL_HELMHOLTZ,
-}
+_KERNEL_LAPLACE, _KERNEL_YUKAWA, _KERNEL_HELMHOLTZ = 0, 1, 2
+_FAMILY_TO_CODE = {"laplace": 0, "yukawa": 1, "helmholtz": 2}
 
 
 @dataclass(frozen=True)
 class FastBBQOperatorSpec:
-    """Unified 3D scalar BIE operator specification ``alpha*I + beta*D + gamma*S``.
-
-    Parameters
-    ----------
-    family:
-        PDE kernel family: ``"laplace"``, ``"yukawa"``, or ``"helmholtz"``.
-    param:
-        Screening parameter ``kappa > 0`` for Yukawa, wavenumber ``k > 0``
-        for Helmholtz, or ``0.0`` for Laplace.
-    alpha:
-        Identity coefficient (e.g., ``-0.5`` for interior Dirichlet DLP,
-        ``0.5`` for exterior CFIE, or ``0.0`` for pure layer potentials).
-    beta_dl:
-        Double-layer potential coefficient.
-    gamma_sl:
-        Single-layer potential coefficient (e.g., ``-1j * k`` for CFIE).
-    """
+    """Unified 3D scalar BIE spec ``alpha*I + beta*D + gamma*S``."""
 
     family: FastKernelFamily = "laplace"
     param: float = 0.0
@@ -77,11 +48,9 @@ class FastBBQOperatorSpec:
     @property
     def is_complex(self) -> bool:
         """Whether the operator produces complex-valued outputs."""
+        cs = (self.alpha, self.beta_dl, self.gamma_sl)
         return bool(
-            self.family == "helmholtz"
-            or complex(self.alpha).imag != 0.0
-            or complex(self.beta_dl).imag != 0.0
-            or complex(self.gamma_sl).imag != 0.0
+            self.family == "helmholtz" or any(complex(c).imag != 0 for c in cs)
         )
 
     @property
@@ -98,6 +67,14 @@ class FastBBQOperatorSpec:
     def kernel_code(self) -> int:
         """Integer kernel identifier passed to compiled Loopty/AOT routines."""
         return _FAMILY_TO_CODE[self.family]
+
+    def layer_tuple(self, is_c: bool) -> tuple[int, float, Any, Any]:
+        """Return ``(kernel_code, param, beta_dl, gamma_sl)`` for AOT calls."""
+        bc, gc = complex(self.beta_dl), complex(self.gamma_sl)
+        return (
+            self.kernel_code, float(self.param),
+            bc if is_c else float(bc.real), gc if is_c else float(gc.real),
+        )
 
     def canonical_spec(self) -> KernelSpec:
         """Return canonical :class:`~volumential.kernels.registry.KernelSpec`."""
@@ -173,36 +150,27 @@ class FastBBQGMRESResult:
 
 
 def default_bbq_memory_budget_bytes() -> int:
-    """Return the default RAM budget in bytes for precomputed BBQ tables.
-
-    Honors ``VOLUMENTIAL_BBQ_MAX_MEMORY_MB`` when set; otherwise caps stored
-    near-field tables at ``min(2 GiB, 25% of host RAM)`` with a 256 MiB floor.
-    """
-    env_mb = os.environ.get("VOLUMENTIAL_BBQ_MAX_MEMORY_MB")
-    if env_mb is not None and env_mb.strip():
-        mb = float(env_mb.strip())
+    """Return the default RAM budget in bytes for precomputed BBQ tables."""
+    env = os.environ.get("VOLUMENTIAL_BBQ_MAX_MEMORY_MB", "").strip()
+    if env:
+        mb = float(env)
         return 0 if mb <= 0.0 else int(mb * 1024.0 * 1024.0)
-    default_cap = 2 * 1024 * 1024 * 1024
-    floor_cap = 256 * 1024 * 1024
+    cap, flr = 2 << 30, 256 << 20
     try:
-        pages = int(os.sysconf("SC_PHYS_PAGES"))
-        page_sz = int(os.sysconf("SC_PAGE_SIZE"))
-        if pages > 0 and page_sz > 0:
-            return max(floor_cap, min(default_cap, (pages * page_sz) // 4))
+        tot = int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+        if tot > 0:
+            return max(flr, min(cap, tot // 4))
     except (AttributeError, OSError, ValueError):
         pass
-    return default_cap
+    return cap
 
 
 def _estimate_hybrid_near_bytes(
-    surface: IntrinsicPatchSurface,
-    spec: FastBBQOperatorSpec,
-    *,
+    surface: IntrinsicPatchSurface, spec: FastBBQOperatorSpec, *,
     compression: HybridCompressionMode = "adaptive_svd",
 ) -> int:
     """Fast upper-bound estimate of stored near-field table bytes."""
     n_p, n_b = int(surface.n_panels), int(surface.n_b)
-    blk_bytes = (2 if spec.is_complex else 1) * n_b * n_b * 8
-    est_near = min(max(n_p - 1, 0), 64)
-    ratio = {"dense": 1.0, "ball_p2l_l2p": 0.65}.get(compression, 0.45)
-    return int(n_p * blk_bytes + n_p * est_near * blk_bytes * ratio)
+    blk = (2 if spec.is_complex else 1) * n_b * n_b * 8
+    rat = {"dense": 1.0, "ball_p2l_l2p": 0.65}.get(compression, 0.45)
+    return int(n_p * blk + n_p * min(max(n_p - 1, 0), 64) * blk * rat)
