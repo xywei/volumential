@@ -384,6 +384,10 @@ class NearFieldInteractionTable(_SymmetryMixin, _DuffyBuildMixin):
             ),
         }
 
+    def reconstruct_full_table_from_symmetry(self, canonical_data=None):
+        """Reconstruct full table data from orbit-canonical representatives."""
+        return super().reconstruct_full_table_from_symmetry(canonical_data)
+
     def _get_orbit_structure(self) -> OrbitStructure | None:
         """Return cached :class:`OrbitStructure` for this table, if supported."""
         return self._cached_orbit(

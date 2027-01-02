@@ -390,7 +390,8 @@ class TwoLevelPreconditioner:
 
     Implements the adaptive FGMRES preconditioner protocol (``apply_step``,
     ``inner_matvecs``) as well as plain ``__call__`` so it plugs into both
-    :func:`~volumential.solvers.fgmres` and :func:`~volumential.solvers.gmres`.
+    :func:`~volumential.solvers.mixed_precision.fgmres` and
+    :func:`~volumential.solvers.krylov.gmres`.
     """
 
     def __init__(
@@ -677,7 +678,8 @@ def two_level_lippmann_schwinger_solve(
     Pairs a fine-grid operator callback (*fine_matvec*) with either a
     coarse-grid / low-order operator callback (*coarse_matvec*), a custom
     coarse solver callback (*coarse_solve*), or a pre-built *preconditioner*.
-    Uses right-preconditioned :func:`~volumential.solvers.fgmres` by default so
+    Uses right-preconditioned
+    :func:`~volumential.solvers.mixed_precision.fgmres` by default so
     inexact or adaptive-tolerance coarse solves remain mathematically exact on
     the outer Krylov residual.
 
