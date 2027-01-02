@@ -515,3 +515,114 @@ def test_list_engines_and_format_table() -> None:
     assert "| Engine | Status |" in table_md
     for name in ENGINE_REGISTRY:
         assert f"`{name}`" in table_md
+
+
+def test_base_list1_fold_validation_and_plan_accessor() -> None:
+    """_base validates list1_fold, suppresses bogus warnings, and exposes plans."""
+    import warnings
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from volumential._runtime.native_c_backend import native_c_available
+    from volumential.fmm._base import (
+        ProjectedNearFieldTableWarning,
+        _FPNDWranglerBase,
+    )
+    from volumential.fmm.list1_fold import List1FoldUnsupportedError
+    from volumential.fmm.pde_conforming.config import PDEConformingConfig
+
+    class _DummyEngine:
+        def __init__(self, wrangler: object, cfg: object) -> None:
+            self.wrangler, self.config = wrangler, cfg
+            self._target_states = [
+                SimpleNamespace(orbit_plan=SimpleNamespace(_list1_fold="orbit_plan"))
+            ]
+
+        @staticmethod
+        def check_compatibility(_wrangler: object) -> tuple[bool, str | None]:
+            return True, None
+
+        def ensure_ready(self) -> bool:
+            return True
+
+    class _DummyWrangler(_FPNDWranglerBase):
+        def __init__(
+            self, *, dim: int = 3, q: int = 4, pde_conforming: object = "auto",
+            was_auto: bool | None = None, list1_extra_kwargs: dict | None = None,
+            potential_kind: int = 1,
+        ) -> None:
+            self.tree = SimpleNamespace(dimensions=dim)
+            self.quad_order = q
+            self.potential_kind = potential_kind
+            self.near_field_table = {"k": [object()]}
+            self._init_nearfield_caches(list1_extra_kwargs)
+            self._init_pde_conforming(
+                pde_conforming, _DummyEngine,
+                backend_label="Dummy", was_auto=was_auto,
+            )
+
+    for bad in (
+        {"fold": True}, {"list1_folded": True},
+        {"list1_fold": "yes"}, {"list1_fold": 1},
+    ):
+        with pytest.raises(ValueError, match="fold"):
+            _DummyWrangler(list1_extra_kwargs=bad)
+
+    bad_fold_cases: tuple[dict[str, object], ...] = (
+        {
+            "dim": 2, "pde_conforming": False,
+            "list1_extra_kwargs": {"list1_fold": True},
+        },
+        {
+            "pde_conforming": False,
+            "list1_extra_kwargs": {"list1_fold": True, "list1_backend": "loopy"},
+        },
+        {
+            "pde_conforming": False,
+            "list1_extra_kwargs": {"list1_fold": True, "list1_transform": "gpu"},
+        },
+        {
+            "pde_conforming": False,
+            "potential_kind": 2,
+            "list1_extra_kwargs": {"list1_fold": True},
+        },
+    )
+    for kw in bad_fold_cases:
+        with pytest.raises(List1FoldUnsupportedError):
+            _DummyWrangler(**kw)  # type: ignore[arg-type]
+
+    if native_c_available():
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            w_fold = _DummyWrangler(
+                pde_conforming=PDEConformingConfig(), was_auto=True,
+                list1_extra_kwargs={"list1_fold": True},
+            )
+        assert w_fold._pde_conforming_engine is None
+        proj = [
+            w for w in rec if issubclass(w.category, ProjectedNearFieldTableWarning)
+        ]
+        assert not proj
+        w_fold._list1_canon_executors = {("list1_graded_fold", "k"): "dense_plan"}
+        assert w_fold.list1_fold_plan == "dense_plan"
+        assert w_fold.list1_fold_plans == ("dense_plan",)
+
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        w_loopy = _DummyWrangler(
+            pde_conforming=PDEConformingConfig(), was_auto=True,
+            list1_extra_kwargs={"list1_backend": "loopy"},
+        )
+    assert w_loopy._pde_conforming_engine is None
+    proj = [w for w in rec if issubclass(w.category, ProjectedNearFieldTableWarning)]
+    assert not proj
+    assert w_loopy.list1_fold_plan is None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProjectedNearFieldTableWarning)
+        w_pde = _DummyWrangler(pde_conforming="auto")
+    assert w_pde.list1_fold_plan == "orbit_plan"
+    a = np.array([1, 2, 3], dtype=np.int32)
+    assert w_pde._pde_matches_traversal((a, a.copy()))
+    assert not w_pde._pde_matches_traversal((a, np.array([1, 2, 4], dtype=np.int32)))

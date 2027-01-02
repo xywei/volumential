@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""The :mod:`pyfmmlib`-based ``fpnd`` expansion wrangler and batched stages.
-
-Uses :mod:`boxtree.pyfmmlib_integration` for the far field (2D/3D Laplace and
-Helmholtz) with optional batched P2M (``*formmp_imany``), GEMM L2P, List 4
-upsampling, and PDE-conforming leaf acceleration.
-"""
+"""The :mod:`pyfmmlib`-based ``fpnd`` expansion wrangler and batched stages."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyopencl as cl
@@ -39,589 +34,374 @@ from volumential.fmm.driver import (
 )
 from volumential.tables.list1 import apply_list1_tables
 
+
 logger = logging.getLogger(__name__)
 
 
-# {{{ Batched P2M and GEMM L2P mixin
-
-
 class FMMLibBatchedStagesMixin:
-    """Batched P2M and GEMM-based L2P mixed into :class:`FPNDFMMLibExpansionWrangler`."""
+    """Batched P2M and GEMM-based L2P mixed into the FMMLib wrangler."""
 
     _L2P_OFFSET_RTOL = 1e-12
+    if TYPE_CHECKING:
+        def __getattr__(self, name: str) -> Any: ...
 
-    def _get_batched_formmp_routine(self):
-        """Return ``{l,h}{2,3}dformmp_imany`` from :mod:`pyfmmlib`, or ``None``."""
-        if self.use_dipoles or self.dim not in (2, 3):
-            return None
-        eqn_letter = self.tree_indep.eqn_letter
-        if eqn_letter not in ("l", "h"):
+    def _get_batched_formmp_routine(self) -> Any:
+        if (
+            self.use_dipoles or self.dim not in (2, 3)
+            or self.tree_indep.eqn_letter not in ("l", "h")
+        ):
             return None
         import pyfmmlib
 
-        return getattr(pyfmmlib, f"{eqn_letter}{self.dim}dformmp_imany", None)
+        return getattr(
+            pyfmmlib, f"{self.tree_indep.eqn_letter}{self.dim}dformmp_imany", None
+        )
 
     def _form_multipoles_batched(
-        self,
-        formmp_imany,
-        level_start_source_box_nrs,
-        source_boxes,
-        src_weights,
-    ):
-        """Evaluate P2M with one batched Fortran call per active level."""
+        self, formmp_imany: Any, level_starts: Any, source_boxes: Any,
+        src_weights: Any,
+    ) -> Any:
         (src_weights,) = src_weights
-        tree = self.tree
-        mpoles = self.multipole_expansion_zeros()
-        charge = np.ascontiguousarray(src_weights, dtype=np.complex128)
-        all_sources = self._get_single_sources_array()
-        all_centers = self._get_single_box_centers_array()
-
+        tree, mpoles = self.tree, self.multipole_expansion_zeros()
+        charge = np.ascontiguousarray(src_weights, np.complex128)
+        all_src = self._get_single_sources_array()
+        all_ctr = self._get_single_box_centers_array()
         for lev in range(tree.nlevels):
-            start, stop = level_start_source_box_nrs[lev : lev + 2]
-            if start == stop:
+            lo, hi = level_starts[lev : lev + 2]
+            boxes = np.asarray(source_boxes[lo:hi]) if lo != hi else np.empty(0, int)
+            counts = tree.box_source_counts_nonchild[boxes] if len(boxes) else boxes
+            boxes, counts = boxes[counts > 0], counts[counts > 0]
+            if not len(boxes):
                 continue
-            boxes = np.asarray(source_boxes[start:stop])
-            counts = tree.box_source_counts_nonchild[boxes]
-            nonempty = counts > 0
-            boxes = boxes[nonempty]
-            counts = counts[nonempty]
-            nboxes = len(boxes)
-            if nboxes == 0:
-                continue
-
-            level_start_ibox, mpoles_view = self.multipole_expansions_view(
-                mpoles, lev
-            )
-            rscale = self.level_to_rscale(lev)
-            nterms = self.level_orders[lev]
-
-            seg_starts = np.arange(nboxes + 1, dtype=np.int32)
-            box_offsets = np.asarray(
-                tree.box_source_starts[boxes], dtype=np.int32
-            )
-            count_offsets = np.arange(nboxes, dtype=np.int32)
-            center_offsets = np.asarray(boxes, dtype=np.int32)
-
+            lev_st, mp_v = self.multipole_expansions_view(mpoles, lev)
+            seg = np.arange(len(boxes) + 1, dtype=np.int32)
+            offs = np.asarray(tree.box_source_starts[boxes], np.int32)
             ier, expn = formmp_imany(
-                **self.kernel_kwargs,
-                rscale=rscale,
-                sources=all_sources,
-                sources_offsets=box_offsets,
-                sources_starts=seg_starts,
-                charge=charge,
-                charge_offsets=box_offsets,
-                charge_starts=seg_starts,
-                nsources=np.asarray(counts, dtype=np.int32),
-                nsources_offsets=count_offsets,
-                nsources_starts=seg_starts,
-                centers=all_centers,
-                centers_offsets=center_offsets,
-                nterms=nterms,
+                **self.kernel_kwargs, rscale=self.level_to_rscale(lev),
+                sources=all_src, sources_offsets=offs, sources_starts=seg,
+                charge=charge, charge_offsets=offs, charge_starts=seg,
+                nsources=np.asarray(counts, np.int32),
+                nsources_offsets=np.arange(len(boxes), dtype=np.int32),
+                nsources_starts=seg, centers=all_ctr,
+                centers_offsets=np.asarray(boxes, np.int32),
+                nterms=self.level_orders[lev],
             )
             if (np.asarray(ier) != 0).any():
-                raise RuntimeError(
-                    f"formmp_imany failed with nonzero ier "
-                    f"on level {lev} ({nboxes} boxes)"
-                )
-            mpoles_view[boxes - level_start_ibox] = expn.T
-
+                raise RuntimeError(f"formmp_imany failed on level {lev}")
+            mp_v[boxes - lev_st] = expn.T
         return mpoles
 
     def _gemm_l2p_supported(self) -> bool:
-        """Return whether GEMM-based L2P applies to this wrangler."""
         return (
-            not self.tree_indep.ifgrad
-            and self.dim in (2, 3)
+            not self.tree_indep.ifgrad and self.dim in (2, 3)
             and self.tree_indep.eqn_letter in ("l", "h")
         )
 
-    def _l2p_reference_offsets(self, lev, target_boxes_of_level):
-        """Return ``(ref_ibox, ref_offsets)`` for the first nonempty box on *lev*."""
-        for tgt_ibox in target_boxes_of_level:
-            pslice = self._get_target_slice(tgt_ibox)
-            if pslice.stop - pslice.start == 0:
-                continue
-            offsets = (
-                self._get_targets(pslice)
-                - self.tree.box_centers[:, tgt_ibox].reshape(-1, 1)
-            )
-            return tgt_ibox, offsets
+    def _l2p_reference_offsets(
+        self, lev: int, target_boxes: Any
+    ) -> tuple[Any, Any]:
+        _ = lev
+        for ibox in target_boxes:
+            ps = self._get_target_slice(ibox)
+            if ps.stop - ps.start:
+                ctr = self.tree.box_centers[:, ibox].reshape(-1, 1)
+                return ibox, self._get_targets(ps) - ctr
         return None, None
 
-    def _l2p_level_layout_ok(self, lev, boxes, counts, ref_offsets):
-        """Verify every target box on *lev* shares *ref_offsets* relative to its center."""
+    def _l2p_level_layout_ok(
+        self, lev: int, boxes: Any, counts: Any, ref_offsets: np.ndarray
+    ) -> bool:
         nref = ref_offsets.shape[1]
         if not (counts == nref).all():
             return False
         boxes = np.ascontiguousarray(boxes)
         cache = getattr(self, "_l2p_layout_cache", None)
-        cache_key = None
-        if cache is not None:
-            cache_key = (
-                int(lev),
-                boxes.shape,
-                boxes.dtype.str,
-                hashlib.sha1(boxes.tobytes()).hexdigest(),
-                int(nref),
-            )
-            cached = cache.get(cache_key)
-            if cached is not None:
-                return cached
-        box_size = self.tree.root_extent * 2.0 ** (-lev)
-        tol = self._L2P_OFFSET_RTOL * box_size
-        starts = np.asarray(self.box_target_starts())[boxes]
-        index = starts[:, np.newaxis] + np.arange(nref)[np.newaxis, :]
-        targets = self._get_targets(slice(None))
-        offsets = (
-            targets[:, index]
-            - self.tree.box_centers[:, boxes][:, :, np.newaxis]
+        key = (
+            (int(lev), boxes.shape, boxes.dtype.str,
+             hashlib.sha1(boxes.tobytes()).hexdigest(), int(nref))
+            if cache is not None else None
         )
-        ok = bool(
-            np.abs(offsets - ref_offsets[:, np.newaxis, :]).max() < tol
+        if cache is not None and key in cache:
+            return cache[key]
+        tol = self._L2P_OFFSET_RTOL * self.tree.root_extent * 2.0 ** (-lev)
+        idx = np.asarray(self.box_target_starts())[boxes][:, None] + np.arange(nref)
+        offs = (
+            self._get_targets(slice(None))[:, idx]
+            - self.tree.box_centers[:, boxes][:, :, None]
         )
-        if cache is not None and cache_key is not None:
-            cache[cache_key] = ok
+        ok = bool(np.abs(offs - ref_offsets[:, None, :]).max() < tol)
+        if cache is not None and key is not None:
+            cache[key] = ok
         return ok
 
     @memoize_method
-    def _l2p_matrix(self, lev, ref_ibox):
-        """Build dense L2P evaluation matrix ``(ntargets_per_box, ncoefs)`` for *lev*."""
-        pslice = self._get_target_slice(ref_ibox)
-        ref_offsets = (
-            self._get_targets(pslice)
-            - self.tree.box_centers[:, ref_ibox].reshape(-1, 1)
+    def _l2p_matrix(self, lev: int, ref_ibox: int) -> np.ndarray:
+        ps = self._get_target_slice(ref_ibox)
+        ref_offs = (
+            self._get_targets(ps) - self.tree.box_centers[:, ref_ibox].reshape(-1, 1)
         )
         taeval = self.tree_indep.get_expn_eval_routine("ta")
         rscale = self.level_to_rscale(lev)
-        expn_shape = self.expansion_shape(self.level_orders[lev])
-        ncoefs = int(np.prod(expn_shape))
-        ntargets = ref_offsets.shape[1]
-        center = np.zeros(self.dim)
-
-        mat = np.zeros((ntargets, ncoefs), dtype=np.complex128)
-        unit = np.zeros(expn_shape, dtype=np.complex128)
+        eshape = self.expansion_shape(self.level_orders[lev])
+        ncoefs, center = int(np.prod(eshape)), np.zeros(self.dim)
+        mat = np.zeros((ref_offs.shape[1], ncoefs), np.complex128)
+        unit = np.zeros(eshape, np.complex128)
         for j in range(ncoefs):
             unit.flat[j] = 1
-            pot, _grad = taeval(
-                rscale=rscale,
-                center=center,
-                expn=unit.T,
-                ztarg=ref_offsets,
+            mat[:, j], _ = taeval(
+                rscale=rscale, center=center, expn=unit.T, ztarg=ref_offs,
                 **self.kernel_kwargs,
             )
-            mat[:, j] = pot
             unit.flat[j] = 0
         return mat
 
     def _eval_locals_level_reference(
-        self, lev, boxes, local_exps_view, level_start_ibox, output
-    ):
-        """Per-box scalar L2P reference loop for one level."""
-        taeval = self.tree_indep.get_expn_eval_routine("ta")
-        rscale = self.level_to_rscale(lev)
-        for tgt_ibox in boxes:
-            tgt_pslice = self._get_target_slice(tgt_ibox)
-            if tgt_pslice.stop - tgt_pslice.start == 0:
-                continue
-            tmp_pot, _tmp_grad = taeval(
-                rscale=rscale,
-                center=self.tree.box_centers[:, tgt_ibox],
-                expn=local_exps_view[tgt_ibox - level_start_ibox].T,
-                ztarg=self._get_targets(tgt_pslice),
-                **self.kernel_kwargs,
-            )
-            output[tgt_pslice] += tmp_pot
+        self, lev: int, boxes: Any, local_v: Any, lev_st: int, output: Any
+    ) -> None:
+        taeval, rscale = (
+            self.tree_indep.get_expn_eval_routine("ta"), self.level_to_rscale(lev)
+        )
+        for ibox in boxes:
+            ps = self._get_target_slice(ibox)
+            if ps.stop - ps.start:
+                pot, _ = taeval(
+                    rscale=rscale, center=self.tree.box_centers[:, ibox],
+                    expn=local_v[ibox - lev_st].T, ztarg=self._get_targets(ps),
+                    **self.kernel_kwargs,
+                )
+                output[ps] += pot
 
     def _eval_locals_gemm(
-        self, level_start_target_box_nrs, target_boxes, local_exps
-    ):
-        """GEMM-accelerated per-level L2P with automatic fallback for non-uniform boxes."""
+        self, level_starts: Any, target_boxes: Any, local_exps: Any
+    ) -> Any:
         if not hasattr(self, "_l2p_layout_cache"):
             self._l2p_layout_cache = {}
-        output = FMMLibExpansionWrangler.output_zeros(self)
+        output = FMMLibExpansionWrangler.output_zeros(self)  # type: ignore[arg-type]
         for lev in range(self.tree.nlevels):
-            start, stop = level_start_target_box_nrs[lev : lev + 2]
-            if start == stop:
+            lo, hi = level_starts[lev : lev + 2]
+            if lo == hi:
                 continue
-            level_start_ibox, local_exps_view = self.local_expansions_view(
-                local_exps, lev
-            )
-            boxes = np.asarray(target_boxes[start:stop])
+            lev_st, loc_v = self.local_expansions_view(local_exps, lev)
+            boxes = np.asarray(target_boxes[lo:hi])
             counts = self.box_target_counts_nonchild()[boxes]
-            nonempty = counts > 0
-            boxes_ne = boxes[nonempty]
-            counts_ne = counts[nonempty]
-            if len(boxes_ne) == 0:
+            boxes_ne, counts_ne = boxes[counts > 0], counts[counts > 0]
+            if not len(boxes_ne):
                 continue
-
-            ref_ibox, ref_offsets = self._l2p_reference_offsets(lev, boxes_ne)
-            if not self._l2p_level_layout_ok(
-                lev, boxes_ne, counts_ne, ref_offsets
-            ):
-                logger.warning(
-                    "eval_locals: target-node layout is not uniform on "
-                    "level %d; falling back to per-box L2P for this level",
-                    lev,
-                )
-                self._eval_locals_level_reference(
-                    lev, boxes_ne, local_exps_view, level_start_ibox, output
-                )
+            ref_ibox, ref_offs = self._l2p_reference_offsets(lev, boxes_ne)
+            if not self._l2p_level_layout_ok(lev, boxes_ne, counts_ne, ref_offs):
+                logger.warning("eval_locals: non-uniform layout on level %d", lev)
+                self._eval_locals_level_reference(lev, boxes_ne, loc_v, lev_st, output)
                 continue
-
-            mat = self._l2p_matrix(lev, ref_ibox)
-            nboxes = len(boxes_ne)
-            exps = local_exps_view[boxes_ne - level_start_ibox].reshape(
-                nboxes, -1
+            pots = (
+                loc_v[boxes_ne - lev_st].reshape(len(boxes_ne), -1)
+                @ self._l2p_matrix(lev, ref_ibox).T
             )
-            pots = exps @ mat.T
-            nref = ref_offsets.shape[1]
-            box_target_starts = self.box_target_starts()
-            flat_idx = (
-                box_target_starts[boxes_ne][:, None] + np.arange(nref)[None, :]
+            flat = (
+                self.box_target_starts()[boxes_ne][:, None]
+                + np.arange(ref_offs.shape[1])
             ).ravel()
-            output[flat_idx] += pots.ravel()
-
+            output[flat] += pots.ravel()
         return output
 
 
-# }}}
-
-
-# {{{ Tree-independent data and FMMLib expansion wrangler
-
-
 class FPNDFMMLibTreeIndependentDataForWrangler(
-    TreeIndependentDataForWranglerInterface,
-    FMMLibTreeIndependentDataForWrangler,
+    TreeIndependentDataForWranglerInterface, FMMLibTreeIndependentDataForWrangler,
 ):
-    """Tree-independent state for :class:`FPNDFMMLibExpansionWrangler`.
-
-    Accepts the same constructor signature as
-    :class:`~volumential.fmm.sumpy.FPNDSumpyTreeIndependentDataForWrangler`
-    so the two backends can be swapped cleanly.
-    """
+    """Tree-independent state for :class:`FPNDFMMLibExpansionWrangler`."""
 
     def __init__(
-        self,
-        cl_context,
-        multipole_expansion_factory,
-        local_expansion_factory,
-        target_kernels,
-        exclude_self=True,
-        *args,
-        **kwargs,
-    ):
+        self, cl_context: Any, multipole_expansion_factory: Any,
+        local_expansion_factory: Any, target_kernels: Any,
+        exclude_self: bool = True, *args: Any, **kwargs: Any,
+    ) -> None:
+        _ = exclude_self, args, kwargs
         self.cl_context = cl_context
         self.multipole_expansion_factory = multipole_expansion_factory
         self.local_expansion_factory = local_expansion_factory
-        self.target_kernels = target_kernels
-        self.exclude_self = True
-
-        base_kernels = [kernel.get_base_kernel() for kernel in target_kernels]
-        if not base_kernels:
-            raise ValueError("target_kernels must not be empty")
-        if not all(type(kernel) is type(base_kernels[0]) for kernel in base_kernels):
-            raise ValueError("FMMLib target kernels must share one base kernel type")
-
-        base_kernel = base_kernels[0]
-        if isinstance(base_kernel, LaplaceKernel):
-            fmmlib_kernel = FMMLibKernel.LAPLACE
-        elif isinstance(base_kernel, HelmholtzKernel):
-            fmmlib_kernel = FMMLibKernel.HELMHOLTZ
+        self.target_kernels, self.exclude_self = target_kernels, True
+        bases = [k.get_base_kernel() for k in target_kernels]
+        if not bases or not all(type(k) is type(bases[0]) for k in bases):
+            raise ValueError("FMMLib target_kernels must share one base kernel type")
+        base = bases[0]
+        if isinstance(base, LaplaceKernel):
+            f_knl = FMMLibKernel.LAPLACE
+        elif isinstance(base, HelmholtzKernel):
+            f_knl = FMMLibKernel.HELMHOLTZ
         else:
             raise ValueError("FMMLib supports only Laplace and Helmholtz kernels")
-
-        ifgrad = any(
-            isinstance(kernel, AxisTargetDerivative)
-            for kernel in target_kernels
-        )
         FMMLibTreeIndependentDataForWrangler.__init__(
-            self,
-            base_kernel.dim,
-            fmmlib_kernel,
-            ifgrad=ifgrad,
+            self, base.dim, f_knl,
+            ifgrad=any(isinstance(k, AxisTargetDerivative) for k in target_kernels),
         )
 
-    def get_routine(self, name: str, suffix: str = ""):
-        """Return a pyfmmlib routine, wrapping 3D Helmholtz dipole P2M for box-center safety."""
+    def get_routine(self, name: str, suffix: str = "") -> Any:
+        """Return a pyfmmlib routine, wrapping 3D Helmholtz dipole P2M."""
         routine = super().get_routine(name, suffix)
         if (self.eqn_letter, self.dim, name, suffix) not in (
-            ("h", 3, "%ddformmp_dp", ""),
-            ("h", 3, "%ddformmp_dp", "_imany"),
+            ("h", 3, "%ddformmp_dp", ""), ("h", 3, "%ddformmp_dp", "_imany"),
         ):
             return routine
 
-        def form_dipole_multipoles(*, nterms, **kwargs):
-            ier, coefficients = routine(nterms=nterms + 1, **kwargs)
-            return ier, coefficients[:-1, 1:-1, ...]
+        def form_dipole_multipoles(*, nterms: int, **kwargs: Any) -> Any:
+            ier, coeffs = routine(nterms=nterms + 1, **kwargs)
+            return ier, coeffs[:-1, 1:-1, ...]
 
         return form_dipole_multipoles
 
-    def get_expn_eval_routine(self, expn_kind: str):
-        """Return a pyfmmlib evaluator, guarding 3D Helmholtz L2P gradients at box centers."""
+    def get_expn_eval_routine(self, expn_kind: str) -> Any:
+        """Return a pyfmmlib evaluator, guarding 3D Helmholtz center gradients."""
         evaluate = super().get_expn_eval_routine(expn_kind)
-        if (self.eqn_letter, self.dim, expn_kind, self.ifgrad) != (
-            "h",
-            3,
-            "ta",
-            True,
-        ):
+        if (self.eqn_letter, self.dim, expn_kind, self.ifgrad) != ("h", 3, "ta", True):
             return evaluate
 
-        def evaluate_local(*, center, expn, ztarg, zk, rscale):
-            at_center = np.all(ztarg == center[:, None], axis=0)
-            kwargs = {
-                "center": center,
-                "expn": expn,
-                "zk": zk,
-                "rscale": rscale,
-            }
-            if not np.any(at_center):
-                return evaluate(ztarg=ztarg, **kwargs)
-
+        def evaluate_local(
+            *, center: Any, expn: Any, ztarg: Any, zk: Any, rscale: Any
+        ) -> Any:
+            at_c = np.all(ztarg == center[:, None], axis=0)
+            kw = {"center": center, "expn": expn, "zk": zk, "rscale": rscale}
+            if not np.any(at_c):
+                return evaluate(ztarg=ztarg, **kw)
             p = expn.shape[0] - 1
-            potential = np.full(ztarg.shape[1], expn[0, p], dtype=complex)
-            gradient = np.zeros(ztarg.shape, dtype=complex)
+            pot = np.full(ztarg.shape[1], expn[0, p], dtype=complex)
+            grad = np.zeros(ztarg.shape, dtype=complex)
             if p:
-                minus, axial, plus = expn[1, p - 1 : p + 2]
-                factor = zk / (np.sqrt(6) * rscale)
-                gradient[:, at_center] = factor * np.array(
-                    [-(minus + plus), 1j * (minus - plus), np.sqrt(2) * axial]
+                m_, ax_, p_ = expn[1, p - 1 : p + 2]
+                grad[:, at_c] = (zk / (np.sqrt(6) * rscale)) * np.array(
+                    [-(m_ + p_), 1j * (m_ - p_), np.sqrt(2) * ax_]
                 )[:, None]
-            off_center = ~at_center
-            if np.any(off_center):
-                potential[off_center], gradient[:, off_center] = evaluate(
-                    ztarg=ztarg[:, off_center], **kwargs
-                )
-            return potential, gradient
+            if np.any(~at_c):
+                pot[~at_c], grad[:, ~at_c] = evaluate(ztarg=ztarg[:, ~at_c], **kw)
+            return pot, grad
 
         return evaluate_local
 
     def get_wrangler(
-        self,
-        queue,
-        tree,
-        dtype,
-        fmm_level_to_order,
-        near_field_table,
-        quad_order,
-        potential_kind=1,
-        source_extra_kwargs=None,
-        kernel_extra_kwargs=None,
-        self_extra_kwargs=None,
-        list1_extra_kwargs=None,
-        *args,
-        **kwargs,
+        self, queue: Any, tree: Any, dtype: Any, fmm_level_to_order: Any,
+        near_field_table: Any, quad_order: int, potential_kind: int = 1,
+        source_extra_kwargs: Any = None, kernel_extra_kwargs: Any = None,
+        self_extra_kwargs: Any = None, list1_extra_kwargs: Any = None,
+        *args: Any, **kwargs: Any,
     ) -> FPNDFMMLibExpansionWrangler:
         """Build a queue-bound :class:`FPNDFMMLibExpansionWrangler` for *tree*."""
-        if source_extra_kwargs is None:
-            source_extra_kwargs = {}
-
         return FPNDFMMLibExpansionWrangler(
-            self,
-            queue,
-            tree,
-            near_field_table,
-            dtype,
-            fmm_level_to_order,
-            quad_order,
-            potential_kind,
-            source_extra_kwargs,
-            kernel_extra_kwargs,
-            self_extra_kwargs,
-            list1_extra_kwargs,
-            *args,
-            **kwargs,
+            self, queue, tree, near_field_table, dtype, fmm_level_to_order,
+            quad_order, potential_kind, source_extra_kwargs or {},
+            kernel_extra_kwargs, self_extra_kwargs, list1_extra_kwargs,
+            *args, **kwargs,
         )
 
 
 class FPNDFMMLibExpansionWrangler(
-    _FPNDWranglerBase,
-    FMMLibBatchedStagesMixin,
-    FMMLibExpansionWrangler,
+    _FPNDWranglerBase, FMMLibBatchedStagesMixin, FMMLibExpansionWrangler,
 ):
-    """Volume FMM expansion wrangler using :mod:`pyfmmlib` for the far field
-    and precomputed interaction tables for List 1 near-field interactions.
-    """
+    """Volume FMM expansion wrangler using :mod:`pyfmmlib` for the far field."""
 
     def __init__(
-        self,
-        tree_indep,
-        queue,
-        tree,
-        near_field_table,
-        dtype,
-        fmm_level_to_order,
-        quad_order,
-        potential_kind=1,
-        source_extra_kwargs=None,
-        kernel_extra_kwargs=None,
-        self_extra_kwargs=None,
-        list1_extra_kwargs=None,
-        *args,
-        list4_upsampling=None,
-        pde_conforming="auto",
-        **kwargs,
-    ):
-        self.tree_indep = tree_indep
-        self.queue = queue
-        self.device_tree = tree
-        self.dtype = dtype
-        self.quad_order = quad_order
+        self, tree_indep: Any, queue: Any, tree: Any, near_field_table: Any,
+        dtype: Any, fmm_level_to_order: Any, quad_order: int,
+        potential_kind: int = 1, source_extra_kwargs: Any = None,
+        kernel_extra_kwargs: Any = None, self_extra_kwargs: Any = None,
+        list1_extra_kwargs: Any = None, *args: Any,
+        list4_upsampling: Any = None, pde_conforming: Any = "auto", **kwargs: Any,
+    ) -> None:
+        _ = args
+        self.tree_indep, self.queue, self.device_tree = tree_indep, queue, tree
+        self.dtype, self.quad_order = dtype, quad_order
         self.potential_kind = potential_kind
         self._l2p_layout_cache: dict[tuple[Any, ...], bool] = {}
 
-        outputs = []
-        source_deriv_names = []
-        k_names = []
-        for out_knl in self.tree_indep.target_kernels:
-            if self.is_supported_helmknl(out_knl):
+        outputs, src_derivs, k_names = [], [], []
+        for knl in self.tree_indep.target_kernels:
+            if self.is_supported_helmknl(knl):
                 outputs.append(())
-                no_target_deriv_knl = out_knl
-            elif isinstance(
-                out_knl, AxisTargetDerivative
-            ) and self.is_supported_helmknl(out_knl.inner_kernel):
-                outputs.append((out_knl.axis,))
-                no_target_deriv_knl = out_knl.inner_kernel
+                no_td = knl
+            elif isinstance(knl, AxisTargetDerivative) and self.is_supported_helmknl(
+                knl.inner_kernel
+            ):
+                outputs.append((knl.axis,))
+                no_td = knl.inner_kernel
             else:
-                raise ValueError(
-                    "only the 2/3D Laplace and Helmholtz kernel "
-                    "and their derivatives are supported"
-                )
-
-            source_deriv_names.append(
-                no_target_deriv_knl.dir_vec_name
-                if isinstance(no_target_deriv_knl, DirectionalSourceDerivative)
-                else None
+                raise ValueError("only 2/3D Laplace/Helmholtz kernels and derivs")
+            src_derivs.append(
+                no_td.dir_vec_name
+                if isinstance(no_td, DirectionalSourceDerivative) else None
             )
-            base_knl = out_knl.get_base_kernel()
+            bk = knl.get_base_kernel()
             k_names.append(
-                base_knl.helmholtz_k_name
-                if isinstance(base_knl, HelmholtzKernel)
-                else None
+                bk.helmholtz_k_name if isinstance(bk, HelmholtzKernel) else None
             )
-
         self.outputs = outputs
-        if not is_single_valued(source_deriv_names):
-            raise ValueError(
-                "not all kernels passed are the same in "
-                "whether they represent a source derivative"
-            )
-        source_deriv_name = source_deriv_names[0]
-
-        if not is_single_valued(k_names):
-            raise ValueError(
-                "not all kernels passed have the same Helmholtz parameter"
-            )
-        k_name = k_names[0]
-        helmholtz_k = 0 if k_name is None else kernel_extra_kwargs[k_name]
-
-        if "traversal" not in kwargs:
-            raise TypeError("FMMLib wrangler requires traversal")
+        if not is_single_valued(src_derivs) or not is_single_valued(k_names):
+            raise ValueError("mismatched source-derivative or Helmholtz parameters")
+        if "traversal" not in kwargs or not callable(fmm_level_to_order):
+            raise TypeError("FMMLib wrangler requires traversal and level_to_order")
 
         self.source_extra_kwargs = source_extra_kwargs or {}
         self.kernel_extra_kwargs = kernel_extra_kwargs or {}
         self.self_extra_kwargs = self_extra_kwargs or {}
-
         self._init_nearfield_and_list4(
-            near_field_table=near_field_table,
-            tree=tree,
-            traversal=kwargs["traversal"],
-            queue=queue,
+            near_field_table=near_field_table, tree=tree,
+            traversal=kwargs["traversal"], queue=queue,
             source_extra_kwargs=source_extra_kwargs,
             kernel_extra_kwargs=kernel_extra_kwargs,
             list1_extra_kwargs=list1_extra_kwargs,
-            list4_upsampling=list4_upsampling,
-            assemble_mixed_screened=False,
+            list4_upsampling=list4_upsampling, assemble_mixed_screened=False,
         )
-
-        if not callable(fmm_level_to_order):
-            raise TypeError("fmm_level_to_order not passed")
-
-        dipole_vec = None
-        if source_deriv_name is not None:
-            dipole_vec = np.array(
-                [
-                    d_i.get(queue=queue)
-                    for d_i in source_extra_kwargs[source_deriv_name]
-                ],
+        hk = 0 if k_names[0] is None else kernel_extra_kwargs[k_names[0]]
+        dip = (
+            np.array(
+                [d.get(queue=queue) for d in source_extra_kwargs[src_derivs[0]]],
                 order="F",
             )
-
-        def inner_fmm_level_to_nterms(tree, level):
-            if helmholtz_k == 0:
-                return fmm_level_to_order(
-                    LaplaceKernel(tree.dimensions), frozenset(), tree, level
-                )
-            return fmm_level_to_order(
-                HelmholtzKernel(tree.dimensions),
-                frozenset([("k", helmholtz_k)]),
-                tree,
-                level,
-            )
-
-        from boxtree.array_context import (
-            PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
+            if src_derivs[0] is not None else None
         )
+        from boxtree.array_context import PyOpenCLArrayContext as BoxtreeActx
 
-        self._fmmlib_actx = BoxtreePyOpenCLArrayContext(queue)
-        host_traversal = self._fmmlib_actx.to_numpy(kwargs["traversal"])
-
-        rotation_data = None
+        self._fmmlib_actx = BoxtreeActx(queue)
+        host_trav = self._fmmlib_actx.to_numpy(kwargs["traversal"])
+        rot = None
         if tree.dimensions == 3:
             from boxtree.pyfmmlib_integration import FMMLibRotationData
 
-            rotation_data = FMMLibRotationData(
-                self._fmmlib_actx, host_traversal
+            rot = FMMLibRotationData(self._fmmlib_actx, host_trav)
+
+        def _order_fn(tr: Any, lev: int) -> Any:
+            knl = (
+                LaplaceKernel(tr.dimensions)
+                if hk == 0 else HelmholtzKernel(tr.dimensions)
+            )
+            return fmm_level_to_order(
+                knl, frozenset() if hk == 0 else frozenset([("k", hk)]), tr, lev
             )
 
         FMMLibExpansionWrangler.__init__(
-            self,
-            tree_indep,
-            host_traversal,
-            helmholtz_k=helmholtz_k,
-            dipole_vec=dipole_vec,
-            dipoles_already_reordered=True,
-            fmm_level_to_order=inner_fmm_level_to_nterms,
-            rotation_data=rotation_data,
+            self, tree_indep, host_trav, helmholtz_k=hk, dipole_vec=dip,
+            dipoles_already_reordered=True, fmm_level_to_order=_order_fn,
+            rotation_data=rot,
         )
-
-        from volumential.fmm.pde_conforming.engine import (
-            FMMLibPDEConformingEngine,
-        )
+        from volumential.fmm.pde_conforming.engine import FMMLibPDEConformingEngine
 
         self._init_pde_conforming(
             pde_conforming, FMMLibPDEConformingEngine, backend_label="FMMLib"
         )
 
-    @staticmethod
-    def _matches_traversal_array(arr, ref) -> bool:
-        if arr is ref:
-            return True
-        arr_np = np.asarray(arr)
-        ref_np = np.asarray(ref)
-        return arr_np.shape == ref_np.shape and bool(
-            np.array_equal(arr_np, ref_np)
-        )
+    def _map_components(self, arr: FMMArray, fn: Any) -> FMMArray:
+        if isinstance(arr, np.ndarray) and arr.dtype == object:
+            return obj_array_1d([fn(c) for c in arr])
+        return fn(arr)
 
-    # --- Driver protocol hooks ---
+    def _delegate(self, name: str, *args: Any) -> StageResult:
+        fn = getattr(FMMLibExpansionWrangler, name)
+        return fn(self, self._fmmlib_actx, *args), None
 
-    def validate_source_fields(
-        self, n_fields: int, *, list1_only: bool
-    ) -> None:
+    def validate_source_fields(self, n_fields: int, *, list1_only: bool) -> None:
         """Reject multi-field sources for FMMLib wranglers."""
         _ = list1_only
         if n_fields > 1:
-            raise NotImplementedError(
-                "multiple source fields are not supported with FMMLib wranglers"
-            )
+            raise NotImplementedError("multiple source fields unsupported in FMMLib")
 
     def prepare_driver_inputs(
-        self,
-        traversal: Any,
-        src_weights: FMMArray,
-        src_func: FMMArray,
-        queue: Any,
+        self, traversal: Any, src_weights: FMMArray, src_func: FMMArray, queue: Any
     ) -> tuple[Any, FMMArray, FMMArray, Any]:
         """Transfer traversal and source arrays to host NumPy for FMMLib."""
         if queue is None:
@@ -629,11 +409,9 @@ class FPNDFMMLibExpansionWrangler(
         if hasattr(traversal, "get"):
             traversal = traversal.get(queue)
         else:
-            from boxtree.array_context import (
-                PyOpenCLArrayContext as BoxtreePyOpenCLArrayContext,
-            )
+            from boxtree.array_context import PyOpenCLArrayContext as BoxtreeActx
 
-            traversal = BoxtreePyOpenCLArrayContext(queue).to_numpy(traversal)
+            traversal = BoxtreeActx(queue).to_numpy(traversal)
         if isinstance(src_weights[0], cl.array.Array):
             src_weights = obj_array_1d([sw.get(queue) for sw in src_weights])
         if isinstance(src_func[0], cl.array.Array):
@@ -641,34 +419,24 @@ class FPNDFMMLibExpansionWrangler(
         return traversal, src_weights, src_func, queue
 
     def wrap_direct_p2p_output(self, p2p_out: Any) -> FMMArray:
-        """Convert direct P2P outputs to host arrays scaled for :meth:`finalize_potentials`."""
-        inv_scale = 1.0 / self.get_scale_factor()
+        """Convert direct P2P outputs for :meth:`finalize_potentials`."""
+        inv_s = 1.0 / self.get_scale_factor()
         comps = [
-            (
-                comp.get(self.queue)
-                if isinstance(comp, cl.array.Array)
-                else np.asarray(comp)
-            )
-            * inv_scale
-            for comp in p2p_out
+            (c.get(self.queue) if isinstance(c, cl.array.Array) else np.asarray(c))
+            * inv_s
+            for c in p2p_out
         ]
         return comps[0] if len(comps) == 1 else obj_array_1d(comps)
-
-    # --- Normalization & data vector utilities ---
 
     def get_scale_factor(self) -> float:
         """Return the factor bringing pyfmmlib's kernel normalization to sumpy's."""
         factors = {
-            ("l", 2): -1 / (2 * np.pi),
-            ("h", 2): 1.0,
-            ("l", 3): 1 / (4 * np.pi),
-            ("h", 3): 1 / (4 * np.pi),
+            ("l", 2): -1 / (2 * np.pi), ("h", 2): 1.0,
+            ("l", 3): 1 / (4 * np.pi), ("h", 3): 1 / (4 * np.pi),
         }
         key = (self.tree_indep.eqn_letter, self.dim)
         if key not in factors:
-            raise NotImplementedError(
-                f"scale factor for pyfmmlib {key[0]} for {key[1]} dimensions"
-            )
+            raise NotImplementedError(f"scale factor for pyfmmlib {key}")
         return factors[key]
 
     def multipole_expansion_zeros(self) -> FMMArray:
@@ -681,20 +449,21 @@ class FPNDFMMLibExpansionWrangler(
 
     def output_zeros(self) -> FMMArray:
         """Return zeroed potential storage for every target."""
-        components = [
+        comps = [
             np.zeros(self.tree.ntargets, self.tree_indep.dtype)
             for _ in self.outputs
         ]
-        return components[0] if len(components) == 1 else obj_array_1d(components)
+        return comps[0] if len(comps) == 1 else obj_array_1d(comps)
 
-    def add_potgrad_onto_output(self, output, output_slice, pot, grad):
+    def add_potgrad_onto_output(
+        self, output: Any, output_slice: Any, pot: Any, grad: Any
+    ) -> None:
         """Select requested scalar/gradient components in target-kernel order."""
-        component_arrays = [output] if len(self.outputs) == 1 else output
-        for axes, values in zip(self.outputs, component_arrays, strict=True):
-            if axes:
-                values[output_slice] += grad[axes[0]] if np.ndim(grad) else grad
-            else:
-                values[output_slice] += pot
+        arrs = [output] if len(self.outputs) == 1 else output
+        for axes, values in zip(self.outputs, arrs, strict=True):
+            values[output_slice] += (
+                (grad[axes[0]] if np.ndim(grad) else grad) if axes else pot
+            )
 
     def reorder_sources(self, source_array: FMMArray) -> FMMArray:
         """Return *source_array*, given in user order, in tree source order."""
@@ -710,374 +479,186 @@ class FPNDFMMLibExpansionWrangler(
 
     def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
         """Return *potentials*, given in tree order, in user target order."""
-        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
-            return obj_array_1d(
-                [
-                    FMMLibExpansionWrangler.reorder_potentials(self, comp)
-                    for comp in potentials
-                ]
-            )
-        return FMMLibExpansionWrangler.reorder_potentials(self, potentials)
+        return self._map_components(
+            potentials, lambda c: FMMLibExpansionWrangler.reorder_potentials(self, c)
+        )
 
     def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
         """Apply pyfmmlib's global scaling to reordered *potentials*."""
-        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
-            return obj_array_1d(
-                [
-                    FMMLibExpansionWrangler.finalize_potentials(
-                        self, self._fmmlib_actx, comp
-                    )
-                    for comp in potentials
-                ]
-            )
-        return FMMLibExpansionWrangler.finalize_potentials(
-            self, self._fmmlib_actx, potentials
-        )
-
-    # --- Upward pass ---
-
-    def _pde_matches_traversal(self, *pairs: tuple[Any, Any]) -> bool:
-        return (
-            self._pde_conforming_active()
-            and self._pde_conforming_engine is not None
-            and all(self._matches_traversal_array(a, b) for a, b in pairs)
+        return self._map_components(
+            potentials,
+            lambda c: FMMLibExpansionWrangler.finalize_potentials(
+                self, self._fmmlib_actx, c
+            ),
         )
 
     def form_multipoles(
-        self,
-        level_start_source_box_nrs: BoxIndexArray,
-        source_boxes: BoxIndexArray,
+        self, level_starts: BoxIndexArray, source_boxes: BoxIndexArray,
         src_weights: FMMArray,
     ) -> StageResult:
         """P2M via PDE-conforming modal P2M or the batched pyfmmlib path."""
         if self._pde_matches_traversal(
-            (level_start_source_box_nrs, self.traversal.level_start_source_box_nrs),
+            (level_starts, self.traversal.level_start_source_box_nrs),
             (source_boxes, self.traversal.source_boxes),
         ):
             assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.form_multipoles(
-                level_start_source_box_nrs, source_boxes, src_weights
+                level_starts, source_boxes, src_weights
             )
-        formmp_imany = self._get_batched_formmp_routine()
-        if formmp_imany is not None:
-            result = self._form_multipoles_batched(
-                formmp_imany,
-                level_start_source_box_nrs,
-                source_boxes,
-                src_weights,
-            )
-        else:
-            result = FMMLibExpansionWrangler.form_multipoles(
-                self,
-                self._fmmlib_actx,
-                level_start_source_box_nrs,
-                source_boxes,
-                src_weights,
-            )
-        return result, None
+        imany = self._get_batched_formmp_routine()
+        if imany is not None:
+            return self._form_multipoles_batched(
+                imany, level_starts, source_boxes, src_weights
+            ), None
+        return self._delegate("form_multipoles", level_starts, source_boxes, src_weights)
 
-    def coarsen_multipoles(
-        self,
-        level_start_source_parent_box_nrs: BoxIndexArray,
-        source_parent_boxes: BoxIndexArray,
-        mpoles: FMMArray,
-    ) -> StageResult:
+    def coarsen_multipoles(self, *args: Any) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
-        return (
-            FMMLibExpansionWrangler.coarsen_multipoles(
-                self,
-                self._fmmlib_actx,
-                level_start_source_parent_box_nrs,
-                source_parent_boxes,
-                mpoles,
-            ),
-            None,
-        )
-
-    # --- List 1 near-field evaluation ---
+        return self._delegate("coarsen_multipoles", *args)
 
     def eval_direct_single_out_kernel(
-        self,
-        out_pot: FMMArray,
-        out_kernel,
-        target_boxes: BoxIndexArray,
-        neighbor_source_boxes_starts: BoxIndexArray,
-        neighbor_source_boxes_lists: BoxIndexArray,
-        mode_coefs: FMMArray,
+        self, out_pot: FMMArray, out_kernel: Any, target_boxes: BoxIndexArray,
+        nbr_starts: BoxIndexArray, nbr_lists: BoxIndexArray, mode_coefs: FMMArray,
     ) -> tuple[FMMArray, object]:
         """Near-field (List 1) contribution to *out_pot* for one target kernel."""
-        tree = self.device_tree
-        output_is_device = isinstance(out_pot, cl.array.Array)
+        is_dev = isinstance(out_pot, cl.array.Array)
 
-        def to_dev(array):
-            if isinstance(array, cl.array.Array):
-                return array
-            return cl.array.to_device(self.queue, np.ascontiguousarray(array))
+        def to_dev(a: Any) -> Any:
+            if isinstance(a, cl.array.Array):
+                return a
+            return cl.array.to_device(self.queue, np.ascontiguousarray(a))
 
-        out_pot_dev = to_dev(out_pot)
+        out_dev = to_dev(out_pot)
         res, evt = apply_list1_tables(
-            self,
-            queue=self.queue,
-            tree=tree,
-            out_pot=out_pot_dev,
+            self, queue=self.queue, tree=self.device_tree, out_pot=out_dev,
             out_kernel=out_kernel,
             near_field_tables=self.near_field_table[repr(out_kernel)],
             list1_extra_kwargs=self.list1_extra_kwargs,
             table_root_extent=self.root_table_source_box_extent,
             table_starting_level=self.table_starting_level,
             target_boxes=to_dev(target_boxes),
-            neighbor_source_boxes_starts=to_dev(neighbor_source_boxes_starts),
-            neighbor_source_boxes_lists=to_dev(neighbor_source_boxes_lists),
+            neighbor_source_boxes_starts=to_dev(nbr_starts),
+            neighbor_source_boxes_lists=to_dev(nbr_lists),
             mode_coefs=to_dev(mode_coefs),
         )
-
-        if output_is_device:
-            assert res is out_pot_dev
+        if is_dev:
+            assert res is out_dev
             res.finish()
-            out_val = out_pot_dev
-        else:
-            out_val = res.get(self.queue)
-
-        return out_val / self.get_scale_factor(), evt
+            return out_dev / self.get_scale_factor(), evt
+        return res.get(self.queue) / self.get_scale_factor(), evt
 
     def eval_direct(
-        self,
-        target_boxes: BoxIndexArray,
-        neighbor_source_boxes_starts: BoxIndexArray,
-        neighbor_source_boxes_lists: BoxIndexArray,
-        mode_coefs: FMMArray,
+        self, target_boxes: BoxIndexArray, nbr_starts: BoxIndexArray,
+        nbr_lists: BoxIndexArray, mode_coefs: FMMArray,
     ) -> StageResult:
-        """Near-field stage: PDE-conforming compressed List 1 or table-based pass."""
+        """Near-field stage: PDE-conforming compressed List 1 or table pass."""
+        tr = self.traversal
         if self._pde_matches_traversal(
-            (target_boxes, self.traversal.target_boxes),
-            (neighbor_source_boxes_starts, self.traversal.neighbor_source_boxes_starts),
-            (neighbor_source_boxes_lists, self.traversal.neighbor_source_boxes_lists),
+            (target_boxes, tr.target_boxes),
+            (nbr_starts, tr.neighbor_source_boxes_starts),
+            (nbr_lists, tr.neighbor_source_boxes_lists),
         ):
             assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.eval_direct(
                 mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
             )
         pot = self.output_zeros()
-        if pot.dtype != object:
-            pot = obj_array_1d([pot])
+        pot = pot if pot.dtype == object else obj_array_1d([pot])
         events = []
-        for i, out_knl in enumerate(self.tree_indep.target_kernels):
+        for i, knl in enumerate(self.tree_indep.target_kernels):
             pot[i], evt = self.eval_direct_single_out_kernel(
-                pot[i],
-                out_knl,
-                target_boxes,
-                neighbor_source_boxes_starts,
-                neighbor_source_boxes_lists,
-                mode_coefs,
+                pot[i], knl, target_boxes, nbr_starts, nbr_lists, mode_coefs
             )
             events.append(evt)
-
         for out_pot in pot:
             if isinstance(out_pot, cl.array.Array):
                 out_pot.finish()
-        if len(pot) == 1:
-            pot = pot[0]
-        return pot, SumpyTimingFuture(self.queue, events)
+        out = pot[0] if len(pot) == 1 else pot
+        return out, SumpyTimingFuture(self.queue, events)
 
-    # --- Downward pass ---
-
-    def multipole_to_local(
-        self,
-        level_start_target_box_nrs: BoxIndexArray,
-        target_boxes: BoxIndexArray,
-        src_box_starts: BoxIndexArray,
-        src_box_lists: BoxIndexArray,
-        mpole_exps: FMMArray,
-    ) -> StageResult:
+    def multipole_to_local(self, *args: Any) -> StageResult:
         """M2L: translate List 2 multipole expansions into local expansions."""
-        return (
-            FMMLibExpansionWrangler.multipole_to_local(
-                self,
-                self._fmmlib_actx,
-                level_start_target_box_nrs,
-                target_boxes,
-                src_box_starts,
-                src_box_lists,
-                mpole_exps,
-            ),
-            None,
-        )
+        return self._delegate("multipole_to_local", *args)
 
-    def eval_multipoles(
-        self,
-        target_boxes_by_source_level: BoxIndexArray,
-        source_boxes_by_level: BoxIndexArray,
-        mpole_exps: FMMArray,
-    ) -> StageResult:
+    def eval_multipoles(self, *args: Any) -> StageResult:
         """M2P: evaluate List 3 multipole expansions at targets."""
-        return (
-            FMMLibExpansionWrangler.eval_multipoles(
-                self,
-                self._fmmlib_actx,
-                target_boxes_by_source_level,
-                source_boxes_by_level,
-                mpole_exps,
-            ),
-            None,
-        )
+        return self._delegate("eval_multipoles", *args)
 
     def form_locals(
-        self,
-        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
-        target_or_target_parent_boxes: BoxIndexArray,
-        starts: BoxIndexArray,
-        lists: BoxIndexArray,
-        src_weights: FMMArray,
+        self, level_starts: BoxIndexArray, tgt_boxes: BoxIndexArray,
+        starts: BoxIndexArray, lists: BoxIndexArray, src_weights: FMMArray,
     ) -> StageResult:
-        """P2L: form local expansions from List 4 sources (with optional upsampling)."""
+        """P2L: form local expansions from List 4 sources."""
         if len(lists) == 0:
             self._last_stage_zero = True
-            out = (
-                None
-                if getattr(self, "_driver_skip_empty_stage_alloc", False)
+            return (
+                None if getattr(self, "_driver_skip_empty_stage_alloc", False)
                 else self.local_expansion_zeros()
-            )
-            return out, None
+            ), None
         self._last_stage_zero = False
         upsampled = self._get_list4_upsampled_sources(lists, np.asarray)
         if upsampled is None:
-            result = FMMLibExpansionWrangler.form_locals(
-                self,
-                self._fmmlib_actx,
-                level_start_target_or_target_parent_box_nrs,
-                target_or_target_parent_boxes,
-                starts,
-                lists,
-                src_weights,
+            return self._delegate(
+                "form_locals", level_starts, tgt_boxes, starts, lists, src_weights
             )
-            return result, None
-
         (weights,) = src_weights
         local_exps = self.local_expansion_zeros()
         formta = self.tree_indep.get_routine("%ddformta", suffix="_imany")
-
-        sources = np.asfortranarray(upsampled.sources)
-        sources_offsets = upsampled.box_source_starts[lists]
-        nsources = upsampled.box_source_counts_nonchild
+        srcs = np.asfortranarray(upsampled.sources)
+        src_offs = upsampled.box_source_starts[lists]
+        nsrcs = upsampled.box_source_counts_nonchild
         centers = self._get_single_box_centers_array()
         charge = upsampled.upsample(weights)
-
         for lev in range(self.tree.nlevels):
-            lev_start, lev_stop = level_start_target_or_target_parent_box_nrs[
-                lev : lev + 2
-            ]
-            if lev_start == lev_stop:
+            lo, hi = level_starts[lev : lev + 2]
+            if lo == hi:
                 continue
-
-            target_box_start, target_local_exps_view = (
-                self.local_expansions_view(local_exps, lev)
-            )
-            centers_offsets = target_or_target_parent_boxes[lev_start:lev_stop]
-            sources_starts = starts[lev_start : 1 + lev_stop]
-
-            kwargs = dict(self.kernel_kwargs)
-            kwargs["charge"] = charge
-            kwargs["charge_starts"] = sources_starts
-            kwargs["charge_offsets"] = sources_offsets
-
+            tgt_st, tgt_v = self.local_expansions_view(local_exps, lev)
+            c_offs, s_st = tgt_boxes[lo:hi], starts[lo : 1 + hi]
             ier, expn = formta(
-                rscale=self.level_to_rscale(lev),
-                sources=sources,
-                sources_offsets=sources_offsets,
-                sources_starts=sources_starts,
-                nsources=nsources,
-                nsources_starts=sources_starts,
-                nsources_offsets=lists,
-                centers=centers,
-                centers_offsets=centers_offsets,
-                nterms=self.level_orders[lev],
-                **kwargs,
+                rscale=self.level_to_rscale(lev), sources=srcs,
+                sources_offsets=src_offs, sources_starts=s_st, nsources=nsrcs,
+                nsources_starts=s_st, nsources_offsets=lists, centers=centers,
+                centers_offsets=c_offs, nterms=self.level_orders[lev],
+                charge=charge, charge_starts=s_st, charge_offsets=src_offs,
+                **self.kernel_kwargs,
             )
             if ier.any():
                 raise RuntimeError("formta failed")
-            target_local_exps_view[centers_offsets - target_box_start] = expn.T
-
+            tgt_v[c_offs - tgt_st] = expn.T
         return local_exps, None
 
-    def refine_locals(
-        self,
-        level_start_target_or_target_parent_box_nrs: BoxIndexArray,
-        target_or_target_parent_boxes: BoxIndexArray,
-        local_exps: FMMArray,
-    ) -> StageResult:
+    def refine_locals(self, *args: Any) -> StageResult:
         """L2L: push each parent's local expansion down to its children."""
-        return (
-            FMMLibExpansionWrangler.refine_locals(
-                self,
-                self._fmmlib_actx,
-                level_start_target_or_target_parent_box_nrs,
-                target_or_target_parent_boxes,
-                local_exps,
-            ),
-            None,
-        )
+        return self._delegate("refine_locals", *args)
 
     def eval_locals(
-        self,
-        level_start_target_box_nrs: BoxIndexArray,
-        target_boxes: BoxIndexArray,
+        self, level_starts: BoxIndexArray, target_boxes: BoxIndexArray,
         local_exps: FMMArray,
     ) -> StageResult:
         """L2P via PDE-conforming modal L2P or the batched GEMM path."""
         if self._pde_matches_traversal(
-            (level_start_target_box_nrs, self.traversal.level_start_target_box_nrs),
+            (level_starts, self.traversal.level_start_target_box_nrs),
             (target_boxes, self.traversal.target_boxes),
         ):
             assert self._pde_conforming_engine is not None
             return self._pde_conforming_engine.eval_locals(
-                level_start_target_box_nrs, target_boxes, local_exps
+                level_starts, target_boxes, local_exps
             )
         if self._gemm_l2p_supported():
-            result = self._eval_locals_gemm(
-                level_start_target_box_nrs, target_boxes, local_exps
-            )
-        else:
-            result = FMMLibExpansionWrangler.eval_locals(
-                self,
-                self._fmmlib_actx,
-                level_start_target_box_nrs,
-                target_boxes,
-                local_exps,
-            )
-        return result, None
+            return self._eval_locals_gemm(level_starts, target_boxes, local_exps), None
+        return self._delegate("eval_locals", level_starts, target_boxes, local_exps)
 
-    def eval_direct_p2p(
-        self,
-        target_boxes: BoxIndexArray,
-        source_box_starts: BoxIndexArray,
-        source_box_lists: BoxIndexArray,
-        src_weights: FMMArray,
-    ) -> StageResult:
+    def eval_direct_p2p(self, *args: Any) -> StageResult:
         """Evaluate near-field interactions directly via pyfmmlib P2P."""
-        return (
-            FMMLibExpansionWrangler.eval_direct(
-                self,
-                self._fmmlib_actx,
-                target_boxes,
-                source_box_starts,
-                source_box_lists,
-                src_weights,
-            ),
-            None,
-        )
+        return self._delegate("eval_direct", *args)
 
     @staticmethod
-    def is_supported_helmknl(knl) -> bool:
+    def is_supported_helmknl(knl: Any) -> bool:
         """Return whether pyfmmlib covers *knl* (2D/3D Laplace or Helmholtz)."""
         if isinstance(knl, DirectionalSourceDerivative):
             knl = knl.inner_kernel
-        return isinstance(knl, (LaplaceKernel, HelmholtzKernel)) and knl.dim in (
-            2,
-            3,
-        )
-
-
-# }}}
+        return isinstance(knl, (LaplaceKernel, HelmholtzKernel)) and knl.dim in (2, 3)
 
 
 __all__ = [
