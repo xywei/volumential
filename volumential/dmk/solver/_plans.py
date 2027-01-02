@@ -52,8 +52,6 @@ class DMKKernelProtocol(Protocol):
 
 @dataclass(frozen=True)
 class _PWSlabPlan:
-    """Precomputed axis-0 slab descriptor for memory-bounded directional PW pass."""
-
     halo_proxy_slots_dev: Any
     tgt_proxy_slots_dev: Any
     inner_offset: int
@@ -71,8 +69,6 @@ class _PWSlabPlan:
 
 @dataclass(frozen=True)
 class _PWCSRChunkPlan:
-    """Precomputed target-box chunk descriptor for memory-bounded CSR PW pass."""
-
     src_proxy_slots_dev: Any
     tgt_proxy_slots_dev: Any
     csr_starts_dev: Any
@@ -82,8 +78,6 @@ class _PWCSRChunkPlan:
 
 @dataclass(frozen=True)
 class _LevelPWPlan:
-    """Precomputed host/device data for one DMK plane-wave level."""
-
     level: int
     box_extent: float
     n_active: int
@@ -118,8 +112,6 @@ class _LevelPWPlan:
 
 @dataclass(frozen=True)
 class _OctantLevelMap:
-    """Per-octant child/parent index arrays at a tree level."""
-
     level: int
     slot_children_dev: tuple[Any | None, ...]
     slot_parents_dev: tuple[Any | None, ...]
@@ -131,7 +123,6 @@ class _OctantLevelMap:
 def _normalize_kernel_eval(
     arr: np.ndarray, n_out: int, n_in: int, tail_shape: tuple[int, ...]
 ) -> np.ndarray:
-    """Normalize kernel output to shape ``(n_out, n_in, *tail_shape)``."""
     arr = np.asarray(arr)
     if arr.shape == (n_out, n_in, *tail_shape):
         return np.ascontiguousarray(arr)
@@ -145,7 +136,6 @@ def _normalize_kernel_eval(
 def _resolve_plan_sigma(
     plan: DMKPlanSpec, level: int, box_extent: float | None = None
 ) -> float:
-    """Extract splitting scale :math:`\\sigma_\\ell` for *level* from *plan*."""
     _ = box_extent
     if level == 0:
         return float(plan.root_level.sigma_fine)
@@ -157,7 +147,6 @@ def _resolve_plan_sigma(
 def _resolve_plan_pw_grid(
     plan: DMKPlanSpec, dim: int, level: int, box_extent: float, *, is_root: bool
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Return ``(k_1d, w_1d, window_radius)`` for a root or difference level."""
     lvl = plan.root_level if is_root else plan.diff_levels[level]
     ref_ext = float(plan.root_extent if is_root else lvl.box_extent)
     if not math.isclose(ref_ext, float(box_extent), rel_tol=1e-9, abs_tol=1e-12):
@@ -165,70 +154,56 @@ def _resolve_plan_pw_grid(
             f"DMK plan root_extent ({ref_ext!r}) != "
             f"tree root_extent ({float(box_extent)!r})"
         )
-    w_1d = np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi)
-    r_win = math.sqrt(dim) * float(box_extent) if is_root else 0.0
-    return np.asarray(lvl.k_1d, dtype=np.float64), w_1d, r_win
+    return (
+        np.asarray(lvl.k_1d, dtype=np.float64),
+        np.asarray(lvl.w_1d, dtype=np.float64) / (2.0 * math.pi),
+        math.sqrt(dim) * float(box_extent) if is_root else 0.0,
+    )
 
 
 def _default_workspace_bytes(queue: cl.CommandQueue | None) -> int:
-    """Choose a portable device-scaled default DMK workspace budget (bytes)."""
     dev = getattr(queue, "device", None)
     if dev is None:
         return 256 << 20
     cl, _ = _require_pyopencl()
     gmem = int(getattr(dev, "global_mem_size", 0))
     max_a = int(getattr(dev, "max_mem_alloc_size", 0))
-    if bool(dev.type & cl.device_type.GPU):
-        tgt = max(256 << 20, min(gmem // 6, 8 << 30)) if gmem > 0 else (256 << 20)
-        return max(1 << 20, int(min(max_a // 2, tgt) if max_a > 0 else tgt))
-    tgt = max(512 << 20, min(gmem // 16, 4 << 30)) if gmem > 0 else (512 << 20)
-    return max(1 << 20, int(min(max_a // 4, tgt) if max_a > 0 else tgt))
+    is_gpu = bool(dev.type & cl.device_type.GPU)
+    lo, hi, div, adiv = (
+        (256 << 20, 8 << 30, 6, 2) if is_gpu else (512 << 20, 4 << 30, 16, 4)
+    )
+    tgt = max(lo, min(gmem // div, hi)) if gmem > 0 else lo
+    return max(1 << 20, int(min(max_a // adiv, tgt) if max_a > 0 else tgt))
 
 
 def _build_leaf_gather_indices(
-    tree_sources: np.ndarray,
-    leaf_boxes: np.ndarray,
-    box_centers: np.ndarray,
-    box_levels: np.ndarray,
-    box_source_starts: np.ndarray,
-    box_source_counts: np.ndarray,
-    root_extent: float,
-    q_nodes_1d: np.ndarray,
-    *,
-    order: str = "C",
-    check_unique: bool = False,
+    tree_sources: np.ndarray, leaf_boxes: np.ndarray, box_centers: np.ndarray,
+    box_levels: np.ndarray, box_source_starts: np.ndarray,
+    box_source_counts: np.ndarray, root_extent: float, q_nodes_1d: np.ndarray,
+    *, order: str = "C", check_unique: bool = False,
 ) -> np.ndarray:
-    """Build ``(n_leaves, n_q)`` int64 gather indices in tensor order."""
     dim, q_ord = int(tree_sources.shape[0]), int(q_nodes_1d.size)
     n_leaves, n_q = int(leaf_boxes.size), q_ord**dim
     if n_leaves == 0:
         return np.empty((0, n_q), dtype=np.int64)
     counts = box_source_counts[leaf_boxes]
-    bad = np.flatnonzero(counts != n_q)
-    if bad.size > 0:
+    if (bad := np.flatnonzero(counts != n_q)).size > 0:
         raise ValueError(
             f"leaf box {int(leaf_boxes[bad[0]])} has {int(counts[bad[0]])} pts"
         )
     gather_idx = np.empty((n_leaves, n_q), dtype=np.int64)
-    strides = np.array(
-        [
-            q_ord**ax if order == "F" else q_ord ** (dim - 1 - ax)
-            for ax in range(dim)
-        ],
-        dtype=np.int64,
-    )
+    strides = np.array([
+        q_ord**ax if order == "F" else q_ord ** (dim - 1 - ax) for ax in range(dim)
+    ], dtype=np.int64)
     begs = box_source_starts[leaf_boxes].astype(np.int64, copy=False)
     leaf_ext = root_extent * np.exp2(-box_levels[leaf_boxes].astype(np.float64))
     q_rng = np.arange(n_q, dtype=np.int64)[None, :]
     chunk = max(1, min(n_leaves, (64 << 20) // max(1, n_q * q_ord * 8)))
-
     for c0 in range(0, n_leaves, chunk):
         c1 = min(n_leaves, c0 + chunk)
         nc, sub = c1 - c0, leaf_boxes[c0:c1]
-        raw_i = begs[c0:c1, None] + q_rng
-        inv_h = (2.0 / leaf_ext[c0:c1])[:, None]
-        ctrs = box_centers[:, sub]
-        loc_f = np.zeros((nc, n_q), dtype=np.int64)
+        raw_i, inv_h = begs[c0:c1, None] + q_rng, (2.0 / leaf_ext[c0:c1])[:, None]
+        ctrs, loc_f = box_centers[:, sub], np.zeros((nc, n_q), dtype=np.int64)
         for ax in range(dim):
             ref = (tree_sources[ax, raw_i] - ctrs[ax, :, None]) * inv_h
             diffs = np.abs(ref[:, :, None] - q_nodes_1d[None, None, :])
@@ -239,33 +214,25 @@ def _build_leaf_gather_indices(
                     f"leaf points do not lie on {q_ord}-pt tensor GL grid"
                 )
             loc_f += idx_ax * strides[ax]
+        rows = np.arange(nc, dtype=np.int64)[:, None]
         if check_unique:
             seen = np.zeros((nc, n_q), dtype=bool)
-            seen[np.arange(nc, dtype=np.int64)[:, None], loc_f] = True
+            seen[rows, loc_f] = True
             if not bool(np.all(seen)):
                 raise ValueError("leaf contains duplicate or missing nodes")
         ord_c = np.empty((nc, n_q), dtype=np.int64)
-        ord_c[np.arange(nc, dtype=np.int64)[:, None], loc_f] = raw_i
+        ord_c[rows, loc_f] = raw_i
         gather_idx[c0:c1] = ord_c
     return np.ascontiguousarray(gather_idx, dtype=np.int64)
 
 
 def _try_build_leaf_gather_indices_device(
-    queue: cl.CommandQueue | None,
-    tree: Any,
-    leaf_boxes: np.ndarray,
-    box_centers: np.ndarray,
-    box_levels: np.ndarray,
-    box_source_starts: np.ndarray,
-    box_source_counts: np.ndarray,
-    root_extent: float,
-    q_nodes_1d: np.ndarray,
-    *,
-    n_pts: int,
-    idx_dtype: np.dtype,
-    transform: str = "auto",
+    queue: cl.CommandQueue | None, tree: Any, leaf_boxes: np.ndarray,
+    box_centers: np.ndarray, box_levels: np.ndarray,
+    box_source_starts: np.ndarray, box_source_counts: np.ndarray,
+    root_extent: float, q_nodes_1d: np.ndarray, *,
+    n_pts: int, idx_dtype: np.dtype, transform: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Fast gather-index builder for uniform intra-leaf ordering."""
     _ = idx_dtype
     if queue is None:
         return None
@@ -294,7 +261,7 @@ def _try_build_leaf_gather_indices_device(
     small = n_leaves < _SMALL_TREE_LEAF_THRESHOLD
     src_h = (
         [
-            np.asarray(tree.sources[a].with_queue(queue).get(queue), np.float64)
+            np.asarray(tree.sources[a].with_queue(queue).get(queue), float)
             for a in range(dim)
         ]
         if small else None
@@ -305,11 +272,10 @@ def _try_build_leaf_gather_indices_device(
     loc_f0, idx_ax0 = np.zeros(n_q, dtype=np.int64), []
     for ax in range(dim):
         p0 = (
-            src_h[ax][beg0 : beg0 + n_q]
-            if src_h is not None
+            src_h[ax][beg0 : beg0 + n_q] if src_h is not None
             else np.asarray(
                 tree.sources[ax].with_queue(queue)[beg0 : beg0 + n_q].get(queue),
-                np.float64,
+                dtype=float,
             )
         )
         ref0 = (p0 - float(box_centers[ax, bid0])) * inv_h0
@@ -341,8 +307,9 @@ def _try_build_leaf_gather_indices_device(
         blk_d = cla.to_device(queue, np.ascontiguousarray(leaf_blks, dtype=np.int32))
         prm_d = cla.to_device(queue, np.ascontiguousarray(perm0, dtype=np.int32))
         for ax in range(dim):
-            c_arr = np.ascontiguousarray(box_centers[ax, leaf_boxes], np.float64)
-            c_d = cla.to_device(queue, c_arr)
+            c_d = cla.to_device(
+                queue, np.ascontiguousarray(box_centers[ax, leaf_boxes], np.float64)
+            )
             r_d = cla.to_device(queue, np.ascontiguousarray(ref_nd[ax]))
             bad_d, evt = dmk_verify_uniform_leaf_axis(
                 queue, tree.sources[ax].with_queue(queue).reshape(n_leaves, n_q),
@@ -355,20 +322,14 @@ def _try_build_leaf_gather_indices_device(
 
 
 def _find_colleagues_at_level(
-    level_boxes: np.ndarray,
-    box_centers: np.ndarray,
-    is_leaf: np.ndarray,
-    box_extent: float,
-    *,
-    periodic: bool = False,
-    root_extent: float | None = None,
-    root_origin: np.ndarray | None = None,
+    level_boxes: np.ndarray, box_centers: np.ndarray, is_leaf: np.ndarray,
+    box_extent: float, *, periodic: bool = False,
+    root_extent: float | None = None, root_origin: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build symmetric Rule-B colleague CSR for *level_boxes*."""
     dim, n_lev = int(box_centers.shape[0]), int(level_boxes.size)
     empty = (
-        np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32),
-        np.empty(0, dtype=np.int32), np.empty((0, dim), dtype=np.int32),
+        np.empty(0, np.int32), np.zeros(1, np.int32),
+        np.empty(0, np.int32), np.empty((0, dim), np.int32),
     )
     if n_lev == 0 or bool(np.all(is_leaf[level_boxes])):
         return empty
@@ -376,13 +337,13 @@ def _find_colleagues_at_level(
     if periodic:
         r_ext = float(root_extent) if root_extent is not None else float(box_extent)
         r_org = (
-            np.asarray(root_origin, dtype=np.float64)
-            if root_origin is not None
+            np.asarray(root_origin, float) if root_origin is not None
             else (box_centers[:, 0] - 0.5 * r_ext)
         )
         n_per = max(1, round(r_ext / box_extent))
-        g_idx = np.rint((ctrs - (r_org + 0.5 * box_extent)[None, :]) / box_extent)
-        g_idx = g_idx.astype(np.int64) % n_per
+        g_idx = np.rint(
+            (ctrs - (r_org + 0.5 * box_extent)[None, :]) / box_extent
+        ).astype(np.int64) % n_per
         spans = np.full(dim, n_per, dtype=np.int64)
     else:
         n_per = 0
@@ -396,12 +357,10 @@ def _find_colleagues_at_level(
     keys = (g_idx if periodic else (g_idx + 1)) @ strides
     s_ord = np.argsort(keys)
     s_keys, pos_all = keys[s_ord], np.arange(n_lev, dtype=np.int32)
-    tol = 1.01 * box_extent
-    t_parts, s_parts, sid_parts = [], [], []
+    tol, t_parts, s_parts, sid_parts = 1.01 * box_extent, [], [], []
     offs = (
         np.array(np.meshgrid(*([(-1, 0, 1)] * dim), indexing="ij"), np.int64)
-        .reshape(dim, -1)
-        .T
+        .reshape(dim, -1).T
     )
     for off in offs:
         q_k = (
@@ -410,8 +369,7 @@ def _find_colleagues_at_level(
         )
         idx = np.searchsorted(s_keys, q_k)
         safe = np.where(idx < n_lev, idx, 0)
-        hit = (idx < n_lev) & (s_keys[safe] == q_k)
-        if not bool(np.any(hit)):
+        if not bool(np.any(hit := (idx < n_lev) & (s_keys[safe] == q_k))):
             continue
         pt, ps = pos_all[hit], s_ord[safe[hit]].astype(np.int32, copy=False)
         keep = ~(lev_leaf[pt] & lev_leaf[ps])
@@ -427,8 +385,9 @@ def _find_colleagues_at_level(
             )
     if not t_parts:
         return empty
-    t_a, s_a = np.concatenate(t_parts), np.concatenate(s_parts)
-    sid_a = np.concatenate(sid_parts)
+    t_a, s_a, sid_a = (
+        np.concatenate(t_parts), np.concatenate(s_parts), np.concatenate(sid_parts)
+    )
     act_p = np.unique(np.concatenate([t_a, s_a]))
     n_act = int(act_p.size)
     p2a = np.full(n_lev, -1, dtype=np.int32)
@@ -436,8 +395,7 @@ def _find_colleagues_at_level(
     t_act = p2a[t_a]
     ord_i = np.argsort(t_act, kind="stable")
     csr_s = np.zeros(n_act + 1, dtype=np.int32)
-    cnts = np.bincount(t_act[ord_i], minlength=n_act).astype(np.int32)
-    np.cumsum(cnts, out=csr_s[1:])
+    np.cumsum(np.bincount(t_act[ord_i], minlength=n_act), out=csr_s[1:])
     return (
         np.ascontiguousarray(level_boxes[act_p], dtype=np.int32),
         csr_s,
@@ -449,7 +407,6 @@ def _find_colleagues_at_level(
 def _build_cartesian_neighbors(
     spans: tuple[int, ...], *, periodic: bool = False
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Build per-axis ``(nbr_minus, nbr_plus)`` arrays for a Cartesian grid."""
     dim = len(spans)
     idx = np.arange(int(math.prod(spans)), dtype=np.int32)
     strides = [int(math.prod(spans[a + 1 :])) for a in range(dim)]
@@ -471,15 +428,9 @@ def _build_cartesian_neighbors(
 
 
 def _try_build_directional_neighbors(
-    active_boxes: np.ndarray,
-    box_centers: np.ndarray,
-    is_leaf: np.ndarray,
-    box_extent: float,
-    *,
-    periodic: bool = False,
-    root_extent: float | None = None,
+    active_boxes: np.ndarray, box_centers: np.ndarray, is_leaf: np.ndarray,
+    box_extent: float, *, periodic: bool = False, root_extent: float | None = None,
 ) -> tuple[np.ndarray, tuple[int, ...], list[np.ndarray], list[np.ndarray]] | None:
-    """Build Cartesian grid metadata if *active_boxes* form a complete lattice."""
     n_act = int(active_boxes.size)
     if n_act < (1 if periodic else 2) or np.any(is_leaf[active_boxes]):
         return None
@@ -493,10 +444,11 @@ def _try_build_directional_neighbors(
     spans = tuple(int(s) for s in (np.max(coords, axis=0) + 1))
     if int(math.prod(spans)) != n_act:
         return None
-    if periodic and root_extent is not None:
-        exp_n = max(1, round(float(root_extent) / box_extent))
-        if spans != (exp_n,) * dim:
-            return None
+    if (
+        periodic and root_extent is not None
+        and spans != (max(1, round(float(root_extent) / box_extent)),) * dim
+    ):
+        return None
     strides = np.array(
         [int(math.prod(spans[a + 1 :])) for a in range(dim)], np.int64
     )
@@ -504,23 +456,14 @@ def _try_build_directional_neighbors(
     if np.unique(f_keys).size != n_act:
         return None
     nm, np_ = _build_cartesian_neighbors(spans, periodic=periodic)
-    ordered = np.ascontiguousarray(
-        active_boxes[np.argsort(f_keys, kind="stable")], np.int32
-    )
-    return ordered, spans, nm, np_
+    ord_b = active_boxes[np.argsort(f_keys, kind="stable")]
+    return np.ascontiguousarray(ord_b, np.int32), spans, nm, np_
 
 
 def _try_hermitian_halfspace_axis(
-    k_1d: np.ndarray,
-    w_1d: np.ndarray,
-    *,
-    is_complex: bool,
-    dim: int,
-    n_out: int,
-    n_in: int,
-    eval_probe: Callable[[tuple[np.ndarray, ...]], np.ndarray],
+    k_1d: np.ndarray, w_1d: np.ndarray, *, is_complex: bool, dim: int, n_out: int,
+    n_in: int, eval_probe: Callable[[tuple[np.ndarray, ...]], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(k_last, w_last)`` sliced to the Hermitian half-space when exact."""
     n_pw = int(k_1d.size)
     if is_complex or n_pw < 3 or not (
         np.allclose(k_1d, -k_1d[::-1], atol=1e-12, rtol=1e-12)
@@ -553,16 +496,10 @@ def _try_hermitian_halfspace_axis(
 
 
 def _build_list1_leaf_pairs(
-    leaf_boxes: np.ndarray,
-    box_centers: np.ndarray,
-    box_levels: np.ndarray,
-    root_extent: float,
-    trav: Any | None,
-    queue: cl.CommandQueue | None = None,
-    *,
-    periodic: bool = False,
+    leaf_boxes: np.ndarray, box_centers: np.ndarray, box_levels: np.ndarray,
+    root_extent: float, trav: Any | None, queue: cl.CommandQueue | None = None,
+    *, periodic: bool = False,
 ) -> list[tuple[int, int]]:
-    """Return all List 1 leaf pairs ``(leaf_pos_t, leaf_pos_s)``."""
     n_leaves = int(leaf_boxes.size)
     b2l = np.full(int(box_levels.size), -1, dtype=np.int32)
     b2l[leaf_boxes] = np.arange(n_leaves, dtype=np.int32)
@@ -639,7 +576,6 @@ def _build_list1_leaf_pairs(
 def _dedup_shared_parent_devs(
     pa_hosts: list[np.ndarray | None], pa_devs: list[Any | None]
 ) -> Any | None:
-    """Return shared parent-slot array if all active octants match."""
     active = [(i, a) for i, a in enumerate(pa_hosts) if a is not None]
     if len(active) < 2 or not all(
         np.array_equal(active[0][1], a) for _, a in active[1:]

@@ -10,7 +10,6 @@ from functools import lru_cache
 from typing import Any, Literal
 
 import numpy as np
-from scipy.special import hankel1, k0
 
 from volumential.fmm.fast_volume_pareto.list1_engine import (
     FastSOGList1Engine,
@@ -37,13 +36,13 @@ from volumential.fmm.fast_volume_pareto.types import (
     pareto_native_c_available,
 )
 from volumential.fmm.list1_sog_table import _validate_kernel_and_param
+from volumential.kernels.registry import CANONICAL_KERNELS
 
 
 @lru_cache(maxsize=64)
 def _cached_unit_laplace_p2m_l2p(
     order: int, quad_order: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cached unit-cube Laplace ``(p2m_u, l2p_u)`` matrices for ``(order, q)``."""
     from volumential.fmm.exp_m2l import eval_regular_solid_harmonics
 
     pts, uw = _unit_gl_pts_w(3, int(quad_order))
@@ -57,7 +56,6 @@ def _build_sparse_level_m2l_plan_safe(
     level: int, coords: np.ndarray, ops: Any, work_dtype: np.dtype[Any], *,
     use_merge_shift: bool = True,
 ) -> Any:
-    """Build host 6-cone M2L plan supporting shallow and deep adaptive levels."""
     from volumential.fmm.exp_m2l import canonical_list2_cone_tables
     from volumential.fmm.fast_native_fmm import (
         _build_host_level_m2l_plan,
@@ -91,9 +89,16 @@ def _build_sparse_level_m2l_plan_safe(
                     cids.append(c_)
             sts[ti + 1] = len(sb)
         ntot += len(sb)
-        cones.append(_HostDirectCone(sts, _i32(sb), _i32(cids), len(sb)))
+        cones.append(
+            _HostDirectCone(
+                starts_dev=sts, sbox_dev=_i32(sb), cid_dev=_i32(cids),
+                n_pairs=len(sb),
+            )
+        )
     return _HostLevelM2LPlan(
-        level, nl, nl, ops, tuple(cones), None, None, None, None, ntot
+        level=level, n_src_lev=nl, n_tgt_lev=nl, ops=ops,
+        direct_cones=tuple(cones), merge_z_pos=None, merge_z_neg=None,
+        merge_y_pos=None, merge_y_neg=None, n_total_pairs=ntot,
     )
 
 
@@ -102,7 +107,6 @@ def _build_sparse_hierarchy_plan_safe(
     order: int, root_extent: float, kappa: float, work_dtype: np.dtype[Any],
     use_rsr: bool = True,
 ) -> Any:
-    """Build pure-host M2M/L2L plan without dense tables past level 7."""
     from volumential.fmm.exp_m2l import build_exp_rsr_m2m_operators
     from volumential.fmm.fast_native_fmm import (
         _build_host_hierarchy_plan,
@@ -112,8 +116,8 @@ def _build_sparse_hierarchy_plan_safe(
     if parent_level <= 7:
         return _build_host_hierarchy_plan(
             parent_level, parent_coords, child_coords, order=order,
-            root_extent=root_extent, kappa=kappa,
-            work_dtype=work_dtype, use_rsr=use_rsr,
+            root_extent=root_extent, kappa=kappa, work_dtype=work_dtype,
+            use_rsr=use_rsr,
         )
     nc = int(child_coords.shape[0])
     if nc == 0 or parent_coords.shape[0] == 0:
@@ -134,17 +138,21 @@ def _build_sparse_hierarchy_plan_safe(
         int(order),
         kappa_b_child=float(kappa) * float(root_extent) * 0.5 ** (parent_level + 1),
     )
+    z1, z3 = np.zeros((1, 1), dt), np.zeros((1, 1, 1), dt)
     return _HostHierarchyPlan(
-        parent_level, parent_level + 1, npar, nc, cids, cval, _i32(up), _i32(inv),
-        coct, cloc, np.zeros((1, 1), dt), np.zeros((1, 1, 1), dt),
-        np.zeros((1, 1, 1), np.int32), True, rsr,
+        parent_level=parent_level, child_level=parent_level + 1,
+        n_parents=npar, n_active_children=nc, child_ids_dev=cids,
+        child_valid_dev=cval, parent_local_ids_dev=_i32(up),
+        active_child_parent_dev=_i32(inv), active_child_oct_dev=coct,
+        active_child_dst_dev=cloc, t_m2m_dev=z1, t_l2l_val_dev=z3,
+        t_l2l_row_dev=np.zeros((1, 1, 1), np.int32),
+        use_rsr_m2m=True, rsr_ops=rsr,
     )
 
 
 def _run_rsr_step_impl(
     hp: Any, src: np.ndarray, dst: np.ndarray, use_native: bool, *, upward: bool
 ) -> None:
-    """Execute zero-JIT O(p^3) RSR M2M (upward) or L2L via Loopty or NumPy."""
     if hp.n_parents == 0 or (not upward and hp.n_active_children == 0):
         return
     rsr = hp.rsr_ops
@@ -185,8 +193,7 @@ def _run_rsr_step_impl(
             eo, oo = _i32(rsr.tz_l2l_ev_offs), _i32(rsr.tz_l2l_od_offs)
             ec, oc = _i32(rsr.tz_l2l_ev_cols), _i32(rsr.tz_l2l_od_cols)
             ev, ov = _f64(rsr.tz_l2l_ev_vals), _f64(rsr.tz_l2l_od_vals)
-            tzto = _i32(eo + oo)
-            cl, vl = [], []
+            tzto, cl, vl = _i32(eo + oo), [], []
             for r in range(nsh):
                 for a, b, acc in ((ec, oc, cl), (ev, ov, vl)):
                     for sl in (a[eo[r] : eo[r + 1]], b[oo[r] : oo[r + 1]]):
@@ -200,7 +207,7 @@ def _run_rsr_step_impl(
                 raw = np.empty((2, mi * npar, nsh))
                 kn(cur.reshape(1, mi * npar, nsh), sz_s, sz_p, tzc, tzv, cc, cv, raw)
                 cur = np.ascontiguousarray(np.concatenate([
-                    raw[0].reshape(npar, mi, nsh), raw[1].reshape(npar, mi, nsh)
+                    raw[0].reshape(npar, mi, nsh), raw[1].reshape(npar, mi, nsh),
                 ], 1))
             val = _f64(hp.child_valid_dev).reshape(npar, 8) != 0.0
             dst[cids[val]] += cur[val] * hp_v[None]
@@ -224,7 +231,6 @@ def _run_rsr_step_impl(
 def _run_level_m2l_impl(
     plan: Any, mp_lev: np.ndarray, loc_lev: np.ndarray, use_native: bool
 ) -> None:
-    """Execute zero-JIT 6-cone ExpM2L via Loopty Native-C or NumPy."""
     if plan.n_total_pairs == 0 or mp_lev.shape[0] == 0:
         return
     ops = plan.ops
@@ -233,9 +239,8 @@ def _run_level_m2l_impl(
     wcol, chim = _i32(ops.w_col_dev), _i32(ops.ch_is_imag_dev)
     rad_e = _f64(ops.rad_e2l_val_dev)
     ps = np.asarray([-1.0 if (math.isqrt(i) & 1) else 1.0 for i in range(nsh)])
-    rad_f, shch, shzp = (
-        _f64(rad_e * ps[None]), _i32(ops.sh_to_ch_dev), _f64(ops.sh_z_par_dev)
-    )
+    rad_f = _f64(rad_e * ps[None])
+    shch, shzp = _i32(ops.sh_to_ch_dev), _f64(ops.sh_z_par_dev)
     if use_native:
         from loopty import Rows
 
@@ -250,20 +255,19 @@ def _run_level_m2l_impl(
         rot_t, loc_r = np.empty((nb, nsh)), np.empty((nb, nsh))
     for ax in range(3):
         cp, cn = 2 * ax, 2 * ax + 1
-        hp_, hn_ = (
-            plan.direct_cones[cp].n_pairs > 0, plan.direct_cones[cn].n_pairs > 0
-        )
+        hp_ = plan.direct_cones[cp].n_pairs > 0
+        hn_ = plan.direct_cones[cn].n_pairs > 0
         if not (hp_ or hn_):
             continue
-        ne, rs = int(ops.rule.mode_counts_by_axis[ax]), _i32(ops.ring_starts_dev[ax])
+        ne = int(ops.rule.mode_counts_by_axis[ax])
+        rs = _i32(ops.ring_starts_dev[ax])
         azm = _f64(np.vstack([ops.az_m2e_re_dev[ax], ops.az_m2e_im_dev[ax]]))
         aze = _f64(ops.az_e2l_dev[ax].T)
         w_in = _f64(ops.w_z2y_dev if ax == 1 else ops.w_z2x_dev)
         w_out = _f64(ops.w_y2z_dev if ax == 1 else ops.w_x2z_dev)
         if use_native:
-            if ax == 0:
-                mp_f = mp_lev
-            else:
+            mp_f = mp_lev
+            if ax != 0:
                 k_ww(mp_lev, w_in, wcol, rot_t)
                 mp_f = rot_t
             rm = Rows(np.arange(ne, dtype=np.int32), offsets=rs)
@@ -289,8 +293,8 @@ def _run_level_m2l_impl(
                 k_wa(loc_r, w_out, wcol, loc_lev)
             continue
         mp_f = mp_lev if ax == 0 else np.sum(w_in[None] * mp_lev[:, wcol], 1)
-        la = np.zeros((nb, nsh))
-        nlam, nch, im_m = int(ops.n_lam), int(ops.n_ch), chim != 0
+        la, nlam, nch = np.zeros((nb, nsh)), int(ops.n_lam), int(ops.n_ch)
+        im_m = chim != 0
         for cid, csgn, act in ((cp, 1.0, hp_), (cn, -1.0, hn_)):
             if not act:
                 continue
@@ -298,8 +302,7 @@ def _run_level_m2l_impl(
             wc = np.zeros((nb, ne), np.complex128)
             vc = np.zeros((nb, ne), np.complex128)
             for j in range(nlam):
-                m0, m1 = int(rs[j]), int(rs[j + 1])
-                ring = np.zeros((nb, nch))
+                m0, m1, ring = int(rs[j]), int(rs[j + 1]), np.zeros((nb, nch))
                 np.add.at(ring.T, shch, (mp_f * (sgn * rad_f[j])[None]).T)
                 wc[:, m0:m1] = (
                     ring[:, ~im_m] @ azm[~im_m, m0:m1]
@@ -326,23 +329,12 @@ def _run_level_m2l_impl(
 def _eval_free_space_kernel(
     dim: int, kernel: str, param: float, diff: np.ndarray
 ) -> np.ndarray:
-    """Evaluate free-space 2D/3D Laplace/Yukawa/Helmholtz kernel."""
-    r = np.sqrt(np.sum(diff * diff, axis=-1))
-    if dim == 3:
-        if kernel == "laplace":
-            return _INV_4PI / r
-        c = -param if kernel == "yukawa" else 1j * param
-        return _INV_4PI * np.exp(c * r) / r
-    if kernel == "laplace":
-        return (-0.5 / math.pi) * np.log(r)
-    return (
-        (0.5 / math.pi) * k0(param * r)
-        if kernel == "yukawa" else 0.25j * hankel1(0, param * r)
+    return CANONICAL_KERNELS[kernel].fundamental_solution_numpy(
+        diff, dim=dim, param=None if kernel == "laplace" else param, diag_tol_sq=0.0
     )
 
 
 def _proxy_shell_points(dim: int, half_w: float, p_side: int) -> np.ndarray:
-    """Return proxy points on a 2D square perimeter or 3D cube surface."""
     t = np.linspace(-half_w, half_w, p_side)
     if dim == 2:
         return np.asarray([
@@ -352,8 +344,9 @@ def _proxy_shell_points(dim: int, half_w: float, p_side: int) -> np.ndarray:
     a, b = (g.ravel() for g in np.meshgrid(t, t, indexing="ij"))
     p, n = np.full_like(a, half_w), np.full_like(a, -half_w)
     pts = np.vstack([
-        np.column_stack(c)
-        for c in ((p, a, b), (n, a, b), (a, p, b), (a, n, b), (a, b, p), (a, b, n))
+        np.column_stack(c) for c in (
+            (p, a, b), (n, a, b), (a, p, b), (a, n, b), (a, b, p), (a, b, n),
+        )
     ])
     _, idx = np.unique(np.round(pts, 12), axis=0, return_index=True)
     return _f64(pts[np.sort(idx)])
@@ -389,6 +382,7 @@ class _KIFMMFarField:
         )
         self.chk_u = _proxy_shell_points(self.dim, 1.45, ps + int(is_h))
         self.n_eq = int(self.eq_u.shape[0])
+
         def _ac(a: Any) -> np.ndarray:
             return np.ascontiguousarray(a, dt)
 
@@ -422,16 +416,13 @@ class _KIFMMFarField:
             self._l2l[pl] = [_ac((cp @ g).T) for g in gl]
 
     def _ev(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
-        """Evaluate free-space kernel matrix ``G(x, y)``."""
         return _eval_free_space_kernel(
             self.dim, self.kernel, self.param, x[:, None] - y[None]
         )
 
     def _get_m2l(self, lev: int, delta: tuple[int, ...]) -> np.ndarray:
-        """Return cached M2L operator for offset *delta*."""
         cache = self._m2l.setdefault(lev, {})
-        mat = cache.get(delta)
-        if mat is None:
+        if (mat := cache.get(delta)) is None:
             h = self.tree.root_extent * (0.5**lev)
             g = self._ev(
                 (h * np.asarray(delta, float))[None] + h * self.eq_u, h * self.eq_u
@@ -493,10 +484,10 @@ class _KIFMMFarField:
                 for is_m2p, grp in ((True, tr.list3_m2p), (False, tr.list4_p2l)):
                     for g in range(int(grp.tgt_ids.size)):
                         tid = int(grp.tgt_ids[g])
-                        acc = np.zeros(self.n_eq, wdt) if not is_m2p else None
-                        for ip in range(
-                            int(grp.group_starts[g]), int(grp.group_starts[g + 1])
-                        ):
+                        acc = None if is_m2p else np.zeros(self.n_eq, wdt)
+                        g0 = int(grp.group_starts[g])
+                        g1 = int(grp.group_starts[g + 1])
+                        for ip in range(g0, g1):
                             sid = int(grp.src_ids[ip])
                             li, bi = (tid, sid) if is_m2p else (sid, tid)
                             lp = (
@@ -508,10 +499,10 @@ class _KIFMMFarField:
                                 out[tid] += self._ev(lp, ep) @ mp[sid]
                             else:
                                 assert acc is not None
-                                wf = (tr.leaf_h[sid] ** d) * self.unit_w * f_2d[sid]
-                                acc += self._ev(ep, lp) @ wf
-                        if not is_m2p:
-                            assert acc is not None
+                                acc += self._ev(ep, lp) @ (
+                                    (tr.leaf_h[sid] ** d) * self.unit_w * f_2d[sid]
+                                )
+                        if acc is not None:
                             loc[tid] += self._loc_pinv[int(tr.box_level[tid])] @ acc
         for lv, (lids, _) in same_topos.items():
             if lv >= 2:
@@ -532,8 +523,7 @@ class FastSOGVolumeFMM:
         t0 = time.perf_counter()
         kind, param, dtype = _validate_kernel_and_param(kernel, kappa)
         self.tree, self.dim, self.quad_order = tree, tree.dim, int(quad_order)
-        self.n_q = self.quad_order**self.dim
-        self.kernel, self.dtype = kind, dtype
+        self.n_q, self.kernel, self.dtype = self.quad_order**self.dim, kind, dtype
         self.kappa, self.tol = param, float(tol)
         self.backend: ParetoBackend = backend
         self.n_leaves, self.n_dof = tree.n_leaves, tree.n_leaves * self.n_q
@@ -580,8 +570,7 @@ class FastSOGVolumeFMM:
 
         if self._use_kifmm:
             self._kifmm = _KIFMMFarField(
-                tree, self.kernel, self.kappa, self.tol,
-                self._unit_pts, self._unit_w,
+                tree, self.kernel, self.kappa, self.tol, self._unit_pts, self._unit_w
             )
             self.n_sh = self._kifmm.n_eq
         elif self._has_far:
@@ -602,10 +591,12 @@ class FastSOGVolumeFMM:
                 bp = max(bp, 27 if self.tol <= 2e-10 else 25)
             if need_c:
                 bp = max(
-                    bp, min(math.ceil(math.log(0.1 * self.tol) / math.log(0.36)),
-                            _MAX_C_SH_P)
+                    bp, min(
+                        math.ceil(math.log(0.1 * self.tol) / math.log(0.36)),
+                        _MAX_C_SH_P,
+                    )
                 )
-            self.order, self.n_sh = int(bp if order is None else order), 0
+            self.order = int(bp if order is None else order)
             self.n_sh = (self.order + 1) ** 2
             wdt, m2lt = np.dtype(np.float64), max(1e-13, 0.25 * self.tol)
             for lv in range(2, tree.n_levels):
@@ -620,8 +611,7 @@ class FastSOGVolumeFMM:
                         use_merge_shift=use_merge_shift,
                     )
             for pl in range(2, tree.max_level):
-                p0, p1 = int(tree.level_starts[pl]), int(tree.level_starts[pl + 1])
-                c1 = int(tree.level_starts[pl + 2])
+                p0, p1, c1 = (int(tree.level_starts[pl + k]) for k in (0, 1, 2))
                 if p1 > p0 and c1 > p1:
                     hp = _build_sparse_hierarchy_plan_safe(
                         pl, tree.box_coords[p0:p1], tree.box_coords[p1:c1],
@@ -657,7 +647,6 @@ class FastSOGVolumeFMM:
         self, grp: CSRPairGroup, sh_arr: np.ndarray, lf_arr: np.ndarray, *,
         is_m2p: bool,
     ) -> None:
-        """Pure-NumPy fallback for adaptive List-3 M2P and List-4 P2L."""
         from volumential.fmm.exp_m2l import (
             _scaled_spherical_kn_ratio,
             eval_real_spherical_harmonics,
@@ -702,7 +691,7 @@ class FastSOGVolumeFMM:
             u_im = self.solve(np.ascontiguousarray(f_2d.imag, np.float64))
             return (u_re + 1j * u_im).reshape(osh)
         tt0, tr = time.perf_counter(), self.tree
-        out = np.zeros((self.n_leaves, self.n_q), dtype=dt)
+        out = np.zeros((self.n_leaves, self.n_q), dt)
 
         t0 = time.perf_counter()
         flops = _apply_tree_same_level_sog(
@@ -720,15 +709,15 @@ class FastSOGVolumeFMM:
             )
             for dn, grp in c_grps:
                 flops += _apply_tree_cross_group_sog(
-                    dn, grp, tr.root_extent, self._unit_sog,
-                    self._sog_by_level, f_2d, out, self.backend,
+                    dn, grp, tr.root_extent, self._unit_sog, self._sog_by_level,
+                    f_2d, out, self.backend,
                 )
             p2p = tr.list34_p2p
             if p2p.n_pairs > 0:
                 can_c = (
                     self.dim == 3 and self.kernel != "helmholtz"
-                    and not np.iscomplexobj(f_2d)
-                    and self.backend in ("auto", "c") and pareto_native_c_available()
+                    and not np.iscomplexobj(f_2d) and self.backend in ("auto", "c")
+                    and pareto_native_c_available()
                 )
                 if can_c:
                     from loopty import Rows
@@ -739,8 +728,8 @@ class FastSOGVolumeFMM:
 
                     rs = Rows(_i32(p2p.src_ids), offsets=_i32(p2p.group_starts))
                     native_c_pareto_kernel(
-                        "smooth_p2p", "<f8", is_yukawa=(self.kappa > 0.0),
-                        parallel=True,
+                        "smooth_p2p", "<f8",
+                        is_yukawa=(self.kappa > 0.0), parallel=True,
                     )(
                         _i32(p2p.tgt_ids), rs, self._unit_pts, self._unit_w,
                         tr.leaf_centers, tr.leaf_h, float(self.kappa), f_2d, out,
@@ -750,9 +739,9 @@ class FastSOGVolumeFMM:
                     for g in range(int(p2p.tgt_ids.size)):
                         tl = int(p2p.tgt_ids[g])
                         tp = tr.leaf_centers[tl][None] + tr.leaf_h[tl] * up
-                        for ip in range(
-                            int(p2p.group_starts[g]), int(p2p.group_starts[g + 1])
-                        ):
+                        g0 = int(p2p.group_starts[g])
+                        g1 = int(p2p.group_starts[g + 1])
+                        for ip in range(g0, g1):
                             sl = int(p2p.src_ids[ip])
                             sp = tr.leaf_centers[sl][None] + tr.leaf_h[sl] * up
                             wf = (
@@ -790,8 +779,8 @@ class FastSOGVolumeFMM:
                     if dst is None else dst
                 )
                 native_c_pareto_kernel(
-                    "batched_matmul", "<f8", accumulate=(dst is not None),
-                    parallel=(a.shape[0] >= 4),
+                    "batched_matmul", "<f8",
+                    accumulate=(dst is not None), parallel=(a.shape[0] >= 4),
                 )(a, b, o)
                 return o
 
@@ -801,13 +790,12 @@ class FastSOGVolumeFMM:
                     if upward else range(2, tr.max_level)
                 )
                 for pl in lvs:
-                    hp = self._hier_plans.get(pl)
-                    if hp is None:
+                    if (hp := self._hier_plans.get(pl)) is None:
                         continue
-                    p0, p1 = int(tr.level_starts[pl]), int(tr.level_starts[pl + 1])
-                    c0, c1 = p1, int(tr.level_starts[pl + 2])
-                    s_s, d_s = (slice(c0, c1), slice(p0, p1)) if upward else (
-                        slice(p0, p1), slice(c0, c1)
+                    p0, p1, c1 = (int(tr.level_starts[pl + k]) for k in (0, 1, 2))
+                    s_s, d_s = (
+                        (slice(p1, c1), slice(p0, p1)) if upward
+                        else (slice(p0, p1), slice(p1, c1))
                     )
                     buf = np.ascontiguousarray(arr[d_s])
                     _run_rsr_step_impl(
@@ -839,15 +827,15 @@ class FastSOGVolumeFMM:
                 flops += int(plan.n_total_pairs) * self.n_sh * 8
             if not tr.is_uniform:
                 for is_m2p, kl, gl in (
-                    (True, "m2p", tr.list3_m2p), (False, "p2l", tr.list4_p2l)
+                    (True, "m2p", tr.list3_m2p), (False, "p2l", tr.list4_p2l),
                 ):
                     if gl.n_pairs == 0:
                         continue
                     if use_c:
                         rs = Rows(_i32(gl.src_ids), offsets=_i32(gl.group_starts))
                         kn = native_c_pareto_kernel(
-                            f"sh_{kl}", "<f8", is_yukawa=(self.kappa > 0.0),
-                            parallel=True,
+                            f"sh_{kl}", "<f8",
+                            is_yukawa=(self.kappa > 0.0), parallel=True,
                         )
                         if is_m2p:
                             kn(
@@ -858,8 +846,8 @@ class FastSOGVolumeFMM:
                         else:
                             kn(
                                 _i32(gl.tgt_ids), rs, self._unit_pts, self._unit_w,
-                                tr.box_centers, tr.box_h, tr.leaf_centers,
-                                tr.leaf_h, float(self.kappa), *self._sh_t, loc, f_2d,
+                                tr.box_centers, tr.box_h, tr.leaf_centers, tr.leaf_h,
+                                float(self.kappa), *self._sh_t, loc, f_2d,
                             )
                     else:
                         self._eval_sh_csr_numpy(
@@ -877,8 +865,7 @@ class FastSOGVolumeFMM:
                     else:
                         out[lids] += _bmm(ls, self._l2p_mats_t[lv])
                     flops += 2 * int(lids.size) * self.n_q * self.n_sh
-        t_far = time.perf_counter() - t0
-        ttot = time.perf_counter() - tt0
+        t_far, ttot = time.perf_counter() - t0, time.perf_counter() - tt0
         self.last_timing = ParetoVolumeTiming(
             self.setup_time_s, t_near, t_far, t_cross, ttot, flops,
             (flops / max(ttot, 1e-12)) * 1e-9, _read_vmhwm_mb(),
