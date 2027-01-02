@@ -204,6 +204,26 @@ class NearFieldPayloadCacheMixin:
         return GradedDenseFold.from_orbit_data(**kwargs)
 
 
+def _validate_plain_list1_fold(wrangler: Any) -> None:
+    if wrangler.list1_extra_kwargs.get("list1_fold") is not True:
+        return
+    dim = int(wrangler.tree.dimensions)
+    l1_be = wrangler.list1_extra_kwargs.get("list1_backend", "auto")
+    l1_tr = wrangler.list1_extra_kwargs.get("list1_transform", "auto")
+    checks = (
+        (dim != 3, f"requires dim=3, got dim={dim}"),
+        (int(getattr(wrangler, "potential_kind", 1)) != 1, "requires potential_kind=1"),
+        (l1_be != "auto", f"requires list1_backend='auto', got {l1_be!r}"),
+        (l1_tr != "auto", f"requires list1_transform='auto', got {l1_tr!r}"),
+        (not native_c_available(), "needs a working C99 compiler"),
+    )
+    for bad, msg in checks:
+        if bad:
+            raise List1FoldUnsupportedError(
+                f"list1_fold=True on plain List 1 {msg}"
+            )
+
+
 class _FPNDWranglerBase(
     ExpansionWranglerInterface, NearFieldPayloadCacheMixin, List4UpsamplingMixin,
 ):
@@ -247,25 +267,6 @@ class _FPNDWranglerBase(
             )
         )
         self._init_nearfield_caches(list1_extra_kwargs)
-
-    def _validate_plain_list1_fold(self) -> None:
-        if self.list1_extra_kwargs.get("list1_fold") is not True:
-            return
-        dim = int(self.tree.dimensions)
-        l1_be = self.list1_extra_kwargs.get("list1_backend", "auto")
-        l1_tr = self.list1_extra_kwargs.get("list1_transform", "auto")
-        checks = (
-            (dim != 3, f"requires dim=3, got dim={dim}"),
-            (int(getattr(self, "potential_kind", 1)) != 1, "requires potential_kind=1"),
-            (l1_be != "auto", f"requires list1_backend='auto', got {l1_be!r}"),
-            (l1_tr != "auto", f"requires list1_transform='auto', got {l1_tr!r}"),
-            (not native_c_available(), "needs a working C99 compiler"),
-        )
-        for bad, msg in checks:
-            if bad:
-                raise List1FoldUnsupportedError(
-                    f"list1_fold=True on plain List 1 {msg}"
-                )
 
     def _init_pde_conforming(
         self, pde_conforming: Any, engine_cls: type, *,
@@ -312,7 +313,7 @@ class _FPNDWranglerBase(
         self._pde_defer_list1_decode = self._pde_driver_pass_active = False
         self._driver_skip_empty_stage_alloc = self._last_stage_zero = False
         if self.pde_conforming is None:
-            self._validate_plain_list1_fold()
+            _validate_plain_list1_fold(self)
             return
         ok, reason = engine_cls.check_compatibility(self)
         self.pde_conforming_refusal = None if ok else reason
@@ -341,7 +342,7 @@ class _FPNDWranglerBase(
             raise List1FoldUnsupportedError(
                 f"list1_fold=True not supported for this setup: {reason}"
             )
-        self._validate_plain_list1_fold()
+        _validate_plain_list1_fold(self)
 
     @property
     def list1_fold_plans(self) -> tuple[Any, ...]:
