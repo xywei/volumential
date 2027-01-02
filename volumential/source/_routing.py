@@ -131,8 +131,9 @@ def _interpolate_impl(self, actx, field, targets) -> Any:
                   actx.queue, self._extract_target_coords_host(actx, targets)))
         if rt.out_box_indices.size > 0:
             raise ValueError(
-                f"interpolate requires interior targets; {rt.out_box_indices.size}"
-                f"/{rt.n_targets} lie outside the bounding box."
+                "interpolate requires all targets to lie inside the volume "
+                f"bounding box; {rt.out_box_indices.size}/{rt.n_targets} lie "
+                "outside."
             )
         q, (tree, trav), outs = actx.queue, self._ensure_tree_and_traversal(), []
         for comp in comps:

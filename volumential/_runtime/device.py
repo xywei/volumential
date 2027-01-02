@@ -454,7 +454,15 @@ class SumpyTimingFuture:
         markers: tuple[cl.Event, cl.Event] | None = None,
     ) -> None:
         self.queue, self.events = queue, [e for e in events if e is not None]
-        self.markers = (markers[0], markers[1]) if markers is not None else None
+        if markers is None:
+            self.markers = None
+        else:
+            m_seq = tuple(markers)
+            if len(m_seq) != 2:
+                raise ValueError(
+                    f"markers must be a (start, end) 2-tuple, got {len(m_seq)}"
+                )
+            self.markers = (m_seq[0], m_seq[1])
 
     def _profiling_enabled(self) -> bool:
         return bool(

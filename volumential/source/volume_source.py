@@ -289,8 +289,11 @@ class VolumePotentialSource(LayerPotentialSourceBase):
         if unk := sorted(
             set(self._extra_kwargs) - _h._BACKEND_EXTRA_KWARGS[backend]
         ):
-            warnings.warn(f"backend={backend!r} ignores extra_kwargs {unk}",
-                          UserWarning, stacklevel=2)
+            warnings.warn(
+                f"VolumePotentialSource(backend={backend!r}) does not use "
+                f"extra_kwargs keys {unk}; they will be ignored.",
+                UserWarning, stacklevel=2,
+            )
         if _discr is None:
             discr, lp = _build_discr(actx, self._boxtree, self._q_order)
             super().__init__(discr)

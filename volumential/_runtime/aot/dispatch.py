@@ -305,10 +305,13 @@ def core_kernel_dispatch_bundles(
         transpose_2d_kernel,
     )
 
+    def _mk(lp: str) -> Callable[[Any], Any]:
+        return lambda s: s.parallel(s.loop(lp))
+
     return {
         k: make_kernel_dispatch_bundle(
             knl, targets=targets,
-            schedule_factory=(lambda s, _lp=lp: s.parallel(s.loop(_lp))),
+            schedule_factory=_mk(lp),
             max_cache_entries=max_cache_entries, name=f"volumential_{k}",
         )
         for k, knl, lp in (

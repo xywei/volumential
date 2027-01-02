@@ -39,7 +39,10 @@ class UniformBoxes:
         if not np.isfinite(sizes).all() or h <= 0:
             raise ValueError("nodes must be finite and boxes must have a size")
         if np.abs(sizes - h).max() > 1e-9 * h:
-            raise NotImplementedError("all boxes must be cubes of one size")
+            raise NotImplementedError(
+                "all boxes must be cubes of one size; "
+                "adaptive meshes are not supported yet"
+            )
         self.lower = 0.5 * (lo + hi) - 0.5 * h
         loc = np.abs(
             (by_box[0] - self.lower[0])[:, :, None] / h - UNIT_NODES
