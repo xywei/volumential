@@ -74,8 +74,9 @@ def _run_hier_general_host(
     upward: bool,
 ) -> None:
     t_oct = (
-        hplan.t_m2m_by_oct_host if upward
-        else (hplan.t_l2l_by_oct_host or hplan.t_m2m_by_oct_host)
+        hplan.t_m2m_by_oct_host
+        if upward or hplan.t_l2l_by_oct_host is None
+        else hplan.t_l2l_by_oct_host
     )
     assert (
         t_oct is not None
