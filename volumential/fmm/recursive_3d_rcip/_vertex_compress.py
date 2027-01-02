@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
@@ -12,269 +11,209 @@ from typing import Any
 import numpy as np
 from scipy.linalg import lu_factor, lu_solve
 
-from volumential.fmm.recursive_3d_rcip._vertex_quad import (
-    _assemble_quad_group_mat,
-    _build_cluster_step_ops,
-    _cluster_at_origin,
-    _cluster_shell_quads,
-    _edge_cluster_dihedral_and_ratio,
-    _eval_face_quad_block,
-    _eval_face_quad_nodes,
-)
-from volumential.fmm.recursive_3d_rcip.primitives import (
-    barycentric_lagrange_matrix,
-    gl_panel,
-)
-from volumential.fmm.recursive_3d_rcip.redheffer import (
-    RedhefferScattering,
-    build_rcip_redheffer_step,
-    redheffer_apply,
-    redheffer_apply_level,
-    redheffer_power_table,
-    schur_rcip_step,
-)
-from volumential.fmm.recursive_3d_rcip.vertex_domains import VertexCluster3D
+from . import _vertex_quad as _vq, primitives as _pr, redheffer as _rh
 
+
+def _work_rec(nc, ns, nsc=0, nst=0, ured=0, nso=0, *, nw=None, pw=None, nws=None):
+    d = {
+        "n_c": nc, "n_s": ns, "n_schur_steps": nsc,
+        "n_redheffer_stars": nst, "used_redheffer": ured, "n_seam_outer": nso,
+    }
+    if nw is not None:
+        d.update({"n_2d_wedges": nw, "n_2d_wedge_p": pw, "n_2d_wedge_steps": nws})
+    return d
 
 def compute_adaptive_vertex_depth(
-    min_dihedral_rad: float,
-    base_n_sub: int = 22,
-    base_n_edge: int = 20,
-    max_extra_levels: int = 12,
+    min_dihedral_rad: float, base_n_sub: int = 22,
+    base_n_edge: int = 20, max_extra_levels: int = 12,
 ) -> tuple[int, int]:
     """Choose adaptive vertex and across-edge dyadic depth from sharpest dihedral."""
     if not (0.0 < min_dihedral_rad < 2.0 * math.pi):
         raise ValueError(
-            f"min_dihedral_rad must lie in (0, 2*pi), got {min_dihedral_rad}"
+            f"min_dihedral_rad must lie in (0, 2*pi), got {min_dihedral_rad}",
         )
     if base_n_sub < 2 or base_n_edge < 2:
         raise ValueError("base_n_sub and base_n_edge must be >= 2")
-    theta_eff = min(
-        min_dihedral_rad, 2.0 * math.pi - min_dihedral_rad, 0.5 * math.pi
+    th = min(min_dihedral_rad, 2.0 * math.pi - min_dihedral_rad, 0.5 * math.pi)
+    extra = min(
+        max_extra_levels,
+        max(0, math.ceil(2 * math.log2(1.0 / max(math.sin(th), 0.12)))),
     )
-    sin_eff = max(math.sin(theta_eff), 0.12)
-    extra = min(max_extra_levels, max(0, math.ceil(2.0 * math.log2(1.0 / sin_eff))))
     return int(base_n_sub + extra), int(base_n_edge + extra)
 
-
 def _build_rhs_schur_levels(
-    r_base_m: np.ndarray,
-    q_pows_m: Sequence[RedhefferScattering],
-    a_lap_m: np.ndarray | None,
-    b_lap_m: np.ndarray | None,
-    d_lap_m: np.ndarray | None,
-    recon_full_m: Sequence[tuple[Any, ...]],
-    n_deep_m: int,
-    n_sub_m: int,
-    l_rhs_req: int,
-) -> tuple[list[tuple[Any, ...]], np.ndarray | None, float]:
-    """Assemble exact bottom-up Schur RHS levels on top dyadic vertex shells."""
+    r_base_m, q_pows_m, a_lap_m, b_lap_m, d_lap_m,
+    recon_full_m, n_deep_m, n_sub_m, l_rhs_req,
+):
     l_use = (
         min(l_rhs_req, len(recon_full_m) + n_deep_m)
-        if (l_rhs_req > 0 and n_sub_m >= 3)
-        else 0
+        if (l_rhs_req > 0 and n_sub_m >= 3) else 0
     )
     if l_use <= 0:
         return [], None, 1.0
-    levels_out: list[tuple[Any, ...]] = []
-    r_base_out: np.ndarray | None = None
-    n_rec = len(recon_full_m)
+    lvls, r_out, n_rec = [], None, len(recon_full_m)
     for k in range(l_use):
         if k < n_rec:
-            r_in_k, r_k, a_k, b_k, d_k, r_in_s, r_out_s = recon_full_m[n_rec - 1 - k]
+            rik, rk, ak, bk, dk, r0, r1 = recon_full_m[n_rec - 1 - k]
         else:
-            assert (
-                a_lap_m is not None and b_lap_m is not None and d_lap_m is not None
-            )
-            m_rem = n_deep_m - (k - n_rec)
-            r_k = redheffer_apply_level(m_rem, r_base_m, q_pows_m)
-            r_in_k = redheffer_apply_level(m_rem - 1, r_base_m, q_pows_m)
-            a_k, b_k, d_k = a_lap_m, b_lap_m, d_lap_m
-            r_in_s, r_out_s = 2.0 ** (-k - 1), 2.0 ** (-k)
-        r_in_a = r_in_k @ a_k
-        s_lu = lu_factor(d_k - b_k @ r_in_a)
-        levels_out.append((r_k, r_in_a, b_k, a_k, s_lu, r_in_s, r_out_s))
-        r_base_out = r_in_k
-    return levels_out, r_base_out, float(2.0 ** (-l_use))
-
+            mr = n_deep_m - (k - n_rec)
+            rk = _rh.redheffer_apply_level(mr, r_base_m, q_pows_m)
+            rik = _rh.redheffer_apply_level(mr - 1, r_base_m, q_pows_m)
+            ak, bk, dk = a_lap_m, b_lap_m, d_lap_m
+            r0, r1 = 2.0 ** (-k - 1), 2.0 ** (-k)
+        ria = rik @ ak
+        lvls.append((rk, ria, bk, ak, lu_factor(dk - bk @ ria), r0, r1))
+        r_out = rik
+    return lvls, r_out, float(2.0 ** (-l_use))
 
 def _run_dyadic_vertex_recursion(
-    *,
-    is_scale_inv: bool,
-    q_cb_fn: Callable[[float], Sequence[Any]],
-    q_o_fn: Callable[[float, float], Sequence[Any]],
-    gmat_fn: Callable[..., np.ndarray],
-    p_step: np.ndarray,
-    pw_step: np.ndarray,
-    n_c: int,
-    n_s: int,
-    n_sub_eff: int,
-    pde: str,
-    param: float,
-    dtype: Any,
-    use_doubling: bool,
-    n_outer_scale_inv: int,
-    l_top_curved: int | None,
-    l_rhs_req: int,
-    add_dm: Callable[[np.ndarray, int], None] | None = None,
-    store_x1: bool = False,
-) -> dict[str, Any]:
-    """Unified scale-invariant/curved Schur + Redheffer + exact-RHS recursion."""
-    n_per = n_c + n_s
-    h0 = 2.0 ** (-n_sub_eff)
-    recon_steps: list[tuple[Any, ...]] = []
-    recon_full: list[tuple[Any, ...]] = []
-    q_pows: list[RedhefferScattering] = []
-    a_lap: np.ndarray | None = None
-    b_lap: np.ndarray | None = None
-    d_lap: np.ndarray | None = None
+    *, is_scale_inv, q_cb_fn, q_o_fn, gmat_fn, p_step, pw_step,
+    n_c, n_s, n_sub_eff, pde, param, dtype, use_doubling,
+    n_outer_scale_inv, l_top_curved, l_rhs_req, add_dm=None, store_x1=False,
+):
+    n_per, h0 = n_c + n_s, 2.0 ** (-n_sub_eff)
+    rsteps, rfull, qpows = [], [], []
+    a_lap = b_lap = d_lap = None
     n_stars = used_red = n_schur = n_doubled = 0
 
-    def _lap_blocks(
-        r_ref: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        q_cb_r, q_o_r = q_cb_fn(r_ref), q_o_fn(2.0 * r_ref, 4.0 * r_ref)
-        d_l = (
-            np.eye(n_s) - 2.0 * gmat_fn(q_o_r, q_o_r, "laplace", 0.0, same=True)
-        ).astype(dtype)
-        m_b = (
-            np.eye(n_per) - 2.0 * gmat_fn(q_cb_r, q_cb_r, "laplace", 0.0, same=True)
-        ).astype(dtype)
+    def _lap_b(rr):
+        qcb, qo = q_cb_fn(rr), q_o_fn(2.0 * rr, 4.0 * rr)
+        dl = (
+            np.eye(n_s, dtype=dtype)
+            - 2 * gmat_fn(qo, qo, "laplace", 0.0, same=True)
+        )
+        mb = np.eye(n_per, dtype=dtype) - 2 * gmat_fn(
+            qcb, qcb, "laplace", 0.0, same=True,
+        )
         if add_dm is not None:
-            add_dm(d_l, 0)
-            add_dm(m_b, n_c)
-        a_l = (-2.0 * gmat_fn(q_cb_r, q_o_r, "laplace", 0.0)).astype(dtype)
-        b_l = (-2.0 * gmat_fn(q_o_r, q_cb_r, "laplace", 0.0)).astype(dtype)
-        return m_b, a_l, b_l, d_l
+            add_dm(dl, 0)
+            add_dm(mb, n_c)
+        al = (-2 * gmat_fn(qcb, qo, "laplace", 0.0)).astype(dtype)
+        bl = (-2 * gmat_fn(qo, qcb, "laplace", 0.0)).astype(dtype)
+        return mb, al, bl, dl
 
-    def _do_step(
-        r_cur_s: np.ndarray,
-        a_k: np.ndarray,
-        b_k: np.ndarray,
-        d_k: np.ndarray,
-        rad_s: float,
-    ) -> np.ndarray:
+    def _step(rc, ak, bk, dk, rs):
         nonlocal n_schur
-        r_prev = r_cur_s.copy()
-        r_nxt, x2 = schur_rcip_step(r_cur_s, a_k, b_k, d_k, p_step, pw_step)
+        rn, x2 = _rh.schur_rcip_step(rc, ak, bk, dk, p_step, pw_step)
         n_schur += 1
-        r0, r1 = 2.0 * rad_s, 4.0 * rad_s
-        if store_x1:
-            recon_steps.append((r_nxt[:n_c, :].copy(), x2, a_k, r0, r1))
-        else:
-            recon_steps.append((x2, a_k, r0, r1))
-        recon_full.append((r_prev, r_nxt.copy(), a_k, b_k, d_k, r0, r1))
-        return r_nxt
+        r0, r1 = 2.0 * rs, 4.0 * rs
+        rsteps.append(
+            (rn[:n_c, :].copy(), x2, ak, r0, r1) if store_x1 else (x2, ak, r0, r1),
+        )
+        rfull.append((rc.copy(), rn.copy(), ak, bk, dk, r0, r1))
+        return rn
 
-    if is_scale_inv:
-        n_outer = n_outer_scale_inv
-        n_deep = (n_sub_eff - 1) - n_outer
-        m_base, a_lap, b_lap, d_lap = _lap_blocks(0.25)
-        if pde != "laplace" and n_deep == 0:
-            q_cb_h = q_cb_fn(h0)
-            m_base = m_base - 2.0 * gmat_fn(
-                q_cb_h, q_cb_h, pde, param, same=True, diff=True
+    n_out = (
+        n_outer_scale_inv if is_scale_inv
+        else (min(n_sub_eff - 1, l_top_curved) if l_top_curved is not None
+              else n_sub_eff - 1)
+    )
+    n_deep = (n_sub_eff - 1) - n_out
+    can_dbl = (
+        n_deep >= 4 and use_doubling and (is_scale_inv or l_top_curved is not None)
+    )
+    if is_scale_inv or can_dbl:
+        m_base, a_lap, b_lap, d_lap = _lap_b(0.25 if is_scale_inv else h0)
+        if is_scale_inv and pde != "laplace" and n_deep == 0:
+            qcbh = q_cb_fn(h0)
+            m_base = m_base - 2 * gmat_fn(
+                qcbh, qcbh, pde, param, same=True, diff=True,
             )
         r_base = np.linalg.inv(m_base)
-        if n_deep >= 4 and use_doubling:
-            q_pows, q_acc, n_stars = redheffer_power_table(
-                build_rcip_redheffer_step(a_lap, b_lap, d_lap, p_step, pw_step),
-                n_deep,
+        if can_dbl:
+            step = _rh.build_rcip_redheffer_step(
+                a_lap, b_lap, d_lap, p_step, pw_step,
             )
-            r_cur = redheffer_apply(q_acc, r_base)
-            used_red, n_doubled, rad = 1, n_deep, h0 * (2.0**n_deep)
+            qpows, qacc, n_stars = _rh.redheffer_power_table(step, n_deep)
+            r_cur, used_red, n_doubled = _rh.redheffer_apply(qacc, r_base), 1, n_deep
+            rad = h0 * (2.0**n_deep)
         else:
             r_cur, rad = r_base.copy(), h0
             for _ in range(n_deep):
-                r_cur = _do_step(r_cur, a_lap, b_lap, d_lap, rad)
+                r_cur = _step(r_cur, a_lap, b_lap, d_lap, rad)
                 rad *= 2.0
             n_deep = 0
-        for _ in range(n_outer):
-            q_cb, q_o = q_cb_fn(rad), q_o_fn(2.0 * rad, 4.0 * rad)
-            a_k = a_lap - 2.0 * gmat_fn(q_cb, q_o, pde, param, diff=True)
-            b_k = b_lap - 2.0 * gmat_fn(q_o, q_cb, pde, param, diff=True)
-            d_k = d_lap - 2.0 * gmat_fn(q_o, q_o, pde, param, same=True, diff=True)
-            r_cur = _do_step(r_cur, a_k, b_k, d_k, rad)
-            rad *= 2.0
     else:
-        n_outer = (
-            min(n_sub_eff - 1, l_top_curved)
-            if l_top_curved is not None
-            else (n_sub_eff - 1)
+        n_deep, n_out, q0 = 0, n_sub_eff - 1, q_cb_fn(h0)
+        m_base = np.eye(n_per, dtype=dtype) - 2 * gmat_fn(
+            q0, q0, pde, param, same=True,
         )
-        n_deep = (n_sub_eff - 1) - n_outer
-        if n_deep >= 4 and use_doubling and l_top_curved is not None:
-            m_base, a_lap, b_lap, d_lap = _lap_blocks(h0)
-            r_base = np.linalg.inv(m_base)
-            q_pows, q_acc, n_stars = redheffer_power_table(
-                build_rcip_redheffer_step(a_lap, b_lap, d_lap, p_step, pw_step),
-                n_deep,
-            )
-            r_cur = redheffer_apply(q_acc, r_base)
-            used_red, n_doubled, rad = 1, n_deep, h0 * (2.0**n_deep)
+        if add_dm is not None:
+            add_dm(m_base, n_c)
+        r_base = np.linalg.inv(m_base)
+        r_cur, rad = r_base.copy(), h0
+    for _ in range(n_out):
+        qcb, qo = q_cb_fn(rad), q_o_fn(2.0 * rad, 4.0 * rad)
+        if is_scale_inv:
+            ak = a_lap - 2 * gmat_fn(qcb, qo, pde, param, diff=True)
+            bk = b_lap - 2 * gmat_fn(qo, qcb, pde, param, diff=True)
+            dk = d_lap - 2 * gmat_fn(qo, qo, pde, param, same=True, diff=True)
         else:
-            n_deep, n_outer = 0, n_sub_eff - 1
-            q_cb0 = q_cb_fn(h0)
-            m_base = np.eye(n_per, dtype=dtype) - 2.0 * gmat_fn(
-                q_cb0, q_cb0, pde, param, same=True
+            ak = -2 * gmat_fn(qcb, qo, pde, param)
+            bk = -2 * gmat_fn(qo, qcb, pde, param)
+            dk = (
+                np.eye(n_s, dtype=dtype) - 2 * gmat_fn(qo, qo, pde, param, same=True)
             )
             if add_dm is not None:
-                add_dm(m_base, n_c)
-            r_base = np.linalg.inv(m_base)
-            r_cur, rad = r_base.copy(), h0
-        for _ in range(n_outer):
-            q_cb, q_o = q_cb_fn(rad), q_o_fn(2.0 * rad, 4.0 * rad)
-            a_k = -2.0 * gmat_fn(q_cb, q_o, pde, param)
-            b_k = -2.0 * gmat_fn(q_o, q_cb, pde, param)
-            d_k = np.eye(n_s, dtype=dtype) - 2.0 * gmat_fn(
-                q_o, q_o, pde, param, same=True
-            )
-            if add_dm is not None:
-                add_dm(d_k, 0)
-            r_cur = _do_step(r_cur, a_k, b_k, d_k, rad)
-            rad *= 2.0
-
-    n_deep_eff = n_deep if n_doubled > 0 else 0
-    rhs_lvls, r_rhs_base, r_rhs_rad = _build_rhs_schur_levels(
-        r_base,
-        q_pows,
-        a_lap,
-        b_lap,
-        d_lap,
-        recon_full,
-        n_deep_eff,
-        n_sub_eff,
-        l_rhs_req,
+                add_dm(dk, 0)
+        r_cur = _step(r_cur, ak, bk, dk, rad)
+        rad *= 2.0
+    nde = n_deep if n_doubled > 0 else 0
+    rlvls, rrb, rrr = _build_rhs_schur_levels(
+        r_base, qpows, a_lap, b_lap, d_lap, rfull, nde, n_sub_eff, l_rhs_req,
     )
     return {
-        "r_loc": r_cur,
-        "m_base": m_base,
-        "r_base": r_base,
-        "p_step": p_step,
-        "pw_step": pw_step,
-        "a_lap": a_lap,
-        "q_pows": q_pows,
-        "recon_steps": recon_steps,
-        "rhs_schur_levels": rhs_lvls,
-        "r_rhs_base": r_rhs_base,
-        "r_rhs_rad": r_rhs_rad,
-        "n_deep": n_deep_eff,
-        "n_outer": n_outer if n_doubled > 0 else (n_sub_eff - 1),
-        "h0": h0,
-        "n_c": n_c,
-        "n_s": n_s,
-        "n_per": n_per,
-        "n_doubled": n_doubled,
-        "n_schur": n_schur,
-        "n_stars": n_stars,
-        "used_red": used_red,
+        "r_loc": r_cur, "m_base": m_base, "r_base": r_base, "p_step": p_step,
+        "pw_step": pw_step, "a_lap": a_lap, "q_pows": qpows, "recon_steps": rsteps,
+        "rhs_schur_levels": rlvls, "r_rhs_base": rrb, "r_rhs_rad": rrr,
+        "n_deep": nde, "n_outer": n_out if n_doubled > 0 else (n_sub_eff - 1),
+        "h0": h0, "n_c": n_c, "n_s": n_s, "n_per": n_per, "n_doubled": n_doubled,
+        "n_schur": n_schur, "n_stars": n_stars, "used_red": used_red,
     }
 
+def _unwind_dyadic_vertex(
+    *, nc, p_step, recon_steps, rhs_levels, n_deep, r_base, q_pows, a_lap, h0,
+    tilde, tcorr, unfv, gbv, on_shell, r_cache=None, has_x1=False,
+):
+    lrv, nrv = (len(rhs_levels) if unfv is not None else 0), len(recon_steps)
+    if lrv > 0 and unfv is not None:
+        tex = tcorr.copy()
+        for kr in range(lrv):
+            rk, _, _, ak, _, r0, r1 = rhs_levels[kr]
+            sc0, so0 = unfv[kr]
+            sex = rk @ tex
+            sos = so0 + sex[nc:]
+            if on_shell(r0, r1, sc0 + sex[:nc], sos):
+                return None, None
+            tex = p_step @ tex[:nc] - ak @ sos
+        tc = gbv + tex
+    else:
+        tc = tilde.copy()
+    if lrv < nrv:
+        for stp in reversed(recon_steps[: nrv - lrv]):
+            x1, x2, ak, r0, r1 = stp if has_x1 else (None, *stp)
+            sos, sc = x2 @ tc, (None if x1 is None else (x1 @ tc))
+            if on_shell(r0, r1, sc, sos):
+                return None, None
+            tc = p_step @ tc[:nc] - ak @ sos
+    if n_deep > 0:
+        drem = max(0, n_deep - max(0, lrv - nrv))
+        lc = {} if r_cache is None else r_cache
+        rad = 0.25 * (2.0 ** (-max(nrv, lrv)))
+        for si in range(drem):
+            mr = drem - si
+            if (rm := lc.get(mr)) is None:
+                rm = lc[mr] = _rh.redheffer_apply_level(mr, r_base, q_pows)
+            sf = rm @ tc
+            if on_shell(2 * rad, 4 * rad, sf[:nc], sf[nc:]):
+                return None, None
+            tc = p_step @ tc[:nc] - a_lap @ sf[nc:]
+            rad *= 0.5
+        return 2.0 * rad, tc
+    return h0, tc
 
 @dataclass(frozen=True)
 class _Cluster3DCompression:
-    """Unified compression and reconstruction record for one 3D cluster."""
-
     r_loc: np.ndarray
     m_base: np.ndarray
     r_base: np.ndarray
@@ -288,7 +227,7 @@ class _Cluster3DCompression:
     n_doubled: int
     outer_quads: list[tuple[int, float, float, float, float, int]]
     recon_steps: list[tuple[np.ndarray, np.ndarray, float, float]]
-    q_pows: list[RedhefferScattering]
+    q_pows: list[_rh.RedhefferScattering]
     a_lap: np.ndarray | None
     n_deep: int
     n_outer: int
@@ -303,755 +242,381 @@ class _Cluster3DCompression:
     face_r_scales: tuple[float, ...] | None = None
     h0_base: float = 1.0
     edge_outer_quads_only: list[tuple[int, float, float, float, float, int]] = field(
-        default_factory=list
+        default_factory=list,
     )
     edge_a_ext: np.ndarray | None = None
     edge_x2_ext: np.ndarray | None = None
     work_record: dict[str, int] = field(default_factory=dict)
 
-
 def _build_3d_vertex_power_band_base(
-    cluster: VertexCluster3D,
-    p_shell: int,
-    p_core: int,
-    edge_cuts: tuple[float, ...],
-    r_tip: float,
-    pde: str,
-    param: float,
-    *,
-    power_band: tuple[float, float] = (0.25, 25.0),
-    power_tol: float = 1e-6,
-) -> tuple[np.ndarray, tuple[Any, ...]]:
-    """Build a radial power-band terminal vertex block on ``[0, 2*r_tip]^2``."""
+    cluster, p_shell, p_core, edge_cuts, r_tip, pde, param, *,
+    power_band=(0.25, 25.0), power_tol=1e-6,
+):
     from volumential.fmm.corner_power_band import build_power_band_basis
 
-    dtype = np.complex128 if pde == "helmholtz" else np.float64
-    n_faces = len(cluster.faces)
+    dt, nf = _pr._pde_dtype(pde), len(cluster.faces)
     pb = build_power_band_basis(
-        band=power_band,
-        tol=power_tol,
-        kind="dirichlet",
-        n_coarse=p_core,
-        include_constant=True,
-        n_fine_per_panel=max(p_shell, 4),
-        n_fine_levels=14,
+        band=power_band, tol=power_tol, kind="dirichlet", n_coarse=p_core,
+        include_constant=True, n_fine_per_panel=max(p_shell, 4), n_fine_levels=14,
     )
-    n_r = pb.num_nodes
-    n_fine_lvls = max(14, 2 + math.ceil(-math.log2(float(pb.nodes.min()))))
-    p_ang = max(2, min(p_shell, 4))
-    ang_panels = list(pairwise(edge_cuts))
-    gx_e, _ = gl_panel(p_ang, 0.0, 1.0)
-    eta_panels = [a + (b - a) * gx_e for a, b in ang_panels]
-    eta_nodes = np.concatenate(eta_panels)
-    n_eta = len(eta_nodes)
-    n_in_f = 2 * n_eta * n_r
-    n_inner = n_faces * n_in_f
-
-    rr_c = np.broadcast_to(pb.nodes[None, :], (n_eta, n_r))
-    ee_c = np.broadcast_to(eta_nodes[:, None], (n_eta, n_r))
-    u_c_f = np.stack([r_tip * rr_c, r_tip * rr_c * ee_c], axis=0).ravel()
-    v_c_f = np.stack([r_tip * rr_c * ee_c, r_tip * rr_c], axis=0).ravel()
-    tgt_all = np.vstack([f.eval_fn(u_c_f, v_c_f)[0] for f in cluster.faces])
-
-    h_min = r_tip * (2.0 ** (-n_fine_lvls))
-    fine_quads_1f: list[tuple[float, float, float, float, int]] = [
-        (0.0, h_min, 0.0, h_min, p_shell)
-    ]
-    r_cur = h_min
-    for _ in range(n_fine_lvls):
-        r_nxt = 2.0 * r_cur
-        for a, b in ang_panels:
-            fine_quads_1f.append((r_cur * a, r_cur * b, r_cur, r_nxt, p_shell))
-            fine_quads_1f.append((r_cur, r_nxt, r_cur * a, r_cur * b, p_shell))
-        fine_quads_1f.append((r_cur, r_nxt, r_cur, r_nxt, p_shell))
-        r_cur = r_nxt
-
-    u_gl, w_gl = gl_panel(p_shell, 0.0, 1.0)
-    n_q_fine, n_quads_1f = p_shell * p_shell, len(fine_quads_1f)
-    rf_all = np.empty((n_quads_1f, n_q_fine), dtype=float)
-    ef_all = np.empty((n_quads_1f, n_q_fine), dtype=float)
-    sec_all = np.empty((n_quads_1f, n_q_fine), dtype=bool)
-    for iq, (ua, ub, va, vb, _qo) in enumerate(fine_quads_1f):
+    nr = pb.num_nodes
+    nfl = max(14, 2 + math.ceil(-math.log2(float(pb.nodes.min()))))
+    pang, apan = max(2, min(p_shell, 4)), list(pairwise(edge_cuts))
+    epans = [a + (b - a) * _pr.gl_panel(pang, 0.0, 1.0)[0] for a, b in apan]
+    enodes = np.concatenate(epans)
+    neta = len(enodes)
+    ninf, nin = 2 * neta * nr, nf * 2 * neta * nr
+    rrc = np.broadcast_to(pb.nodes[None, :], (neta, nr))
+    eec = np.broadcast_to(enodes[:, None], (neta, nr))
+    ucf = np.stack([r_tip * rrc, r_tip * rrc * eec], 0).ravel()
+    vcf = np.stack([r_tip * rrc * eec, r_tip * rrc], 0).ravel()
+    tgts = np.vstack([f.eval_fn(ucf, vcf)[0] for f in cluster.faces])
+    hmin = r_tip * (2.0 ** (-nfl))
+    fq1, rc = [(0.0, hmin, 0.0, hmin, p_shell)], hmin
+    for _ in range(nfl):
+        rn = 2.0 * rc
+        for a, b in apan:
+            fq1.append((rc * a, rc * b, rc, rn, p_shell))
+            fq1.append((rc, rn, rc * a, rc * b, p_shell))
+        fq1.append((rc, rn, rc, rn, p_shell))
+        rc = rn
+    ugl, wgl = _pr.gl_panel(p_shell, 0.0, 1.0)
+    nqf, nq1 = p_shell * p_shell, len(fq1)
+    rfa, efa = np.empty((nq1, nqf)), np.empty((nq1, nqf))
+    seca = np.empty((nq1, nqf), bool)
+    for iq, (ua, ub, va, vb, _) in enumerate(fq1):
         uu, vv = np.meshgrid(
-            ua + (ub - ua) * u_gl, va + (vb - va) * u_gl, indexing="ij"
+            ua + (ub - ua) * ugl, va + (vb - va) * ugl, indexing="ij",
         )
         uf, vf = uu.ravel(), vv.ravel()
-        uv_max = np.maximum(uf, vf)
-        rf_all[iq] = np.maximum(uv_max / r_tip, 1e-30)
-        ef_all[iq] = np.minimum(uf, vf) / np.maximum(uv_max, 1e-30)
-        sec_all[iq] = uf < vf
-
-    rf_uniq, rf_inv = np.unique(rf_all.ravel(), return_inverse=True)
-    e_rad_all = pb.interpolation_matrix(rf_uniq)[rf_inv].reshape(
-        n_quads_1f, n_q_fine, n_r
-    )
-    ef_flat = ef_all.ravel()
-    ip_all = np.full(ef_flat.shape, len(ang_panels) - 1, dtype=int)
-    for ip_k in range(len(ang_panels) - 2, -1, -1):
-        ip_all[ef_flat <= ang_panels[ip_k][1] + 1e-14] = ip_k
-    l_ang_flat = np.zeros((len(ef_flat), p_ang), dtype=float)
-    for ip_k, eta_p in enumerate(eta_panels):
-        m_ip = ip_all == ip_k
-        if np.any(m_ip):
-            l_ang_flat[m_ip] = barycentric_lagrange_matrix(eta_p, ef_flat[m_ip])
-    ip_2d = ip_all.reshape(n_quads_1f, n_q_fine)
-    l_ang_3d = l_ang_flat.reshape(n_quads_1f, n_q_fine, p_ang)
-
-    e_quads: list[np.ndarray] = []
-    for iq in range(n_quads_1f):
-        e_mat = np.zeros((n_q_fine, 2, n_eta, n_r), dtype=float)
-        for q_idx in range(n_q_fine):
-            k_p = int(ip_2d[iq, q_idx])
-            e_mat[
-                q_idx,
-                1 if sec_all[iq, q_idx] else 0,
-                k_p * p_ang : (k_p + 1) * p_ang,
-                :,
-            ] = l_ang_3d[iq, q_idx, :, None] * e_rad_all[iq, q_idx, None, :]
-        e_quads.append(e_mat.reshape(n_q_fine, n_in_f))
-
-    q_o = _cluster_shell_quads(
-        "vertex", n_faces, r_tip, 2.0 * r_tip, "shell", edge_cuts, p_shell, p_core
-    )
-    n_s = sum(q[5] * q[5] for q in q_o)
-    o_pts = np.vstack(
-        [
-            _eval_face_quad_nodes(cluster.faces[fi], ua, ub, va, vb, qo)[0]
-            for fi, ua, ub, va, vb, qo in q_o
-        ]
-    )
-    o_fids = np.array(
-        [fi for fi, _, _, _, _, qo in q_o for _ in range(qo * qo)], dtype=int
-    )
-
-    def _active_targets(fs_idx: int) -> tuple[np.ndarray, np.ndarray]:
-        pid_s = cluster.faces[fs_idx].plane_id
-        act_ft = [
-            ft
-            for ft in range(n_faces)
-            if ft != fs_idx
-            and not (pid_s >= 0 and cluster.faces[ft].plane_id == pid_s)
-        ]
-        idx_in = (
-            np.concatenate(
-                [np.arange(ft * n_in_f, (ft + 1) * n_in_f) for ft in act_ft]
+        um = np.maximum(uf, vf)
+        rfa[iq] = np.maximum(um / r_tip, 1e-30)
+        efa[iq], seca[iq] = np.minimum(uf, vf) / np.maximum(um, 1e-30), uf < vf
+    rfu, rfi = np.unique(rfa.ravel(), return_inverse=True)
+    erad = pb.interpolation_matrix(rfu)[rfi].reshape(nq1, nqf, nr)
+    efl = efa.ravel()
+    ipa = np.full(efl.shape, len(apan) - 1, int)
+    for k in range(len(apan) - 2, -1, -1):
+        ipa[efl <= apan[k][1] + 1e-14] = k
+    lang = np.zeros((len(efl), pang))
+    for k, ep in enumerate(epans):
+        if np.any(m := ipa == k):
+            lang[m] = _pr.barycentric_lagrange_matrix(ep, efl[m])
+    ip2, la3 = ipa.reshape(nq1, nqf), lang.reshape(nq1, nqf, pang)
+    eqs = []
+    for iq in range(nq1):
+        em = np.zeros((nqf, 2, neta, nr))
+        for q in range(nqf):
+            kp = int(ip2[iq, q])
+            em[q, int(seca[iq, q]), kp * pang : (kp + 1) * pang, :] = (
+                la3[iq, q, :, None] * erad[iq, q, None, :]
             )
-            if act_ft
-            else np.empty(0, dtype=int)
-        )
-        o_mask = np.array(
-            [
-                int(o_fids[k]) != fs_idx
-                and not (
-                    pid_s >= 0 and cluster.faces[int(o_fids[k])].plane_id == pid_s
-                )
-                for k in range(n_s)
-            ],
-            dtype=bool,
-        )
-        return idx_in, np.nonzero(o_mask)[0]
+        eqs.append(em.reshape(nqf, ninf))
+    qo = _vq._cluster_shell_quads(
+        "vertex", nf, r_tip, 2 * r_tip, "shell", edge_cuts, p_shell, p_core,
+    )
+    ns = sum(q[5] * q[5] for q in qo)
+    opts = np.vstack([
+        _vq._eval_face_quad_nodes(cluster.faces[fi], ua, ub, va, vb, q_)[0]
+        for fi, ua, ub, va, vb, q_ in qo
+    ])
+    ofid = np.array([fi for fi, _, _, _, _, q_ in qo for _ in range(q_ * q_)], int)
 
-    a_ii = np.eye(n_inner, dtype=dtype)
-    k_oi = np.zeros((n_s, n_inner), dtype=dtype)
-    for fs in range(n_faces):
-        idx_in, idx_o = _active_targets(fs)
-        if len(idx_in) == 0 and len(idx_o) == 0:
+    def _act(fsi):
+        ps = cluster.faces[fsi].plane_id
+        aft = [
+            ft for ft in range(nf)
+            if ft != fsi and not (ps >= 0 and cluster.faces[ft].plane_id == ps)
+        ]
+        iin = (
+            np.concatenate([np.arange(ft * ninf, (ft + 1) * ninf) for ft in aft])
+            if aft else np.empty(0, int)
+        )
+        om = [
+            k for k in range(ns)
+            if int(ofid[k]) != fsi
+            and not (ps >= 0 and cluster.faces[int(ofid[k])].plane_id == ps)
+        ]
+        return iin, np.array(om, int)
+
+    aii, koi = np.eye(nin, dtype=dt), np.zeros((ns, nin), dt)
+    for fs in range(nf):
+        iin, io = _act(fs)
+        if not len(iin) and not len(io):
             continue
-        comb = np.vstack(
-            [
-                tgt_all[idx_in] if len(idx_in) else np.empty((0, 3)),
-                o_pts[idx_o] if len(idx_o) else np.empty((0, 3)),
-            ]
-        )
-        acc = np.zeros((len(comb), n_in_f), dtype=dtype)
-        for (ua, ub, va, vb, qo), e_q in zip(fine_quads_1f, e_quads, strict=True):
-            acc += (
-                -2.0
-                * _eval_face_quad_block(
-                    comb, cluster.faces[fs], ua, ub, va, vb, qo, pde, param
-                )
-            ) @ e_q
-        col_sl = slice(fs * n_in_f, (fs + 1) * n_in_f)
-        if len(idx_in) > 0:
-            a_ii[idx_in, col_sl] = acc[: len(idx_in)]
-        if len(idx_o) > 0:
-            k_oi[idx_o, col_sl] = acc[len(idx_in) :]
-
-    k_io = np.zeros((n_inner, n_s), dtype=dtype)
-    k_oo = np.zeros((n_s, n_s), dtype=dtype)
-    off_s = 0
-    for fi, ua, ub, va, vb, qo in q_o:
-        nq = qo * qo
-        idx_in, idx_o = _active_targets(fi)
-        col_sl = slice(off_s, off_s + nq)
-        if len(idx_in) > 0:
-            k_io[idx_in, col_sl] = -2.0 * _eval_face_quad_block(
-                tgt_all[idx_in], cluster.faces[fi], ua, ub, va, vb, qo, pde, param
+        cmb = np.vstack([
+            tgts[iin] if len(iin) else np.empty((0, 3)),
+            opts[io] if len(io) else np.empty((0, 3)),
+        ])
+        acc = np.zeros((len(cmb), ninf), dt)
+        for (ua, ub, va, vb, q_), eq in zip(fq1, eqs, strict=True):
+            blk = _vq._eval_face_quad_block(
+                cmb, cluster.faces[fs], ua, ub, va, vb, q_, pde, param,
             )
-        if len(idx_o) > 0:
-            k_oo[idx_o, col_sl] = -2.0 * _eval_face_quad_block(
-                o_pts[idx_o], cluster.faces[fi], ua, ub, va, vb, qo, pde, param
+            acc += (-2.0 * blk) @ eq
+        csl = slice(fs * ninf, (fs + 1) * ninf)
+        if len(iin):
+            aii[iin, csl] = acc[: len(iin)]
+        if len(io):
+            koi[io, csl] = acc[len(iin) :]
+    kio, koo, os_ = np.zeros((nin, ns), dt), np.zeros((ns, ns), dt), 0
+    for fi, ua, ub, va, vb, q_ in qo:
+        nq, (iin, io) = q_ * q_, _act(fi)
+        csl = slice(os_, os_ + nq)
+        if len(iin):
+            kio[iin, csl] = -2 * _vq._eval_face_quad_block(
+                tgts[iin], cluster.faces[fi], ua, ub, va, vb, q_, pde, param,
             )
-        off_s += nq
-
-    uc, wc = gl_panel(p_core, 0.0, r_tip)
-    n_c_f, n_c = p_core * p_core, n_faces * p_core * p_core
-    wc_2d = np.outer(wc, wc).ravel()
-    p_1f = (
-        barycentric_lagrange_matrix(uc, u_c_f)[:, :, None]
-        * barycentric_lagrange_matrix(uc, v_c_f)[:, None, :]
-    ).reshape(n_in_f, n_c_f)
-    wm_1f = np.zeros((n_c_f, n_in_f), dtype=float)
-    for (ua, ub, va, vb, _qo), e_q in zip(fine_quads_1f, e_quads, strict=True):
+        if len(io):
+            koo[io, csl] = -2 * _vq._eval_face_quad_block(
+                opts[io], cluster.faces[fi], ua, ub, va, vb, q_, pde, param,
+            )
+        os_ += nq
+    uc, wc = _pr.gl_panel(p_core, 0.0, r_tip)
+    ncf, nc, wc2 = p_core * p_core, nf * p_core * p_core, np.outer(wc, wc).ravel()
+    p1f = (
+        _pr.barycentric_lagrange_matrix(uc, ucf)[:, :, None]
+        * _pr.barycentric_lagrange_matrix(uc, vcf)[:, None, :]
+    ).reshape(ninf, ncf)
+    wm1 = np.zeros((ncf, ninf))
+    for (ua, ub, va, vb, _), eq in zip(fq1, eqs, strict=True):
         uu, vv = np.meshgrid(
-            ua + (ub - ua) * u_gl, va + (vb - va) * u_gl, indexing="ij"
+            ua + (ub - ua) * ugl, va + (vb - va) * ugl, indexing="ij",
         )
-        wq = np.outer((ub - ua) * w_gl, (vb - va) * w_gl).ravel()
-        l_2d = (
-            barycentric_lagrange_matrix(uc, uu.ravel())[:, :, None]
-            * barycentric_lagrange_matrix(uc, vv.ravel())[:, None, :]
-        ).reshape(-1, n_c_f)
-        wm_1f += (l_2d.T * wq[None, :]) @ e_q
-    wm_1f /= wc_2d[:, None]
-
-    lu_star = lu_factor(
-        np.block([[a_ii, k_io], [k_oi, np.eye(n_s, dtype=dtype) + k_oo]])
-    )
-    p_full = np.zeros((n_inner + n_s, n_c + n_s), dtype=dtype)
-    wm_full = np.zeros((n_c + n_s, n_inner + n_s), dtype=dtype)
-    for f in range(n_faces):
-        p_full[f * n_in_f : (f + 1) * n_in_f, f * n_c_f : (f + 1) * n_c_f] = p_1f
-        wm_full[f * n_c_f : (f + 1) * n_c_f, f * n_in_f : (f + 1) * n_in_f] = wm_1f
-    p_full[n_inner:, n_c:] = np.eye(n_s, dtype=dtype)
-    wm_full[n_c:, n_inner:] = np.eye(n_s, dtype=dtype)
-    return wm_full @ lu_solve(lu_star, p_full), (
-        lu_star,
-        p_full,
-        n_inner,
-        n_in_f,
-        fine_quads_1f,
-        e_quads,
-        q_o,
-    )
-
+        wq = np.outer((ub - ua) * wgl, (vb - va) * wgl).ravel()
+        l2 = (
+            _pr.barycentric_lagrange_matrix(uc, uu.ravel())[:, :, None]
+            * _pr.barycentric_lagrange_matrix(uc, vv.ravel())[:, None, :]
+        ).reshape(-1, ncf)
+        wm1 += (l2.T * wq[None, :]) @ eq
+    wm1 /= wc2[:, None]
+    lu_s = lu_factor(np.block([[aii, kio], [koi, np.eye(ns, dtype=dt) + koo]]))
+    pf, wmf = np.zeros((nin + ns, nc + ns), dt), np.zeros((nc + ns, nin + ns), dt)
+    for f in range(nf):
+        pf[f * ninf : (f + 1) * ninf, f * ncf : (f + 1) * ncf] = p1f
+        wmf[f * ncf : (f + 1) * ncf, f * ninf : (f + 1) * ninf] = wm1
+    pf[nin:, nc:] = wmf[nc:, nin:] = np.eye(ns, dtype=dt)
+    return wmf @ lu_solve(lu_s, pf), (lu_s, pf, nin, ninf, fq1, eqs, qo)
 
 def _compress_cluster_3d(
-    cluster: VertexCluster3D,
-    p_shell: int,
-    n_sub: int,
-    edge_cuts: tuple[float, ...],
-    pde: str,
-    param: float,
-    use_doubling: bool = True,
-    p_core: int | None = None,
-    l_rhs_exact: int = 0,
-    *,
-    basis: str = "dyadic_rcip",
-    power_band: tuple[float, float] = (0.25, 25.0),
-    power_tol: float = 1e-6,
-    power_outer_shells: int = 2,
-    hardened: bool = False,
-    face_cuts_override: Any = None,
-) -> _Cluster3DCompression:
-    """Compress one 3D cluster over ``n_sub`` dyadic levels."""
+    cluster, p_shell, n_sub, edge_cuts, pde, param,
+    use_doubling=True, p_core=None, l_rhs_exact=0, *, basis="dyadic_rcip",
+    power_band=(0.25, 25.0), power_tol=1e-6, power_outer_shells=2,
+    hardened=False, face_cuts_override=None,
+):
     if basis not in ("dyadic_rcip", "power_band"):
         raise ValueError(
             f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
         )
-    dtype = np.complex128 if pde == "helmholtz" else np.float64
-    n_faces = len(cluster.faces)
+    dt, nf = _pr._pde_dtype(pde), len(cluster.faces)
     pc = p_shell if p_core is None else p_core
-
     if cluster.kind == "smooth":
-        quads = [(f, 0.0, 1.0, 0.0, 1.0, pc) for f in range(n_faces)]
-        n_per = sum(q[5] * q[5] for q in quads)
-        eye = np.eye(n_per, dtype=dtype)
+        qs = [(f, 0.0, 1.0, 0.0, 1.0, pc) for f in range(nf)]
+        np_ = sum(q[5] * q[5] for q in qs)
+        ey = np.eye(np_, dtype=dt)
         return _Cluster3DCompression(
-            eye,
-            eye,
-            eye,
-            eye,
-            p_shell,
-            pc,
-            n_per,
-            0,
-            n_per,
-            n_per,
-            0,
-            quads,
-            [],
-            [],
-            None,
-            0,
-            0,
-            kind="smooth",
-            h0_base=1.0,
-            work_record={
-                "n_c": n_per,
-                "n_s": 0,
-                "n_schur_steps": 0,
-                "n_redheffer_stars": 0,
-                "used_redheffer": 0,
-                "n_seam_outer": 0,
-            },
+            ey, ey, ey, ey, p_shell, pc, np_, 0, np_, np_, 0, qs, [], [], None,
+            0, 0, kind="smooth", h0_base=1.0, work_record=_work_rec(np_, 0),
         )
-
-    if cluster.kind == "vertex":
-        cuts_eff: tuple[Any, ...] = (
-            tuple((edge_cuts, edge_cuts) for _ in range(n_faces))
-            if face_cuts_override is None
-            else tuple(face_cuts_override)
-        )
-    else:
-        cuts_eff = (
-            tuple(edge_cuts for _ in range(n_faces))
-            if face_cuts_override is None
-            else tuple(face_cuts_override)
-        )
-
-    cuts_arg = cuts_eff if cluster.kind == "vertex" else edge_cuts
-    p_step, pw_step, n_c, n_s = _build_cluster_step_ops(
-        cluster.kind, n_faces, p_shell, cuts_arg, p_core=pc
+    cuts_eff = (
+        tuple((edge_cuts, edge_cuts) for _ in range(nf))
+        if (cluster.kind == "vertex" and face_cuts_override is None)
+        else (tuple(edge_cuts for _ in range(nf)) if face_cuts_override is None
+              else tuple(face_cuts_override))
     )
-    n_per = n_c + n_s
-    n_fine_cluster = n_c + n_sub * n_s
+    carg = cuts_eff if cluster.kind == "vertex" else edge_cuts
+    p_st, pw_st, nc, ns = _vq._build_cluster_step_ops(
+        cluster.kind, nf, p_shell, carg, pc,
+    )
+    n_per, n_fine = nc + ns, nc + n_sub * ns
 
-    def _gmat(
-        qt: Sequence[Any],
-        qs: Sequence[Any],
-        pde_: str,
-        param_: float,
-        same: bool = False,
-        diff: bool = False,
-    ) -> np.ndarray:
-        return _assemble_quad_group_mat(
-            qt,
-            qs,
-            pde_,
-            param_,
-            faces=cluster.faces,
-            same_group=same,
-            diff_only=diff,
-            hardened=hardened,
+    def _gm(qt, qs, p_, par_, same=False, diff=False):
+        return _vq._assemble_quad_group_mat(
+            qt, qs, p_, par_, faces=cluster.faces, same_group=same,
+            diff_only=diff, hardened=hardened,
         )
 
-    def _qs(
-        r0: float,
-        r1: float,
-        role: str = "shell",
-        cuts_a: Any = cuts_arg,
-        r_sc: tuple[float, ...] | None = None,
-    ) -> list[tuple[int, float, float, float, float, int]]:
-        return _cluster_shell_quads(
-            cluster.kind, n_faces, r0, r1, role, cuts_a, p_shell, pc, r_sc
+    def _qsh(r0, r1, role="shell", ca=carg, rsc=None):
+        return _vq._cluster_shell_quads(
+            cluster.kind, nf, r0, r1, role, ca, p_shell, pc, rsc,
         )
 
-    def _edge_seam_step(
-        r_cur_e: np.ndarray, r_seams: tuple[float, ...], edge_fc: tuple[Any, ...]
-    ) -> tuple[np.ndarray, list[Any], list[Any], np.ndarray, np.ndarray, int]:
-        r_seam_c = pw_step @ r_cur_e @ p_step
-        q_in_s = [(f, 0.0, r_seams[f], 0.0, 1.0, pc) for f in range(n_faces)]
-        q_out_s = [
+    def _march(rc, rad0, steps, record=False, ca=carg, rsc=None):
+        rec, rad = [], rad0
+        for _ in range(steps):
+            qcb = (
+                _qsh(0.0, rad, "core", ca, rsc)
+                + _qsh(rad, 2 * rad, "shell", ca, rsc)
+            )
+            qo = _qsh(2 * rad, 4 * rad, "shell", ca, rsc)
+            ak, bk = -2 * _gm(qcb, qo, pde, param), -2 * _gm(qo, qcb, pde, param)
+            dk = np.eye(ns, dtype=dt) - 2 * _gm(qo, qo, pde, param, same=True)
+            rc, x2 = _rh.schur_rcip_step(rc, ak, bk, dk, p_st, pw_st)
+            if record:
+                rec.append((x2, ak, 2.0 * rad, 4.0 * rad))
+            rad *= 2.0
+        return rc, rec
+
+    def _seam(rc, rsm, efc):
+        rsc = pw_st @ rc @ p_st
+        qin = [(f, 0.0, rsm[f], 0.0, 1.0, pc) for f in range(nf)]
+        qout = [
             (f, ca, cb, 0.0, 1.0, p_shell)
-            for f, fc in enumerate(edge_fc)
+            for f, fc in enumerate(efc)
             for ca, cb in pairwise(([0.5 * float(c) for c in fc] + [1.0])[1:])
         ]
-        n_o_tot = sum(q[5] * q[5] for q in q_out_s)
-        a_ext = -2.0 * _gmat(q_in_s, q_out_s, pde, param)
-        b_ext = -2.0 * _gmat(q_out_s, q_in_s, pde, param)
-        d_ext = np.eye(n_o_tot, dtype=dtype) - 2.0 * _gmat(
-            q_out_s, q_out_s, pde, param, same=True
+        not_ = sum(q[5] * q[5] for q in qout)
+        ae, be = -2 * _gm(qin, qout, pde, param), -2 * _gm(qout, qin, pde, param)
+        de = np.eye(not_, dtype=dt) - 2 * _gm(qout, qout, pde, param, same=True)
+        rae = rsc @ ae
+        x2e = lu_solve(
+            lu_factor(de - be @ rae),
+            np.hstack([-(be @ rsc), np.eye(not_, dtype=dt)]),
         )
-        ra_e = r_seam_c @ a_ext
-        x2_e = lu_solve(
-            lu_factor(d_ext - b_ext @ ra_e),
-            np.hstack([-(b_ext @ r_seam_c), np.eye(n_o_tot, dtype=dtype)]),
-        )
-        r_ext = np.block(
-            [
-                [r_seam_c - ra_e @ x2_e[:, :n_c], -ra_e @ x2_e[:, n_c:]],
-                [x2_e[:, :n_c], x2_e[:, n_c:]],
-            ]
-        )
-        return r_ext, q_in_s + q_out_s, q_out_s, a_ext, x2_e, n_o_tot
+        rext = np.block([
+            [rsc - rae @ x2e[:, :nc], -rae @ x2e[:, nc:]],
+            [x2e[:, :nc], x2e[:, nc:]],
+        ])
+        return rext, qin + qout, qout, ae, x2e, not_
 
     if basis == "power_band" and not hardened:
-        if cluster.kind == "edge" and n_faces == 2:
-            from volumential.fmm.corner_power_band import (
-                CornerOptions,
-                build_power_band_corner_operator,
+        if cluster.kind == "edge" and nf == 2:
+            dih, rat = _vq._edge_cluster_dihedral_and_ratio(cluster)
+            pbe = _pr._pb_corner_op(
+                dih, p_shell, (0.5, 50.0), max(power_tol, 1e-12), 2, rat,
             )
-
-            dihed, ratio_e = _edge_cluster_dihedral_and_ratio(cluster)
-            pb_e_blk = build_power_band_corner_operator(
-                dihed,
-                CornerOptions(
-                    basis="power_band",
-                    band=(0.5, 50.0),
-                    power_tol=max(power_tol, 1e-12),
-                    kind="dirichlet",
-                    n_coarse=p_shell,
-                    outer_shells=2,
-                ),
-                panel_ordering="rcip_3d",
-                aspect_ratio=ratio_e,
+            rpb = np.kron(
+                pbe.compressed_inverse.astype(dt), np.eye(p_shell, dtype=dt),
             )
-            r_pb_e = np.kron(
-                pb_e_blk.compressed_inverse.astype(dtype),
-                np.eye(p_shell, dtype=dtype),
-            )
-            m_e = max(0, int(power_outer_shells))
-            has_seam = len(edge_cuts) > 2
-            r_seam = 0.5 * edge_cuts[1] if has_seam else 1.0
-            r_cur_e, rad_e = r_pb_e.copy(), 0.5 * r_seam * (2.0 ** (-m_e))
-            for _ in range(m_e):
-                q_cb = _qs(0.0, rad_e, "core") + _qs(rad_e, 2.0 * rad_e)
-                q_o = _qs(2.0 * rad_e, 4.0 * rad_e)
-                r_cur_e, _ = schur_rcip_step(
-                    r_cur_e,
-                    -2.0 * _gmat(q_cb, q_o, pde, param),
-                    -2.0 * _gmat(q_o, q_cb, pde, param),
-                    np.eye(n_s, dtype=dtype)
-                    - 2.0 * _gmat(q_o, q_o, pde, param, same=True),
-                    p_step,
-                    pw_step,
-                )
-                rad_e *= 2.0
-            if has_seam:
-                r_ext, outer_qs_e, q_out_s, a_ext, x2_e, n_o_tot = _edge_seam_step(
-                    r_cur_e, (r_seam, r_seam), cuts_eff
-                )
+            me, hsm = max(0, int(power_outer_shells)), len(edge_cuts) > 2
+            rsm = 0.5 * edge_cuts[1] if hsm else 1.0
+            rce, _ = _march(rpb.copy(), 0.5 * rsm * (2.0 ** (-me)), me)
+            if hsm:
+                rext, oqs, qos, ae, x2e, not_ = _seam(rce, (rsm, rsm), cuts_eff)
                 return _Cluster3DCompression(
-                    r_ext,
-                    np.eye(n_per, dtype=dtype),
-                    r_pb_e,
-                    p_step,
-                    p_shell,
-                    pc,
-                    n_c,
-                    n_o_tot,
-                    n_c + n_o_tot,
-                    n_c + (m_e + 2) * n_s + n_o_tot,
-                    0,
-                    outer_qs_e,
-                    [],
-                    [],
-                    None,
-                    0,
-                    m_e,
-                    kind="edge",
-                    edge_outer_quads_only=q_out_s,
-                    edge_a_ext=a_ext,
-                    edge_x2_ext=x2_e,
+                    rext, np.eye(n_per, dtype=dt), rpb, p_st, p_shell, pc,
+                    nc, not_, nc + not_, nc + (me + 2) * ns + not_, 0, oqs, [], [],
+                    None, 0, me, kind="edge", edge_outer_quads_only=qos,
+                    edge_a_ext=ae, edge_x2_ext=x2e,
                 )
             return _Cluster3DCompression(
-                r_cur_e,
-                np.eye(n_per, dtype=dtype),
-                r_pb_e,
-                p_step,
-                p_shell,
-                pc,
-                n_c,
-                n_s,
-                n_per,
-                n_c + (m_e + 1) * n_s,
-                0,
-                _qs(0.0, 0.5, "core") + _qs(0.5, 1.0),
-                [],
-                [],
-                None,
-                0,
-                m_e,
+                rce, np.eye(n_per, dtype=dt), rpb, p_st, p_shell, pc,
+                nc, ns, n_per, nc + (me + 1) * ns, 0,
+                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), [], [], None, 0, me,
                 kind="edge",
             )
-
         if cluster.kind == "vertex":
-            cluster = _cluster_at_origin(cluster)
-            m_v = max(0, int(power_outer_shells))
-            h0_pb = 0.5 * (2.0 ** (-m_v))
-            r_base_pb, exp_rec_pb = _build_3d_vertex_power_band_base(
-                cluster,
-                p_shell,
-                pc,
-                edge_cuts,
-                r_tip=h0_pb,
-                pde=pde,
-                param=param,
-                power_band=power_band,
-                power_tol=power_tol,
+            cluster = _vq._cluster_at_origin(cluster)
+            mv = max(0, int(power_outer_shells))
+            h0p = 0.5 * (2.0 ** (-mv))
+            rbpb, erec = _build_3d_vertex_power_band_base(
+                cluster, p_shell, pc, edge_cuts, h0p, pde, param,
+                power_band=power_band, power_tol=power_tol,
             )
-            r_cur_v, recon_v, rad_v = r_base_pb.copy(), [], h0_pb
-            for _ in range(m_v):
-                q_cb = _qs(0.0, rad_v, "core") + _qs(rad_v, 2.0 * rad_v)
-                q_o = _qs(2.0 * rad_v, 4.0 * rad_v)
-                a_k = -2.0 * _gmat(q_cb, q_o, pde, param)
-                r_cur_v, x2_v = schur_rcip_step(
-                    r_cur_v,
-                    a_k,
-                    -2.0 * _gmat(q_o, q_cb, pde, param),
-                    np.eye(n_s, dtype=dtype)
-                    - 2.0 * _gmat(q_o, q_o, pde, param, same=True),
-                    p_step,
-                    pw_step,
-                )
-                recon_v.append((x2_v, a_k, 2.0 * rad_v, 4.0 * rad_v))
-                rad_v *= 2.0
+            rcv, recv = _march(rbpb.copy(), h0p, mv, record=True)
             return _Cluster3DCompression(
-                r_cur_v,
-                np.eye(n_per, dtype=dtype),
-                r_base_pb,
-                p_step,
-                p_shell,
-                pc,
-                n_c,
-                n_s,
-                n_per,
-                int(exp_rec_pb[2]) + (m_v + 1) * n_s,
-                0,
-                _qs(0.0, 0.5, "core") + _qs(0.5, 1.0),
-                recon_v,
-                [],
-                None,
-                0,
-                m_v,
-                pw_step=pw_step,
-                pb_tip_h0=h0_pb,
-                pb_vertex_expand=exp_rec_pb,
-                kind="vertex",
+                rcv, np.eye(n_per, dtype=dt), rbpb, p_st, p_shell, pc, nc, ns,
+                n_per, int(erec[2]) + (mv + 1) * ns, 0,
+                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), recv, [], None, 0, mv,
+                pw_step=pw_st, pb_tip_h0=h0p, pb_vertex_expand=erec, kind="vertex",
             )
-
     if cluster.kind == "edge" and (hardened or len(edge_cuts) > 2):
-        r_seams = tuple(0.5 * float(fc[1]) for fc in cuts_eff)
-        n_edge_deep = max(2, n_sub - round(-math.log2(max(min(r_seams), 1e-6))))
-        h0_e = (
-            2.0 ** (-n_edge_deep)
-            if hardened
-            else r_seams[0] * (2.0 ** (-n_edge_deep))
+        rsms = tuple(0.5 * float(fc[1]) for fc in cuts_eff)
+        ned = max(2, n_sub - round(-math.log2(max(min(rsms), 1e-6))))
+        h0e = (2.0 ** (-ned)) if hardened else (rsms[0] * (2.0 ** (-ned)))
+        rsc = rsms if hardened else None
+        q0 = (
+            _qsh(0, h0e, "core", cuts_eff, rsc)
+            + _qsh(h0e, 2 * h0e, "shell", cuts_eff, rsc)
         )
-        r_scales = r_seams if hardened else None
-        q_cb0 = _qs(0.0, h0_e, "core", cuts_eff, r_scales) + _qs(
-            h0_e, 2.0 * h0_e, "shell", cuts_eff, r_scales
+        mb = np.eye(n_per, dtype=dt) - 2 * _gm(q0, q0, pde, param, same=True)
+        rb = np.linalg.inv(mb)
+        rc, rece = _march(
+            rb.copy(), h0e, ned - 1, record=hardened, ca=cuts_eff, rsc=rsc,
         )
-        m_base = np.eye(n_per, dtype=dtype) - 2.0 * _gmat(
-            q_cb0, q_cb0, pde, param, same=True
-        )
-        r_base = np.linalg.inv(m_base)
-        r_cur, rad = r_base.copy(), h0_e
-        recon_e: list[tuple[np.ndarray, np.ndarray, float, float]] = []
-        for _ in range(n_edge_deep - 1):
-            q_cb = _qs(0.0, rad, "core", cuts_eff, r_scales) + _qs(
-                rad, 2.0 * rad, "shell", cuts_eff, r_scales
-            )
-            q_o = _qs(2.0 * rad, 4.0 * rad, "shell", cuts_eff, r_scales)
-            a_k = -2.0 * _gmat(q_cb, q_o, pde, param)
-            r_cur, x2 = schur_rcip_step(
-                r_cur,
-                a_k,
-                -2.0 * _gmat(q_o, q_cb, pde, param),
-                np.eye(n_s, dtype=dtype)
-                - 2.0 * _gmat(q_o, q_o, pde, param, same=True),
-                p_step,
-                pw_step,
-            )
-            if hardened:
-                recon_e.append((x2, a_k, 2.0 * rad, 4.0 * rad))
-            rad *= 2.0
-        r_ext, outer_qs, q_out_s, a_ext, x2_e, n_o_tot = _edge_seam_step(
-            r_cur, r_seams, cuts_eff
-        )
+        rext, oqs, qos, ae, x2e, not_ = _seam(rc, rsms, cuts_eff)
         return _Cluster3DCompression(
-            r_ext,
-            m_base,
-            r_base,
-            p_step,
-            p_shell,
-            pc,
-            n_c,
-            n_o_tot,
-            n_c + n_o_tot,
-            n_c + n_edge_deep * n_s + n_o_tot,
-            0,
-            outer_qs,
-            recon_e,
-            [],
-            None,
-            0,
-            n_edge_deep - 1,
-            pw_step=pw_step,
-            kind="edge",
-            face_cuts=cuts_eff,
-            face_r_scales=r_seams,
-            h0_base=h0_e,
-            edge_outer_quads_only=q_out_s,
-            edge_a_ext=a_ext,
-            edge_x2_ext=x2_e,
-            work_record={
-                "n_c": n_c,
-                "n_s": n_s,
-                "n_schur_steps": n_edge_deep - 1,
-                "n_redheffer_stars": 0,
-                "used_redheffer": 0,
-                "n_seam_outer": n_o_tot,
-            },
+            rext, mb, rb, p_st, p_shell, pc, nc, not_, nc + not_,
+            nc + ned * ns + not_, 0, oqs, rece, [], None, 0, ned - 1,
+            pw_step=pw_st, kind="edge", face_cuts=cuts_eff, face_r_scales=rsms,
+            h0_base=h0e, edge_outer_quads_only=qos, edge_a_ext=ae, edge_x2_ext=x2e,
+            work_record=_work_rec(nc, ns, ned - 1, 0, 0, not_),
         )
-
-    is_scale_inv = cluster.scale_invariant and cluster.kind == "vertex"
-    phys_ls = [
+    pls = [
         max(
             float(np.linalg.norm(f.flat_geom[1])),
             float(np.linalg.norm(f.flat_geom[2])),
         )
-        for f in cluster.faces
-        if f.flat_geom is not None
+        for f in cluster.faces if f.flat_geom is not None
     ]
-    phys_l = max(phys_ls) if phys_ls else 0.5
-    n_outer_si = (
-        0
-        if pde == "laplace"
-        else max(
-            2,
-            min(
-                n_sub - 1,
-                math.ceil(-math.log2(1e-6 / max(param * max(phys_l, 1e-12), 1e-12))),
-            ),
-        )
+    pl = max(pls) if pls else 0.5
+    kp_v = max(param * max(pl, 1e-12), 1e-12)
+    n_osi = (
+        0 if pde == "laplace"
+        else max(2, min(n_sub - 1, math.ceil(-math.log2(1e-6 / kp_v))))
     )
     rec = _run_dyadic_vertex_recursion(
-        is_scale_inv=is_scale_inv,
-        q_cb_fn=lambda r: _qs(0.0, r, "core") + _qs(r, 2.0 * r),
-        q_o_fn=_qs,
-        gmat_fn=_gmat,
-        p_step=p_step,
-        pw_step=pw_step,
-        n_c=n_c,
-        n_s=n_s,
-        n_sub_eff=n_sub,
-        pde=pde,
-        param=param,
-        dtype=dtype,
-        use_doubling=use_doubling,
-        n_outer_scale_inv=n_outer_si,
-        l_top_curved=None,
+        is_scale_inv=cluster.scale_invariant and cluster.kind == "vertex",
+        q_cb_fn=lambda r: _qsh(0.0, r, "core") + _qsh(r, 2.0 * r),
+        q_o_fn=_qsh, gmat_fn=_gm, p_step=p_st, pw_step=pw_st, n_c=nc, n_s=ns,
+        n_sub_eff=n_sub, pde=pde, param=param, dtype=dt, use_doubling=use_doubling,
+        n_outer_scale_inv=n_osi, l_top_curved=None,
         l_rhs_req=int(l_rhs_exact) if cluster.kind == "vertex" else 0,
     )
     return _Cluster3DCompression(
-        rec["r_loc"],
-        rec["m_base"],
-        rec["r_base"],
-        p_step,
-        p_shell,
-        pc,
-        n_c,
-        n_s,
-        n_per,
-        n_fine_cluster,
-        rec["n_doubled"],
-        _qs(0.0, 0.5, "core") + _qs(0.5, 1.0),
-        rec["recon_steps"],
-        rec["q_pows"],
-        rec["a_lap"],
-        rec["n_deep"],
-        rec["n_outer"],
-        pw_step=pw_step,
+        rec["r_loc"], rec["m_base"], rec["r_base"], p_st, p_shell, pc, nc, ns,
+        n_per, n_fine, rec["n_doubled"], _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0),
+        rec["recon_steps"], rec["q_pows"], rec["a_lap"], rec["n_deep"],
+        rec["n_outer"], pw_step=pw_st,
         rhs_schur_levels=tuple(rec["rhs_schur_levels"]),
-        r_rhs_base=rec["r_rhs_base"],
-        r_rhs_rad=rec["r_rhs_rad"],
-        kind=cluster.kind,
-        face_cuts=cuts_eff,
-        h0_base=rec["h0"],
-        work_record={
-            "n_c": n_c,
-            "n_s": n_s,
-            "n_schur_steps": rec["n_schur"],
-            "n_redheffer_stars": rec["n_stars"],
-            "used_redheffer": rec["used_red"],
-            "n_seam_outer": 0,
-        },
+        r_rhs_base=rec["r_rhs_base"], r_rhs_rad=rec["r_rhs_rad"],
+        kind=cluster.kind, face_cuts=cuts_eff, h0_base=rec["h0"],
+        work_record=_work_rec(
+            nc, ns, rec["n_schur"], rec["n_stars"], rec["used_red"],
+        ),
     )
-
 
 def _compress_cluster_hardened(
-    cluster: VertexCluster3D,
-    p_shell: int,
-    p_core: int,
-    n_sub: int,
-    default_edge_cuts: tuple[float, ...],
-    face_cuts_override: Any,
-    pde: str,
-    param: float,
-    use_doubling: bool = True,
-) -> _Cluster3DCompression:
-    """Compress one 3D cluster with per-face matched cuts and hardened quadrature."""
+    cluster, p_shell, p_core, n_sub, default_edge_cuts,
+    face_cuts_override, pde, param, use_doubling=True,
+):
     return _compress_cluster_3d(
-        cluster,
-        p_shell=p_shell,
-        n_sub=n_sub,
-        edge_cuts=default_edge_cuts,
-        pde=pde,
-        param=param,
-        use_doubling=use_doubling,
-        p_core=p_core,
-        hardened=True,
-        face_cuts_override=face_cuts_override,
+        cluster, p_shell=p_shell, n_sub=n_sub, edge_cuts=default_edge_cuts,
+        pde=pde, param=param, use_doubling=use_doubling, p_core=p_core,
+        hardened=True, face_cuts_override=face_cuts_override,
     )
 
-
-def _reconstruct_cluster_fine_shells(
-    cl: VertexCluster3D,
-    comp: _Cluster3DCompression,
-    tilde_cluster: np.ndarray,
-    r_level_cache: dict[int, np.ndarray] | None = None,
-) -> list[tuple[list[tuple[int, float, float, float, float, int]], np.ndarray]]:
-    """Reconstruct exact fine-shell densities on a vertex or edge cluster."""
-    n_f = len(cl.faces)
+def _reconstruct_cluster_fine_shells(cl, comp, tilde_cluster, r_level_cache=None):
     if comp.kind == "smooth":
         return [(comp.outer_quads, comp.r_loc @ tilde_cluster)]
+    nf = len(cl.faces)
 
-    def _qs(r0: float, r1: float, role: str = "shell") -> list[Any]:
-        return _cluster_shell_quads(
-            comp.kind,
-            n_f,
-            r0,
-            r1,
-            role,
-            comp.face_cuts,
-            comp.p_shell,
-            comp.p_core,
-            comp.face_r_scales,
+    def _qsh(r0, r1, role="shell"):
+        return _vq._cluster_shell_quads(
+            comp.kind, nf, r0, r1, role, comp.face_cuts,
+            comp.p_shell, comp.p_core, comp.face_r_scales,
         )
 
-    shells: list[
-        tuple[list[tuple[int, float, float, float, float, int]], np.ndarray]
-    ] = []
-    t_cur = tilde_cluster.copy()
+    shs, tc = [], tilde_cluster.copy()
     if comp.kind == "edge":
-        assert comp.edge_x2_ext is not None and comp.edge_a_ext is not None
-        sig_out = comp.edge_x2_ext @ t_cur
-        shells.append((comp.edge_outer_quads_only, sig_out))
-        t_cur = comp.p_step @ (t_cur[: comp.n_c] - comp.edge_a_ext @ sig_out)
-    for x2, a_k, r_in, r_out in reversed(comp.recon_steps):
-        sig_o = x2 @ t_cur
-        shells.append((_qs(r_in, r_out), sig_o))
-        t_cur = comp.p_step @ t_cur[: comp.n_c] - a_k @ sig_o
+        so = comp.edge_x2_ext @ tc
+        shs.append((comp.edge_outer_quads_only, so))
+        tc = comp.p_step @ (tc[: comp.n_c] - comp.edge_a_ext @ so)
 
-    if comp.kind != "edge" and comp.n_deep > 0:
-        assert comp.a_lap is not None
-        lvl_cache = {} if r_level_cache is None else r_level_cache
-        rad = 0.25 * (2.0 ** (-len(comp.recon_steps)))
-        for step_i in range(comp.n_deep):
-            m_rem = comp.n_deep - step_i
-            r_use = lvl_cache.get(m_rem)
-            if r_use is None:
-                r_use = redheffer_apply_level(m_rem, comp.r_base, comp.q_pows)
-                lvl_cache[m_rem] = r_use
-            sig_o = (r_use @ t_cur)[comp.n_c :]
-            shells.append((_qs(2.0 * rad, 4.0 * rad), sig_o))
-            t_cur = comp.p_step @ t_cur[: comp.n_c] - comp.a_lap @ sig_o
-            rad *= 0.5
-        r_b = 2.0 * rad
-    else:
-        r_b = comp.h0_base
-    sig_base = comp.r_base @ t_cur
-    shells.append((_qs(r_b, 2.0 * r_b), sig_base[comp.n_c :]))
-    shells.append((_qs(0.0, r_b, "core"), sig_base[: comp.n_c]))
-    return shells
+    def _on_sh(r0, r1, _sc, so):
+        shs.append((_qsh(r0, r1), so))
+        return False
+
+    rb, tc = _unwind_dyadic_vertex(
+        nc=comp.n_c, p_step=comp.p_step, recon_steps=comp.recon_steps,
+        rhs_levels=(), n_deep=0 if comp.kind == "edge" else comp.n_deep,
+        r_base=comp.r_base, q_pows=comp.q_pows, a_lap=comp.a_lap, h0=comp.h0_base,
+        tilde=tc, tcorr=tc, unfv=None, gbv=None, on_shell=_on_sh,
+        r_cache=r_level_cache, has_x1=False,
+    )
+    assert rb is not None and tc is not None
+    sb = comp.r_base @ tc
+    shs.extend([
+        (_qsh(rb, 2 * rb), sb[comp.n_c :]), (_qsh(0.0, rb, "core"), sb[: comp.n_c]),
+    ])
+    return shs

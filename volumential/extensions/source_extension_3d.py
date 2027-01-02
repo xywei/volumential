@@ -6,81 +6,50 @@ from __future__ import annotations
 import enum
 import math
 import warnings
-from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
-from numpy.polynomial.legendre import legval, legvander
+from numpy.polynomial.legendre import legvander
 from scipy import linalg as sla
-from scipy.linalg.blas import dtpsv
-from scipy.linalg.lapack import dorgqr, dormqr
-from scipy.ndimage import label
 from scipy.spatial import KDTree
 
-from volumential.fmm._cutcell_core.basis import (
-    _FIT_TOLERANCE,
-    _FULL_LEAF_NOISE_UNIT as _FULL_BOX_NOISE,
-    _MAX_NOISE_GAIN as _MAX_NOISE,
-    _MIN_FIT_NODES as _MIN_NODES,
-    _MIN_SINGULAR_RATIO,
-    _TEST_DIRECTIONS as _DIRECTIONS,
-    _basis_exponents as _modes,
-    _candidate_box_bounds_core,
-    _eval_poly_on_leaf_nodes,
-    _eval_test_family,
-    _leaf_lagrange_1d,
-    _pack_upper_tri,
-    candidate_box_schedule as _regions,
-    eval_legendre_product_basis,
-)
-from volumential.mesh._uniform_boxes import (
-    BOX_NODES as _BOX_NODES,
-    NODES_PER_BOX as _NODES_PER_BOX,
-    PAD as _PAD,
-    UNIT_NODES as _UNIT_NODES,
-    Q as _Q,
-    UniformBoxes,
-    W as _W,
-    X as _X,
-    tensor_points as _tensor,
-)
+from volumential.fmm._cutcell_core import basis as _cb
+from volumential.mesh import _uniform_boxes as _ub
 
 
 __all__ = [
-    "BoxFlag",
-    "CurvedBody",
-    "ExtendedSource",
-    "SourceExtension3D",
-    "SourceExtensionError",
-    "SourceExtensionWarning",
+    "BoxFlag", "CurvedBody", "ExtendedSource", "SourceExtension3D",
+    "SourceExtensionError", "SourceExtensionWarning",
 ]
+_PASSES, _SELECT_KH, _LIMIT_KH, _MIN_NCOS = 3, 1.0, (1.0, 0.8), 0.3
+_COARSE, _FINE, _REGIONS = 8, 16, _cb.candidate_box_schedule()
+_W1 = np.full(_FINE + 1, 1.0 / _FINE)
+_W1[[0, -1]] /= 2
+_W3 = np.einsum("i,j,k->ijk", _W1, _W1, _W1).ravel()
+_G3 = _ub.tensor_points(np.linspace(0, 1, _FINE + 1))
+_LAT = _ub.tensor_points(np.linspace(0, 1, _COARSE + 1))
+_FACES = np.concatenate([np.eye(3, dtype=int), -np.eye(3, dtype=int)])
+_NBR27 = _ub.tensor_points(np.arange(-1, 2))
+_QPROJ = legvander(_ub.X, _ub.Q - 1) * _ub.W[:, None] * (np.arange(_ub.Q) + 0.5)
 
-_PASSES = 3
-_SELECT_KH = 1.0
-_LIMIT_KH = (1.0, 0.8)
-_MIN_NORMAL_COSINE = 0.3
-_COARSE, _FINE = 8, 16
-_REGIONS = _regions()
-
+def _req(cond: bool, msg: str, exc: type[Exception] = ValueError) -> None:
+    if not cond:
+        raise exc(msg)
 
 class SourceExtensionError(RuntimeError):
     """The source cannot be extended to a usable density."""
 
-
 class SourceExtensionWarning(RuntimeWarning):
     """The extension was made, but it is not trusted on some boxes."""
-
 
 class BoxFlag(enum.IntFlag):
     """Why a box is not trusted. A box without a flag has the value 0."""
 
-    NO_FIT = 1
-    NOISY_FIT = 2
-    COARSE_BOUNDARY = 4
-    FOLDED_BOUNDARY = 8
-    UNRESOLVED_SOURCE = 16
-
+    NO_FIT, NOISY_FIT, COARSE_BOUNDARY, FOLDED_BOUNDARY, UNRESOLVED_SOURCE = (
+        1, 2, 4, 8, 16
+    )
 
 class CurvedBody:
     """A smooth solid body given by signed distance or boundary samples."""
@@ -93,36 +62,29 @@ class CurvedBody:
     ) -> None:
         self._distance, self._inside = signed_distance, inside
         self._points, self._normals = boundary_points, boundary_normals
-
     @classmethod
     def from_signed_distance(
         cls, function: Callable[[np.ndarray], np.ndarray]
     ) -> CurvedBody:
         """Make a body from its signed distance, negative inside."""
         return cls(signed_distance=function)
-
     @classmethod
     def from_samples(
         cls, boundary_points: np.ndarray, boundary_normals: np.ndarray,
         inside: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> CurvedBody:
         """Make a body from boundary points and outward normals."""
-        pts = np.array(boundary_points, dtype=np.float64)
-        nrm = np.array(boundary_normals, dtype=np.float64)
-        if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape != nrm.shape:
-            raise ValueError(
-                "boundary_points and boundary_normals "
-                "must have shape (n, 3)"
-            )
+        pts = np.array(boundary_points, float)
+        nrm = np.array(boundary_normals, float)
+        _req(pts.ndim == 2 and pts.shape[1] == 3 and pts.shape == nrm.shape,
+             "boundary_points/normals must have shape (n, 3)")
         ln = np.linalg.norm(nrm, axis=1)
-        if not (np.isfinite(pts).all() and np.isfinite(ln).all()):
-            raise ValueError("boundary_points and boundary_normals must be finite")
-        if len(pts) < 4 or (ln == 0).any():
-            raise ValueError("a body needs boundary points with nonzero normals")
-        return cls(
-            inside=inside, boundary_points=pts, boundary_normals=nrm / ln[:, None]
-        )
-
+        _req(bool(np.isfinite(pts).all() and np.isfinite(ln).all()),
+             "boundary points and normals must be finite")
+        _req(len(pts) >= 4 and not bool((ln == 0).any()),
+             "need >= 4 boundary points with nonzero normals")
+        return cls(inside=inside, boundary_points=pts,
+                   boundary_normals=nrm / ln[:, None])
 
 @dataclass(frozen=True)
 class ExtendedSource:
@@ -131,346 +93,215 @@ class ExtendedSource:
     density: np.ndarray
     flags: np.ndarray
     error_estimate: np.ndarray
-
     @property
     def ok(self) -> bool:
         """Whether no box has a flag."""
         return not self.flags.any()
 
-
-@dataclass(frozen=True)
-class _Boundary:
-    points: np.ndarray
-    normals: np.ndarray
-    tree: KDTree
-    distance: Callable[[np.ndarray], np.ndarray] | None
-
-    def depth(self, x: np.ndarray) -> np.ndarray:
-        if self.distance is not None:
-            return -np.asarray(self.distance(x), dtype=np.float64)
-        _, i = self.tree.query(x)
-        return np.einsum("ij,ij->i", self.points[i] - x, self.normals[i])
-
-
-def _sample_signed_distance(
-    distance: Callable[[np.ndarray], np.ndarray], start: np.ndarray, h: float
-) -> tuple[np.ndarray, np.ndarray]:
-    step = 1e-3 * h * np.eye(3)
-
-    def _grad(x: np.ndarray) -> np.ndarray:
-        return np.stack(
-            [
-                (np.asarray(distance(x + e)) - np.asarray(distance(x - e)))
-                / (2e-3 * h) for e in step
-            ],
-            1
-        )
-
-    x = start.copy()
+def _sample_sd(dist, start: np.ndarray, h: float):
+    step, x = 1e-3 * h * np.eye(3), start.copy()
+    def _g(p):
+        return np.stack([
+            (np.asarray(dist(p + e)) - np.asarray(dist(p - e))) / (2e-3 * h)
+            for e in step
+        ], 1)
     for _ in range(4):
-        g = _grad(x)
-        x -= (np.asarray(distance(x)) / np.maximum((g**2).sum(1), 0.25))[:, None] * g
-    g = _grad(x)
+        g = _g(x)
+        x -= (np.asarray(dist(x)) / np.maximum((g**2).sum(1), 0.25))[:, None] * g
+    g = _g(x)
     ln = np.linalg.norm(g, axis=1)
-    if len(x) and abs(np.median(ln) - 1) > 0.01:
-        raise ValueError(
-            f"the given function is not a signed "
-            f"distance: gradient length is {np.median(ln):.3g} "
-            f"instead of 1"
-        )
-    good = (np.abs(np.asarray(distance(x))) < 1e-6 * h) & (ln > 0.5)
-    return x[good], g[good] / ln[good, None]
+    _req(
+        not len(x) or abs(float(np.median(ln)) - 1) <= 0.01,
+        "not a signed distance",
+    )
+    ok = (np.abs(np.asarray(dist(x))) < 1e-6 * h) & (ln > 0.5)
+    return x[ok], g[ok] / ln[ok, None]
 
-
-@dataclass
-class _Piece:
-    lower: np.ndarray
-    extent: np.ndarray
-    reaches: np.ndarray
-    points: np.ndarray
-    weights: np.ndarray
-    volume: float
-    centroid: np.ndarray
-    foot: np.ndarray
-    normal: np.ndarray
-    shape: np.ndarray
-    folded: bool
-
-    @property
-    def l2_factor(self) -> float:
-        return math.sqrt(
-            (3 * self.volume / (4 * math.pi)) ** (1 / 3) / (4 * math.pi)
-        )
-
-    @property
-    def sup_factor(self) -> float:
-        return 0.5 * (3 * self.volume / (4 * math.pi)) ** (2 / 3)
-
-
-@dataclass
 class _Fit:
-    degree: int
-    lower: np.ndarray
-    upper: np.ndarray
-    index: np.ndarray
-    axis_values: list[np.ndarray]
-    triangle: np.ndarray
-    check_points: np.ndarray
-    lebesgue: float
-    l2_factor: float
-    sup_factor: float
-    volume: float
-    own: np.ndarray
-
-    def legendre(self, x: np.ndarray, axis: int) -> np.ndarray:
-        lo, hi = self.lower[axis], self.upper[axis]
-        return legvander((2 * x - lo - hi) / (hi - lo), self.degree)
-
+    def __init__(self, deg, lo, hi, idx, axv, chk, pc, own, tri, leb) -> None:
+        self.degree, self.lower, self.upper = deg, lo, hi
+        self.index, self.axis_values, self.check_points = idx, axv, chk
+        self.l2_factor, self.sup_factor = pc.l2_factor, pc.sup_factor
+        self.volume, self.own = pc.volume, own
+        self.triangle, self.lebesgue = tri, leb
     def basis(self, x: np.ndarray) -> np.ndarray:
-        return eval_legendre_product_basis(x, self.lower, self.upper, self.degree)
-
-    def _expand(self, c: np.ndarray, axes: list[np.ndarray]) -> np.ndarray:
-        ijk, norm, _ = _modes(self.degree)
-        t = np.zeros((self.degree + 1,) * 3)
-        t[tuple(ijk.T)] = c * norm
-        t = np.matmul(axes[1], t @ axes[2].T)
-        return (axes[0] @ t.reshape(len(t), -1)).reshape(
-            len(axes[0]), len(axes[1]), len(axes[2])
+        return _cb.eval_legendre_product_basis(
+            x, self.lower, self.upper, self.degree
         )
-
-    def _project(self, r: np.ndarray) -> np.ndarray:
-        ijk, norm, _ = _modes(self.degree)
-        a, b, c = self.axis_values
-        t = (a.T @ r.reshape(len(r), -1)).reshape(self.degree + 1, *r.shape[1:])
-        return (np.matmul(b.T, t) @ c)[tuple(ijk.T)] * norm
-
     def solve(self, f: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        used = self.index >= 0
-        data = np.zeros(self.index.shape)
+        used, data = self.index >= 0, np.zeros(self.index.shape)
         data[used] = f[self.index[used]]
-        n = len(_modes(self.degree)[0])
+        ijk, norm, _ = _cb._basis_exponents(self.degree)
+        n, (a, b, avc), ijkt = len(ijk), self.axis_values, tuple(ijk.T)
         c, d, r = np.zeros(n), np.zeros(n), data
         for _ in range(_PASSES):
-            y = dtpsv(n, self.triangle, self._project(r), trans=1)
+            t = np.einsum("ia,jb,kc,ijk->abc", a, b, avc, r, optimize=True)
+            y = _cb._DTPSV(n, self.triangle, t[ijkt] * norm, trans=1)
             d += y
-            c += dtpsv(n, self.triangle, y)
-            r = np.where(used, data - self._expand(c, self.axis_values), 0.0)
+            c += _cb._DTPSV(n, self.triangle, y)
+            ten = np.zeros((self.degree + 1,) * 3)
+            ten[ijkt] = c * norm
+            ex = np.einsum("ia,jb,kc,abc->ijk", a, b, avc, ten, optimize=True)
+            r = np.where(used, data - ex, 0.0)
         return c, d, r
-
     def on_box(self, c: np.ndarray, lower: np.ndarray, h: float) -> np.ndarray:
-        return _eval_poly_on_leaf_nodes(
+        return _cb._eval_poly_on_leaf_nodes(
             c, self.degree, self.lower, self.upper, lower, h
         )
 
-
-def _chunks(index: np.ndarray, size: int = 1024) -> Iterable[np.ndarray]:
-    return (index[i : i + size] for i in range(0, len(index), size))
-
-
-class _Geometry(UniformBoxes):
-    def __init__(
-        self, nodes: np.ndarray, body: CurvedBody, node_inside: np.ndarray | None
-    ) -> None:
+class _Geometry(_ub.UniformBoxes):
+    def __init__(self, nodes: np.ndarray, body: CurvedBody, node_inside) -> None:
         super().__init__(nodes)
-        self._classify(body, node_inside)
-
-    def _classify(self, body: CurvedBody, node_inside: np.ndarray | None) -> None:
-        h, reach = self.h, 0.5 * math.sqrt(3) * self.h * (1 + 1e-9)
-        centre, lattice = self.lower + h / 2, _tensor(np.linspace(0, 1, _COARSE + 1))
+        h, ctr = self.h, self.lower + self.h / 2
+        reach = 0.5 * math.sqrt(3) * h * (1 + 1e-9)
         if body._distance is not None:
-            depth = -np.asarray(body._distance(centre), dtype=np.float64)
-            if depth.shape != (self.n_boxes,):
-                raise ValueError(
-                    "the signed distance must return one "
-                    "value per point"
-                )
-            start = [
+            depth = -np.asarray(body._distance(ctr), float)
+            _req(depth.shape == (self.n_boxes,), "signed distance: 1 per point")
+            near = np.flatnonzero(np.abs(depth) <= reach)
+            st = [
                 x[np.abs(np.asarray(body._distance(x))) <= 0.11 * h]
-                for part in _chunks(np.flatnonzero(np.abs(depth) <= reach))
-                for x in ((self.lower[part][:, None] + h * lattice).reshape(-1, 3),)
+                for i in range(0, len(near), 1024)
+                for x in (
+                    (self.lower[near[i : i + 1024]][:, None] + h * _LAT)
+                    .reshape(-1, 3),
+                )
             ]
-            x = np.concatenate(start) if start else np.zeros((0, 3))
+            x = np.concatenate(st) if st else np.zeros((0, 3))
             key = np.rint((x - self.origin) / h * _COARSE).astype(np.int64)
-            span = int(key.max(initial=0)) + 1
-            x = x[np.unique(
-                (key[:, 0] * span + key[:, 1]) * span + key[:, 2], return_index=True
-            )[1]]
-            points, normals = _sample_signed_distance(body._distance, x, h)
+            sp = int(key.max(initial=0)) + 1
+            _, ui = np.unique(
+                (key[:, 0] * sp + key[:, 1]) * sp + key[:, 2], return_index=True
+            )
+            pts, nrms = _sample_sd(body._distance, x[ui], h)
         else:
             assert body._points is not None and body._normals is not None
-            points, normals = body._points, body._normals
-        if len(points) == 0:
-            raise ValueError("the boundary of the body does not meet the mesh")
-        self.boundary = bdy = _Boundary(
-            points, normals, KDTree(points), body._distance
-        )
+            pts, nrms = body._points, body._normals
+        _req(len(pts) > 0, "the boundary of the body does not meet the mesh")
+        self.bpts, self.bnrms, self.btree = pts, nrms, KDTree(pts)
+        def _depth(p: np.ndarray) -> np.ndarray:
+            if body._distance is not None:
+                return -np.asarray(body._distance(p), float)
+            _, i = self.btree.query(p)
+            return np.einsum("ij,ij->i", pts[i] - p, nrms[i])
         gap = 0.0
         if body._distance is None:
-            gap = float(bdy.tree.query(points, k=2)[0][:, 1].max())
-            if gap > 0.25 * h:
-                raise ValueError(
-                    f"the boundary points have gaps of {gap / h:.2g} "
-                    f"box widths; at most 0.25 are allowed"
-                )
-            depth = bdy.depth(centre)
+            gap = float(self.btree.query(pts, k=2)[0][:, 1].max())
+            _req(gap <= 0.25 * h, f"boundary gaps {gap / h:.2g}h exceed 0.25h")
+            depth = _depth(ctr)
         self._inside_test = (
-            body._inside if (
-                body._distance is None and body._inside is not None
-            ) else (lambda x: bdy.depth(x) >= 0)
+            body._inside if (body._distance is None and body._inside is not None)
+            else (lambda p: _depth(p) >= 0)
         )
-        home = self.boxes_of(points)
-        if (home < 0).any():
-            raise ValueError("the body reaches out of the mesh")
-        has_b = np.zeros(self.n_boxes, bool)
-        has_b[home] = True
-        self.inside = np.repeat(self.contains(centre)[:, None], _NODES_PER_BOX, 1)
-        centre_in, cut = self.inside[:, 0].copy(), has_b.copy()
-        for part in _chunks(np.flatnonzero(np.abs(depth) <= reach + 2 * gap)):
-            x = self.lower[part][:, None]
-            an, ol = (
-                self.contains(x + h * _BOX_NODES), self.contains(x + h * lattice)
-            )
-            self.inside[part] = an
-            cut[part] |= (an.any(1) | ol.any(1)) & ~(an.all(1) & ol.all(1))
+        home = self.boxes_of(pts)
+        _req(not bool((home < 0).any()), "the body reaches out of the mesh")
+        cut = np.zeros(self.n_boxes, bool)
+        cut[home] = True
+        self.inside = np.repeat(self.contains(ctr)[:, None], _ub.NODES_PER_BOX, 1)
+        cin = self.inside[:, 0].copy()
+        cand = np.flatnonzero(np.abs(depth) <= reach + 2 * gap)
+        for i in range(0, len(cand), 1024):
+            p = cand[i : i + 1024]
+            x = self.lower[p][:, None]
+            an = self.contains(x + h * _ub.BOX_NODES)
+            ol = self.contains(x + h * _LAT)
+            self.inside[p] = an
+            cut[p] |= (an.any(1) | ol.any(1)) & ~(an.all(1) & ol.all(1))
         if node_inside is not None:
             gv = np.asarray(node_inside)
-            if gv.dtype != bool or gv.shape != (self.n_boxes * _NODES_PER_BOX,):
-                raise ValueError("node_inside must be one bool per node")
-            gv = gv.reshape(-1, _NODES_PER_BOX)[:, self.order]
-            if (gv[~cut] != self.inside[~cut]).any():
-                raise ValueError(
-                    "node_inside contradicts the body away "
-                    "from its boundary"
-                )
-            self.inside = gv.copy()
-        self.cut, self.inner = np.flatnonzero(cut), np.flatnonzero(~cut & centre_in)
-        if not (
-            self.inside[self.inner].all()
-            and not self.inside[~cut & ~centre_in].any()
-        ):
-            raise SourceExtensionError(
-                "the boundary points and the inside "
-                "test of the body disagree"
+            _req(
+                gv.dtype == bool and gv.shape == (self.n_boxes * _ub.NODES_PER_BOX,),
+                "node_inside must be one bool per node",
             )
-        faces = np.concatenate([np.eye(3, dtype=int), -np.eye(3, dtype=int)])
-        if len(self.inner) and (self.neighbours(self.inner, faces) < 0).any():
-            raise ValueError("the body reaches out of the mesh")
-        for side, missing in zip(
-            faces, self.neighbours(self.cut, faces).T, strict=True
-        ):
-            if self.contains(
-                self.lower[self.cut[missing < 0]][:, None] + h
-                * lattice[(lattice @ side) == max(side.sum(), 0)]
-            ).any():
-                raise ValueError("the body reaches out of the mesh")
-        self.radius = max(float(np.abs(depth[centre_in]).max(initial=0.0)), 0.5 * h)
-
+            gv = gv.reshape(-1, _ub.NODES_PER_BOX)[:, self.order]
+            _req(not bool((gv[~cut] != self.inside[~cut]).any()),
+                 "node_inside contradicts body away from boundary")
+            self.inside = gv.copy()
+        self.cut, self.inner = np.flatnonzero(cut), np.flatnonzero(~cut & cin)
+        ok_in = self.inside[self.inner].all() and not self.inside[~cut & ~cin].any()
+        _req(bool(ok_in), "boundary/inside disagree", SourceExtensionError)
+        in_nb = len(self.inner) and (self.neighbours(self.inner, _FACES) < 0).any()
+        _req(not in_nb, "the body reaches out of the mesh")
+        for s, miss in zip(_FACES, self.neighbours(self.cut, _FACES).T, strict=True):
+            sel = self.lower[self.cut[miss < 0]][:, None]
+            fl = _LAT[(_LAT @ s) == max(s.sum(), 0)]
+            _req(not bool(self.contains(sel + h * fl).any()),
+                 "the body reaches out of the mesh")
+        self.radius = max(float(np.abs(depth[cin]).max(initial=0.0)), 0.5 * h)
     def contains(self, x: np.ndarray) -> np.ndarray:
         flat = np.asarray(self._inside_test(x.reshape(-1, 3)))
-        if flat.shape != (x.size // 3,):
-            raise ValueError("the inside test must return one value per point")
+        _req(flat.shape == (x.size // 3,), "inside test: 1 value per point")
         return flat.astype(bool).reshape(x.shape[:-1])
-
-    def piece(self, box: int) -> _Piece:
-        h, lo, bdy = self.h, self.lower[box], self.boundary
-        near = np.array(bdy.tree.query_ball_point(lo + h / 2, 1.75 * h), int)
-        at = bdy.points[near]
+    def piece(self, box: int) -> SimpleNamespace:
+        h, lo = self.h, self.lower[box]
+        near = np.array(self.btree.query_ball_point(lo + h / 2, 1.75 * h), int)
+        at = self.bpts[near]
         own = ((at >= lo - 1e-12 * h) & (at <= lo + h * (1 + 1e-12))).all(1)
-
-        def _samp(
-            lo_s: np.ndarray, sz: np.ndarray, n: int
-        ) -> tuple[np.ndarray, np.ndarray]:
-            w = np.full(n + 1, 1.0 / n)
-            w[[0, -1]] /= 2
-            x = lo_s + sz * _tensor(np.linspace(0, 1, n + 1))
-            wt = np.einsum("i,j,k->ijk", w, w, w).ravel() * np.prod(sz)
-            keep = self.contains(x)
-            return x[keep], wt[keep]
-
-        x, w = _samp(lo, np.full(3, h), _FINE)
-        hull = np.concatenate([x, at[own]])
-        if len(hull) == 0:
-            hull = lo[None] + h / 2
+        def _samp(ls, sz):
+            k = self.contains(xs := ls + sz * _G3)
+            return xs[k], (_W3 * np.prod(sz))[k]
+        x, w = _samp(lo, np.full(3, h))
+        hull = h0 if len(h0 := np.concatenate([x, at[own]])) else (lo[None] + h / 2)
         ends = np.stack([hull.min(0), hull.max(0)], 1)
-        reaches = np.stack(
+        reach = np.stack(
             [ends[:, 0] <= lo + 1e-9 * h, ends[:, 1] >= lo + h * (1 - 1e-9)], 1
         )
         if len(x) < 200:
-            x, w = _samp(
-                ends[:, 0], np.maximum(ends[:, 1] - ends[:, 0], 1e-6 * h), _FINE
-            )
+            x, w = _samp(ends[:, 0], np.maximum(ends[:, 1] - ends[:, 0], 1e-6 * h))
         vol = float(w.sum())
         if len(x) < 8:
             x, vol = hull, max(vol, 1e-6 * h**3)
             w = np.full(len(x), vol / len(x))
         if len(x) > 800:
             st = -(-len(x) // 800)
-            x, w = x[::st], w[::st]
-            w = w * (vol / w.sum())
+            x, w = x[::st], w[::st] * (vol / w[::st].sum())
         ctr = w @ x / w.sum()
-        _, i = bdy.tree.query(ctr[None])
-        foot, normal = bdy.points[i[0]], bdy.normals[i[0]]
-        close = np.array(bdy.tree.query_ball_point(foot, 0.75 * h), int)
-        shape = np.zeros((3, 3))
-        if (same := bdy.normals[close] @ normal > 0.5).sum() > 6:
+        i = int(self.btree.query(ctr)[1])
+        foot, nrm = self.bpts[i], self.bnrms[i]
+        cl = np.array(self.btree.query_ball_point(foot, 0.75 * h), int)
+        shp = np.zeros((3, 3))
+        if (same := self.bnrms[cl] @ nrm > 0.5).sum() > 6:
             s = np.linalg.lstsq(
-                bdy.points[close[same]] - foot, bdy.normals[close[same]] - normal,
-                rcond=1e-2
+                self.bpts[cl[same]] - foot, self.bnrms[cl[same]] - nrm, rcond=1e-2
             )[0]
-            ac = np.eye(3) - np.outer(normal, normal)
-            shape = ac @ (0.5 * (s + s.T)) @ ac
-        n, y = bdy.normals[near[own]], at[own]
-        folded = len(n) > 1 and bool((n @ n[:: max(
-            1, len(n) // 50
-        )].T).min() < _MIN_NORMAL_COSINE)
-        for t in (0.125 * h, 0.25 * h, 0.5 * h):
-            folded |= bool(
-                self.contains(y + t * n).any()
-            ) or not self.contains(y - t * n).all()
-        return _Piece(lo, ends, reaches, x, w, vol, ctr, foot, normal, shape, folded)
-
-    def region(
-        self, piece: _Piece, sides: tuple[float, float, float]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        return _candidate_box_bounds_core(
-            piece.normal, piece.reaches, piece.extent, piece.lower, self.h, sides
+            ac = np.eye(3) - np.outer(nrm, nrm)
+            shp = ac @ (0.5 * (s + s.T)) @ ac
+        n, y = self.bnrms[near[own]], at[own]
+        fld = len(n) > 1 and bool(
+            (n @ n[:: max(1, len(n) // 50)].T).min() < _MIN_NCOS
         )
-
-    def region_nodes(
-        self, box: int, piece: _Piece, lo: np.ndarray, hi: np.ndarray
-    ) -> tuple[list[np.ndarray], np.ndarray]:
-        x, cell, local = [], [], []
+        for t in (0.125 * h, 0.25 * h, 0.5 * h):
+            fld |= bool(self.contains(y + t * n).any()) or not self.contains(
+                y - t * n
+            ).all()
+        rq = (3 * vol / (4 * math.pi)) ** (1 / 3)
+        return SimpleNamespace(
+            lower=lo, extent=ends, reaches=reach, points=x, weights=w, volume=vol,
+            centroid=ctr, foot=foot, normal=nrm, shape=shp, folded=fld,
+            l2_factor=math.sqrt(rq / (4 * math.pi)), sup_factor=0.5 * rq * rq,
+        )
+    def region_nodes(self, box: int, piece: SimpleNamespace, lo, hi):
+        x, cell, loc = [], [], []
         for a in range(3):
-            c0 = max(math.floor((lo[a] - self.origin[a]) / self.h) - 1, -_PAD)
+            c0 = max(math.floor((lo[a] - self.origin[a]) / self.h) - 1, -_ub.PAD)
             c1 = min(
                 math.floor((hi[a] - self.origin[a]) / self.h) + 1,
-                self.box_at.shape[a] - _PAD - 1
+                self.box_at.shape[a] - _ub.PAD - 1,
             )
             k = np.arange(c0, c1 + 1)
-            z = self.origin[a] + self.h * (k[:, None] + _UNIT_NODES)
+            z = self.origin[a] + self.h * (k[:, None] + _ub.UNIT_NODES)
             use = (z >= lo[a]) & (z <= hi[a])
             x.append(z[use])
-            cell.append(np.repeat(k, _Q).reshape(-1, _Q)[use])
-            local.append(np.tile(np.arange(_Q), (len(k), 1))[use])
-        boxes = self.box_at[np.ix_(*[c + _PAD for c in cell])]
-        i, j, k = np.ix_(*local)
-        num = boxes * _NODES_PER_BOX + (i * _Q + j) * _Q + k
+            cell.append(np.repeat(k, _ub.Q).reshape(-1, _ub.Q)[use])
+            loc.append(np.tile(np.arange(_ub.Q), (len(k), 1))[use])
+        boxes = self.box_at[np.ix_(*[c + _ub.PAD for c in cell])]
+        i, j, k = np.ix_(*loc)
+        num = boxes * _ub.NODES_PER_BOX + (i * _ub.Q + j) * _ub.Q + k
         used = boxes >= 0
         used[used] = self.inside.reshape(-1)[num[used]]
-        parts, n_parts = label(used, np.ones((3, 3, 3)))
-        if n_parts > 1:
-            cnt = np.bincount(
-                parts[used & (boxes == box)], minlength=n_parts + 1
-            )[1:]
-            keep = (1 + int(cnt.argmax())) if cnt.any() else int(
-                parts.ravel()[np.where(
-                    used,
-                    ((np.stack(
-                        np.meshgrid(*x, indexing="ij"), -1
-                    ) - piece.centroid) ** 2).sum(-1),
-                    np.inf
-                ).argmin()]
-            )
+        parts, keep, np_ = _cb._select_connected_component_3d(
+            used, boxes, box, x, piece.centroid
+        )
+        if np_ > 1:
             used &= parts == keep
         num = np.where(used, num, -1)
         for a in range(3):
@@ -478,142 +309,100 @@ class _Geometry(UniformBoxes):
             if len(full) == 0:
                 return x, num[:0]
             sl = slice(full[0], full[-1] + 1)
-            x[a] = x[a][sl]
-            cut = (*(slice(None),) * a, sl)
+            x[a], cut = x[a][sl], (*(slice(None),) * a, sl)
             num, used = num[cut], used[cut]
         return x, num
 
-
-def _test_sources(
-    piece: _Piece, x: np.ndarray, k: float, radius: float, dirs: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    return _eval_test_family(piece, x, k, radius, dirs, center=piece.centroid)
-
-
-class _Candidate:
-    def __init__(
-        self, geo: _Geometry, box: int, piece: _Piece,
-        sides: tuple[float, float, float], degree: int,
-        seen: dict[tuple[int, int], np.ndarray]
-    ) -> None:
-        self.geo, self.piece, self.degree, self.usable, self._q, self.noise = (
-            geo, piece, degree, False, None, np.inf
+def _choose_fit(geo: _Geometry, box: int):
+    pc = geo.piece(box)
+    flags = BoxFlag.FOLDED_BOUNDARY if pc.folded else BoxFlag(0)
+    best, bkey, quiet, seen = None, (3, 0.0), False, {}
+    def _errs(x, vals, q, kh: float, dirs=_cb._TEST_DIRECTIONS):
+        n = len(x)
+        f1, f2 = _cb._eval_test_family(
+            pc, np.concatenate([x, pc.points]), kh / geo.h,
+            geo.radius, dirs, center=pc.centroid,
         )
-        axes, idx = geo.region_nodes(box, piece, *geo.region(piece, sides))
-        self.nodes, used, nm = idx[idx >= 0], idx >= 0, math.comb(degree + 3, 3)
-        if len(self.nodes) < max(_MIN_NODES, nm + 20) or min(idx.shape) < 2:
-            return
-        if (bef := seen.get((
-            degree, len(self.nodes)
-        ))) is not None and np.array_equal(bef, self.nodes):
-            return
-        seen[degree, len(self.nodes)] = self.nodes
-        self.fit = _Fit(
-            degree, np.array([a[0] for a in axes]), np.array(
-                [a[-1] for a in axes]
-            ), idx, [],
-            np.zeros(0), piece.points[:: max(1, len(piece.points) // 200)], 0.0,
-            piece.l2_factor, piece.sup_factor, piece.volume,
-            idx // _NODES_PER_BOX == box,
+        sq1 = pc.weights @ (vals @ (q.T @ f1[:n]) - f1[n:]) ** 2
+        sq2 = pc.weights @ (vals @ (q.T @ f2[:n]) - f2[n:]) ** 2
+        e1, e2 = _cb._family_error_from_sq(sq1, sq2, len(dirs))
+        return pc.l2_factor * math.sqrt(float(e1.max())), (
+            pc.l2_factor * math.sqrt(float(e2.max()))
         )
-        self.fit.axis_values = [self.fit.legendre(x, a) for a, x in enumerate(axes)]
-        self.x = np.stack(
-            [x[i] for x, i in zip(axes, np.nonzero(used), strict=True)], 1
+    for sides, deg in _REGIONS:
+        lr, hr = _cb._candidate_box_bounds_core(
+            pc.normal, pc.reaches, pc.extent, pc.lower, geo.h, sides
         )
-        self.design = self.fit.basis(self.x)
-        self._raw, r = sla.qr(self.design, mode="raw", check_finite=False)
-        self.r = r[:nm]
-        s = sla.svdvals(self.r, check_finite=False)
-        if not s[-1] > _MIN_SINGULAR_RATIO * s[0]:
-            return
-        self.usable, self.values = True, self._orthonormal(piece.points)
-        gram = (self.values * piece.weights[:, None]).T @ self.values
-        self.noise = piece.l2_factor * math.sqrt(max(
-            float(np.linalg.eigvalsh(gram)[-1]), 0.0
-        )) / (_FULL_BOX_NOISE * geo.h**2)
-
-    def _orthonormal(self, x: np.ndarray) -> np.ndarray:
-        return sla.solve_triangular(
-            self.r, self.fit.basis(x).T, trans="T", check_finite=False
-        ).T
-
-    def errors(
-        self, kh: float, dirs: np.ndarray = _DIRECTIONS
-    ) -> tuple[float, float]:
-        piece, n, (refl, tau) = self.piece, len(self.x), self._raw
-        if self._q is None and len(dirs) >= len(_DIRECTIONS):
-            self._q = dorgqr(refl, tau, lwork=64 * len(tau))[0]
-        out, both, k, m = [], np.concatenate([
-            self.x, piece.points
-        ]), kh / self.geo.h, len(dirs)
-        for f in _test_sources(piece, both, k, self.geo.radius, dirs):
-            g = (dormqr(
-                "L", "T", refl, tau, np.asfortranarray(f[:n]), lwork=64 * f.shape[1]
-            )[0][: len(tau)] if self._q is None else self._q.T @ f[:n])
-            out.append(piece.weights @ (self.values @ g - f[n:]) ** 2)
-        return (
-            piece.l2_factor * math.sqrt(max(
-                (out[0][:m] + out[0][m : 2 * m]).max(), out[0][2 * m :].max()
-            )),
-            piece.l2_factor * math.sqrt((out[1][:m] + out[1][m:]).max()),
-        )
-
-    def finish(self) -> _Fit:
-        fit = self.fit
-        fit.triangle = _pack_upper_tri(self.r)
-        row = self._orthonormal(fit.check_points) @ sla.solve_triangular(
-            self.r, self.design.T, trans="T", check_finite=False
-        )
-        fit.lebesgue = float(np.abs(row).sum(1).max())
-        return fit
-
-
-def _choose_fit(geo: _Geometry, box: int) -> tuple[
-    _Fit | None, BoxFlag, float, float
-]:
-    piece = geo.piece(box)
-    flags, best, bkey, quiet = (
-        BoxFlag.FOLDED_BOUNDARY if piece.folded else BoxFlag(0), None, (3, 0.0),
-        False
-    )
-    seen: dict[tuple[int, int], np.ndarray] = {}
-    for sides, degree in _REGIONS:
-        c = _Candidate(geo, box, piece, sides, degree, seen)
-        if not c.usable or (quiet and c.noise > _MAX_NOISE):
+        axes, idx = geo.region_nodes(box, pc, lr, hr)
+        nds, used = idx[idx >= 0], idx >= 0
+        if len(nds) < max(_cb._MIN_FIT_NODES, math.comb(deg + 3, 3) + 20) or (
+            min(idx.shape) < 2
+        ):
             continue
-        acc = c.noise <= _MAX_NOISE
+        if (b := seen.get((deg, len(nds)))) is not None and np.array_equal(b, nds):
+            continue
+        seen[deg, len(nds)] = nds
+        lo, hi = np.array([a[0] for a in axes]), np.array([a[-1] for a in axes])
+        x = np.stack(
+            [ax[ii] for ax, ii in zip(axes, np.nonzero(used), strict=True)], 1
+        )
+        if (fac := _cb._qr_factor_design(
+            _cb.eval_legendre_product_basis(x, lo, hi, deg)
+        )) is None:
+            continue
+        q, r, _ = fac
+        pbas = _cb.eval_legendre_product_basis(pc.points, lo, hi, deg)
+        vals = sla.solve_triangular(r, pbas.T, trans=1, check_finite=False).T
+        gram = (vals * pc.weights[:, None]).T @ vals
+        noise = pc.l2_factor * math.sqrt(_cb._sym_largest_eig(gram)) / (
+            _cb._FULL_LEAF_NOISE_UNIT * geo.h**2
+        )
+        if quiet and noise > _cb._MAX_NOISE_GAIN:
+            continue
+        acc = noise <= _cb._MAX_NOISE_GAIN
         quiet |= acc
-        err = max(c.errors(_SELECT_KH, _DIRECTIONS[::6]))
-        if acc and err <= _FIT_TOLERANCE:
-            err = max(c.errors(_SELECT_KH))
-        if acc and err <= _FIT_TOLERANCE:
-            best, bkey = c, (0, err)
+        err = max(_errs(x, vals, q, _SELECT_KH, _cb._TEST_DIRECTIONS[::6]))
+        if acc and err <= _cb._FIT_TOLERANCE:
+            err = max(_errs(x, vals, q, _SELECT_KH))
+        cand = (deg, lo, hi, idx, axes, x, vals, q, r, noise)
+        if acc and err <= _cb._FIT_TOLERANCE:
+            best, bkey = cand, (0, err)
             break
         key = (1, err) if acc else (
-            2, max(err / _FIT_TOLERANCE, c.noise / _MAX_NOISE)
+            2, max(err / _cb._FIT_TOLERANCE, noise / _cb._MAX_NOISE_GAIN)
         )
         if key < bkey:
-            best, bkey = c, key
+            best, bkey = cand, key
     if best is None:
         return None, flags | BoxFlag.NO_FIT, np.inf, np.inf
+    deg, lo, hi, idx, axes, x, vals, q, r, noise = best
     if bkey[0] == 2:
         flags |= BoxFlag.NOISY_FIT
-    err = max(best.errors(_LIMIT_KH[0])[0], best.errors(_LIMIT_KH[1])[1])
-    if err > _FIT_TOLERANCE:
+    err = max(
+        _errs(x, vals, q, _LIMIT_KH[0])[0], _errs(x, vals, q, _LIMIT_KH[1])[1]
+    )
+    if err > _cb._FIT_TOLERANCE:
         flags |= BoxFlag.COARSE_BOUNDARY
-    return best.finish(), flags, best.noise, err
-
+    axv = [
+        legvander((2 * ax - lo[a] - hi[a]) / (hi[a] - lo[a]), deg)
+        for a, ax in enumerate(axes)
+    ]
+    chk = pc.points[:: max(1, len(pc.points) // 200)]
+    cbas = _cb.eval_legendre_product_basis(chk, lo, hi, deg)
+    corth = sla.solve_triangular(r, cbas.T, trans=1, check_finite=False).T
+    leb = float(np.abs(corth @ q.T).sum(1).max())
+    return _Fit(
+        deg, lo, hi, idx, axv, chk, pc, idx // _ub.NODES_PER_BOX == box,
+        _cb._pack_upper_tri(r), leb,
+    ), flags, noise, err
 
 def _warn(flags: np.ndarray, stacklevel: int) -> None:
     counts = {f.name: int(((flags & f.value) != 0).sum()) for f in BoxFlag}
-    if text := ", ".join(f"{nm} on {n}" for nm, n in counts.items() if n):
+    if txt := ", ".join(f"{nm} on {n}" for nm, n in counts.items() if n):
         warnings.warn(
-            f"the extended source is not trusted on {
-                int((flags != 0).sum())
-            } boxes ({text})",
-            SourceExtensionWarning, stacklevel=stacklevel + 1
+            f"extended source is not trusted on {int((flags != 0).sum())} boxes "
+            f"({txt})", SourceExtensionWarning, stacklevel=stacklevel + 1,
         )
-
 
 class SourceExtension3D:
     """Extend sources from one smooth 3D curved body to one uniform box mesh."""
@@ -622,106 +411,85 @@ class SourceExtension3D:
         self, nodes: np.ndarray, body: CurvedBody, *, layer_width: float = 1.75,
         node_inside: np.ndarray | None = None, workers: int = 1,
     ) -> None:
-        if not 0 <= layer_width <= 3:
-            raise ValueError("layer_width must lie between 0 and 3 box widths")
+        _req(0 <= layer_width <= 3, "layer_width must lie in [0, 3]")
         self._geo = geo = _Geometry(nodes, body, node_inside)
         self._workers = max(1, int(workers))
         self.inner_boxes, self.cut_boxes, self.box_size = geo.inner, geo.cut, geo.h
-
-        chosen = self._map(lambda b: _choose_fit(geo, int(b)), geo.cut)
+        chosen = _cb._map_parallel(
+            lambda b: _choose_fit(geo, int(b)), geo.cut, self._workers, min_items=2
+        )
         self._fits = [c[0] for c in chosen]
         self.flags = np.zeros(geo.n_boxes, np.int64)
         self.flags[geo.cut] = [int(c[1]) for c in chosen]
         self.noise = np.array([c[2] for c in chosen])
         self.boundary_error = np.array([c[3] for c in chosen])
-
         self._make_layer(layer_width)
-        needed = np.zeros((geo.n_boxes, _NODES_PER_BOX), bool)
-        active = np.concatenate([geo.inner, geo.cut])
-        needed[active[:, None], geo.order] = geo.inside[active]
+        needed = np.zeros((geo.n_boxes, _ub.NODES_PER_BOX), bool)
+        act = np.concatenate([geo.inner, geo.cut])
+        needed[act[:, None], geo.order] = geo.inside[act]
         self.needed = needed.reshape(-1)
         _warn(self.flags, stacklevel=2)
-
-    def _map(self, work: Callable, items: Iterable) -> list:
-        if self._workers == 1:
-            return [work(i) for i in items]
-        with ThreadPoolExecutor(self._workers) as pool:
-            return list(pool.map(work, items))
-
     def _make_layer(self, width: float) -> None:
         geo, h = self._geo, self._geo.h
-        has_fit = np.zeros(geo.n_boxes, bool)
-        has_fit[geo.cut] = [f is not None for f in self._fits]
-        home = geo.boxes_of(geo.boundary.points)
-        donors = np.flatnonzero(has_fit[home])
-        outside = np.ones(geo.n_boxes, bool)
-        outside[geo.cut] = outside[geo.inner] = False
+        hf = np.zeros(geo.n_boxes, bool)
+        hf[geo.cut] = [f is not None for f in self._fits]
+        home = geo.boxes_of(geo.bpts)
+        donors = np.flatnonzero(hf[home])
+        out = np.ones(geo.n_boxes, bool)
+        out[geo.cut] = out[geo.inner] = False
         touch = np.zeros(geo.n_boxes, bool)
-        around = geo.neighbours(geo.cut, _tensor(np.arange(-1, 2))).ravel()
-        touch[around[around >= 0]] = True
-        touch &= outside
+        ar = geo.neighbours(geo.cut, _NBR27).ravel()
+        touch[ar[ar >= 0]] = True
+        touch &= out
         if len(donors) == 0:
-            self.layer_boxes, self._donor = np.zeros(0, int), np.zeros(0, int)
+            self.layer_boxes = self._donor = np.zeros(0, int)
             return
-        pts = geo.boundary.points[donors]
-        tree, reach = KDTree(pts), 0.5 * math.sqrt(3) * h
+        pts, reach = geo.bpts[donors], 0.5 * math.sqrt(3) * h
+        tree = KDTree(pts)
         far, _ = tree.query(geo.lower + h / 2)
-        cands = np.flatnonzero(outside & (far <= reach + max(width, 1) * h))
+        cands = np.flatnonzero(out & (far <= reach + max(width, 1) * h))
         layer, donor, slot = [], [], np.full(geo.n_boxes, -1)
         slot[geo.cut] = np.arange(len(geo.cut))
         for box in np.union1d(cands, np.flatnonzero(touch)):
             lo = geo.lower[box]
             near = tree.query_ball_point(lo + h / 2, far[box] + 2 * reach)
-            p = pts[near]
-            d = np.linalg.norm(np.maximum(np.maximum(lo - p, p - lo - h), 0), axis=1)
-            i = int(d.argmin())
-            if d[i] < width * h or touch[box]:
+            d = _cb._box_dist(pts[near], lo, lo + h)
+            if d[i := int(d.argmin())] < width * h or touch[box]:
                 layer.append(box)
                 donor.append(slot[home[donors[near[i]]]])
-        self.layer_boxes, self._donor = np.array(
-            layer, dtype=np.int64
-        ), np.array(donor, dtype=np.int64)
-
+        self.layer_boxes = np.array(layer, np.int64)
+        self._donor = np.array(donor, np.int64)
     def extend(
         self, f: np.ndarray, *, potential_scale: float | None = None,
         tolerance: float = 1e-8, strict: bool = True,
     ) -> ExtendedSource:
         """Extend real nodal values *f* to the cut and layer boxes."""
         geo, f = self._geo, np.asarray(f)
-        if f.shape != (geo.n_boxes * _NODES_PER_BOX,):
-            raise ValueError(f"f must have shape ({geo.n_boxes * _NODES_PER_BOX},)")
-        if np.iscomplexobj(f):
-            raise TypeError(
-                "f must be real; extend real and imaginary "
-                "part one by one"
-            )
-        by_box, active = f.reshape(
-            -1, _NODES_PER_BOX
-        ), np.concatenate([geo.inner, geo.cut])
-        data = np.zeros((geo.n_boxes, _NODES_PER_BOX))
-        rows, cols = np.nonzero(geo.inside[active])
-        read = by_box[active[rows], geo.order[cols]].astype(np.float64)
-        if not np.isfinite(read).all():
-            raise ValueError(
-                f"f is not finite at {int((~np.isfinite(read)).sum())} "
-                f"nodes inside the body"
-            )
-        data[active[rows], cols] = read
-        if (lost := sum(fit is None for fit in self._fits)) and strict:
-            raise SourceExtensionError(
-                f"{lost} cut boxes have no fit (body may be too thin for the "
-                f"mesh); refine the mesh or pass strict=False"
-            )
+        ntot = geo.n_boxes * _ub.NODES_PER_BOX
+        _req(f.shape == (ntot,), f"f must have shape ({ntot},)")
+        _req(not np.iscomplexobj(f), "f must be real", TypeError)
+        by_box, act = (
+            f.reshape(-1, _ub.NODES_PER_BOX), np.concatenate([geo.inner, geo.cut])
+        )
+        data = np.zeros((geo.n_boxes, _ub.NODES_PER_BOX))
+        rows, cols = np.nonzero(geo.inside[act])
+        read = by_box[act[rows], geo.order[cols]].astype(float)
+        bad = int((~np.isfinite(read)).sum())
+        _req(bad == 0, f"{bad} nodes inside the body are not finite")
+        data[act[rows], cols] = read
+        lost = sum(fit is None for fit in self._fits)
+        _req(
+            not (lost and strict),
+            f"{lost} cut boxes have no fit (body too thin)",
+            SourceExtensionError,
+        )
         if potential_scale is None:
             potential_scale = float(np.abs(read).max(initial=0.0)) * geo.h**2
-        if not (np.isfinite(potential_scale) and potential_scale >= 0):
-            raise ValueError("potential_scale must be finite and not negative")
-
+        _req(math.isfinite(potential_scale) and potential_scale >= 0,
+             "potential_scale must be finite and non-negative")
         flat, out, est = data.reshape(-1), np.zeros_like(data), np.zeros(geo.n_boxes)
-        out[geo.inner], est[geo.inner] = data[geo.inner], _interpolation_tail(
-            data[geo.inner], geo.h
-        )
-
+        out[geo.inner] = data[geo.inner]
+        est[geo.inner] = _interpolation_tail(data[geo.inner], geo.h)
         def _fill(i: int) -> np.ndarray | None:
             fit, box = self._fits[i], geo.cut[i]
             if fit is None:
@@ -731,10 +499,11 @@ class SourceExtension3D:
             out[box] = fit.on_box(c, geo.lower[box], geo.h)
             est[box] = _fit_estimate(fit, c, d, r, out[box], geo.lower[box], geo.h)
             return c
-
-        coeffs = self._map(_fill, range(len(geo.cut)))
+        coeffs = _cb._map_parallel(_fill, range(len(geo.cut)), self._workers, 2)
         for box, i in zip(self.layer_boxes, self._donor, strict=True):
-            out[box] = self._fits[i].on_box(coeffs[i], geo.lower[box], geo.h)
+            fi, ci = self._fits[i], coeffs[i]
+            assert fi is not None and ci is not None
+            out[box] = fi.on_box(ci, geo.lower[box], geo.h)
         flags = self.flags.copy()
         flags[est > tolerance * potential_scale] |= int(BoxFlag.UNRESOLVED_SOURCE)
         density = np.empty_like(out)
@@ -742,44 +511,33 @@ class SourceExtension3D:
         _warn(flags, stacklevel=2)
         return ExtendedSource(density.reshape(-1), flags, est)
 
-
 def _interpolation_tail(f: np.ndarray, h: float) -> np.ndarray:
-    n = np.arange(_Q)
-    to_m = (np.stack([legval(_X, np.eye(_Q)[i]) for i in n]) * _W).T * (n + 0.5)
-    c = f.reshape(-1, _Q, _Q, _Q)
-    for ax in (1, 2, 3):
-        c = np.moveaxis(np.tensordot(c, to_m, (ax, 0)), -1, ax)
-    i, j, k = np.ix_(n, n, n)
+    c = np.einsum(
+        "lijk,ia,jb,kc->labc", f.reshape(-1, _ub.Q, _ub.Q, _ub.Q),
+        _QPROJ, _QPROJ, _QPROJ, optimize=True,
+    )
+    i, j, k = np.ix_(np.arange(_ub.Q), np.arange(_ub.Q), np.arange(_ub.Q))
     sz = h**3 / ((2 * i + 1) * (2 * j + 1) * (2 * k + 1))
     fac = math.sqrt((3 * h**3 / (4 * math.pi)) ** (1 / 3) / (4 * math.pi))
-    return fac * np.sqrt((c**2 * sz * (np.maximum(
-        np.maximum(i, j), k
-    ) == _Q - 1)).sum((1, 2, 3)))
-
+    hi = np.maximum(np.maximum(i, j), k) == _ub.Q - 1
+    return fac * np.sqrt((c**2 * sz * hi).sum((1, 2, 3)))
 
 def _fit_estimate(
-    fit: _Fit, c: np.ndarray, d: np.ndarray, residual: np.ndarray,
+    fit: _Fit, c: np.ndarray, d: np.ndarray, res: np.ndarray,
     on_nodes: np.ndarray, lower: np.ndarray, h: float,
 ) -> float:
-    x, (_, _, tot) = fit.check_points, _modes(fit.degree)
+    x, (_, _, tot) = fit.check_points, _cb._basis_exponents(fit.degree)
     basis, n = fit.basis(x), len(c)
-
     def _part(deg: int) -> float:
-        return float(np.abs(basis @ dtpsv(
-            n, fit.triangle, np.where(tot == deg, d, 0.0)
-        )).max())
-
+        v = _cb._DTPSV(n, fit.triangle, np.where(tot == deg, d, 0.0))
+        return float(np.abs(basis @ v).max())
     tail = fit.sup_factor * max(
         _part(fit.degree), _part(fit.degree - 1) / 10,
-        math.sqrt(fit.lebesgue) * float(np.abs(residual).max())
+        math.sqrt(fit.lebesgue) * float(np.abs(res).max()),
     )
-    interp = np.einsum(
-        "qi,qj,qk,ijk->q", *_leaf_lagrange_1d(lower, h, x),
-        on_nodes.reshape(_Q, _Q, _Q), optimize=True
-    )
+    interp = _cb._interp_leaf_nodes_to_points(on_nodes, lower, h, x)
     sc = fit.l2_factor * math.sqrt(fit.volume)
     own = fit.own & (fit.index >= 0)
-    near = math.sqrt(float((residual[own] ** 2).mean())) if own.any() else 0.0
-    return max(
-        tail + sc * math.sqrt(float(((interp - basis @ c) ** 2).mean())), sc * near
-    )
+    near = math.sqrt(float((res[own] ** 2).mean())) if own.any() else 0.0
+    m2 = math.sqrt(float(((interp - basis @ c) ** 2).mean()))
+    return max(tail + sc * m2, sc * near)

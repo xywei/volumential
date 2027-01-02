@@ -4,951 +4,533 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from itertools import pairwise
-from typing import Any
 
 import numpy as np
 
-from volumential.fmm.recursive_3d_rcip.primitives import (
-    _bary_matrix_quiet,
-    barycentric_lagrange_batch,
-    dlp_kernel_3d_diff_from_laplace,
-    dlp_kernel_3d_split,
-    gl_panel,
-    sinh_polar_rect_quad,
-    sinh_quad_1d_batch,
-)
-from volumential.fmm.recursive_3d_rcip.vertex_domains import (
-    VertexCluster3D,
-    VertexFace3D,
-)
+from . import primitives as _pr, vertex_domains as _vd
 
 
-def _quad_orders(order: int | tuple[int, int]) -> tuple[int, int]:
-    """Unpack isotropic ``int`` or anisotropic ``(order_u, order_v)`` order."""
+def _quad_orders(order) -> tuple[int, int]:
     if isinstance(order, tuple):
         return int(order[0]), int(order[1])
-    o = int(order)
-    return o, o
+    return int(order), int(order)
 
-
-def _quad_n_dof(order: int | tuple[int, int]) -> int:
-    """Return total tensor-product DOF count ``order_u * order_v``."""
+def _quad_n_dof(order) -> int:
     ou, ov = _quad_orders(order)
     return ou * ov
 
-
-def _eval_face_quad_nodes(
-    face: VertexFace3D,
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-    order: int | tuple[int, int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate 3D positions, normals, and quadrature weights on a face quad."""
+def _eval_face_quad_nodes(face, ua: float, ub: float, va: float, vb: float, order):
     ou, ov = _quad_orders(order)
-    u, wu = gl_panel(ou, ua, ub)
-    v, wv = gl_panel(ov, va, vb)
+    u, wu = _pr.gl_panel(ou, ua, ub)
+    v, wv = _pr.gl_panel(ov, va, vb)
     uu, vv = np.meshgrid(u, v, indexing="ij")
     pos, nrm, jac = face.eval_fn(uu, vv)
-    wts = (wu[:, None] * wv[None, :] * jac).ravel()
-    return pos.reshape(-1, 3), nrm.reshape(-1, 3), wts
-
-
-def _composite_sinh_1d_batch(
-    a: float,
-    b: float,
-    x0_arr: np.ndarray,
-    delta_arr: np.ndarray,
-    xi_step: float = 2.6,
-    n_per: int = 10,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized composite split 1D ``sinh``-clustered Gauss-Legendre rule."""
-    delta = np.maximum(delta_arr, 1e-14)
-    xi_a = np.arcsinh((a - x0_arr) / delta)
-    xi_b = np.arcsinh((b - x0_arr) / delta)
-    t_ref, w_ref = gl_panel(n_per, 0.0, 1.0)
-    parts_xi: list[np.ndarray] = []
-    parts_w: list[np.ndarray] = []
-
-    for max_span, lo, hi in (
-        (
-            float(np.max(np.maximum(-xi_a, 0.0))),
-            np.minimum(xi_a, np.minimum(xi_b, 0.0)),
-            np.minimum(xi_b, 0.0),
-        ),
-        (
-            float(np.max(np.maximum(xi_b, 0.0))),
-            np.maximum(xi_a, 0.0),
-            np.maximum(xi_b, np.maximum(xi_a, 0.0)),
-        ),
-    ):
-        if max_span > 1e-12:
-            n_seg = max(1, min(8, math.ceil(max_span / xi_step)))
-            edges = np.linspace(0.0, 1.0, n_seg + 1)
-            de = edges[1:, None] - edges[:-1, None]
-            s = (edges[:-1, None] + de * t_ref[None, :]).ravel()
-            ws = (de * w_ref[None, :]).ravel()
-            span = hi - lo
-            parts_xi.append(lo[:, None] + span[:, None] * s[None, :])
-            parts_w.append(span[:, None] * ws[None, :])
-
-    if not parts_xi:
-        xi = np.zeros((len(x0_arr), 1), dtype=float)
-        w_xi = np.zeros((len(x0_arr), 1), dtype=float)
-    else:
-        xi = np.concatenate(parts_xi, axis=1)
-        w_xi = np.concatenate(parts_w, axis=1)
     return (
-        x0_arr[:, None] + delta[:, None] * np.sinh(xi),
-        delta[:, None] * np.cosh(xi) * w_xi,
+        pos.reshape(-1, 3), nrm.reshape(-1, 3),
+        (wu[:, None] * wv[None, :] * jac).ravel(),
     )
 
+def _composite_sinh_1d_batch(a, b, x0_arr, delta_arr, xi_step=2.6, n_per=10):
+    delta = np.maximum(delta_arr, 1e-14)
+    xa, xb = np.arcsinh((a - x0_arr) / delta), np.arcsinh((b - x0_arr) / delta)
+    tr, wr = _pr.gl_panel(n_per, 0.0, 1.0)
+    px, pw = [], []
+    sides = (
+        (float(np.max(np.maximum(-xa, 0.0))), np.minimum(xa, np.minimum(xb, 0.0)),
+         np.minimum(xb, 0.0)),
+        (float(np.max(np.maximum(xb, 0.0))), np.maximum(xa, 0.0),
+         np.maximum(xb, np.maximum(xa, 0.0))),
+    )
+    for ms, lo, hi in sides:
+        if ms > 1e-12:
+            ed = np.linspace(0.0, 1.0, max(1, min(8, math.ceil(ms / xi_step))) + 1)
+            de = ed[1:, None] - ed[:-1, None]
+            s = (ed[:-1, None] + de * tr[None, :]).ravel()
+            ws = (de * wr[None, :]).ravel()
+            sp = hi - lo
+            px.append(lo[:, None] + sp[:, None] * s[None, :])
+            pw.append(sp[:, None] * ws[None, :])
+    xi = np.concatenate(px, 1) if px else np.zeros((len(x0_arr), 1), float)
+    wxi = np.concatenate(pw, 1) if pw else np.zeros((len(x0_arr), 1), float)
+    d = delta[:, None]
+    return x0_arr[:, None] + d * np.sinh(xi), d * np.cosh(xi) * wxi
 
-def _closest_point_flat_quad(
-    pos_t: np.ndarray,
-    flat_geom: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute exact closest parametric point on a flat parallelogram."""
-    o_s, e1_s, e2_s, _ = flat_geom
-    rel = pos_t - o_s[None, :]
-    g11 = float(np.dot(e1_s, e1_s))
-    g12 = float(np.dot(e1_s, e2_s))
-    g22 = float(np.dot(e2_s, e2_s))
+def _closest_point_flat_quad(pos_t, flat_geom, ua, ub, va, vb):
+    os, e1, e2, _ = flat_geom
+    rel = pos_t - os[None, :]
+    g11, g12, g22 = float(e1 @ e1), float(e1 @ e2), float(e2 @ e2)
     det = max(g11 * g22 - g12 * g12, 1e-30)
-    b1 = rel @ e1_s
-    b2 = rel @ e2_s
-    up = (g22 * b1 - g12 * b2) / det
-    vp = (-g12 * b1 + g11 * b2) / det
+    b1, b2 = rel @ e1, rel @ e2
+    up, vp = (g22 * b1 - g12 * b2) / det, (-g12 * b1 + g11 * b2) / det
     inside = (up >= ua) & (up <= ub) & (vp >= va) & (vp <= vb)
-    u_cl = np.clip(up, ua, ub)
-    v_cl = np.clip(vp, va, vb)
-
+    uc, vc = np.clip(up, ua, ub), np.clip(vp, va, vb)
     if not np.all(inside):
-        out_idx = np.where(~inside)[0]
-        r_out = rel[out_idx]
-        best_d2 = np.full(len(out_idx), np.inf, dtype=float)
-        best_u = np.empty(len(out_idx), dtype=float)
-        best_v = np.empty(len(out_idx), dtype=float)
-        for v_fix in (va, vb):
-            r_seg = r_out - v_fix * e2_s[None, :]
-            uc = np.clip((r_seg @ e1_s) / g11, ua, ub)
-            d2 = np.sum((r_seg - uc[:, None] * e1_s[None, :]) ** 2, axis=-1)
-            bet = d2 < best_d2
-            best_d2, best_u, best_v = (
-                np.where(bet, d2, best_d2),
-                np.where(bet, uc, best_u),
-                np.where(bet, v_fix, best_v),
-            )
-        for u_fix in (ua, ub):
-            r_seg = r_out - u_fix * e1_s[None, :]
-            vc = np.clip((r_seg @ e2_s) / g22, va, vb)
-            d2 = np.sum((r_seg - vc[:, None] * e2_s[None, :]) ** 2, axis=-1)
-            bet = d2 < best_d2
-            best_d2, best_u, best_v = (
-                np.where(bet, d2, best_d2),
-                np.where(bet, u_fix, best_u),
-                np.where(bet, vc, best_v),
-            )
-        u_cl[out_idx], v_cl[out_idx] = best_u, best_v
-
-    p_cl = (
-        o_s[None, :] + u_cl[:, None] * e1_s[None, :] + v_cl[:, None] * e2_s[None, :]
-    )
-    return u_cl, v_cl, np.linalg.norm(pos_t - p_cl, axis=-1)
-
+        oi = np.where(~inside)[0]
+        ro, bd2 = rel[oi], np.full(len(oi), np.inf)
+        bu, bv = np.empty(len(oi)), np.empty(len(oi))
+        for is_u, fixes, ef, ev, gv, lo, hi in (
+            (False, (va, vb), e2, e1, g11, ua, ub),
+            (True, (ua, ub), e1, e2, g22, va, vb),
+        ):
+            for fx in fixes:
+                rs = ro - fx * ef[None, :]
+                cc = np.clip((rs @ ev) / gv, lo, hi)
+                d2 = np.sum((rs - cc[:, None] * ev[None, :]) ** 2, axis=-1)
+                bet = d2 < bd2
+                bd2 = np.where(bet, d2, bd2)
+                bu = np.where(bet, fx if is_u else cc, bu)
+                bv = np.where(bet, cc if is_u else fx, bv)
+        uc[oi], vc[oi] = bu, bv
+    pcl = os[None, :] + uc[:, None] * e1[None, :] + vc[:, None] * e2[None, :]
+    return uc, vc, np.linalg.norm(pos_t - pcl, axis=-1)
 
 def _closest_point_general_quad(
-    pos_t: np.ndarray,
-    face: VertexFace3D,
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-    *,
-    n_iter: int = 6,
-    refine_edges: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute closest point and tangent vectors on a general parametric quad."""
-    uug, vvg = np.meshgrid(
-        np.linspace(ua, ub, 5), np.linspace(va, vb, 5), indexing="ij"
+    pos_t, face, ua, ub, va, vb, *, n_iter: int = 6, refine_edges: bool = True,
+):
+    ug, vg = np.meshgrid(
+        np.linspace(ua, ub, 5), np.linspace(va, vb, 5), indexing="ij",
     )
-    pg_flat = face.eval_fn(uug, vvg)[0].reshape(-1, 3)
-    idx_min = np.argmin(
-        np.linalg.norm(pos_t[:, None, :] - pg_flat[None, :, :], axis=-1), axis=1
-    )
-    u_cl = uug.ravel()[idx_min].copy()
-    v_cl = vvg.ravel()[idx_min].copy()
-    eps_u = 1e-6 * max(ub - ua, 1e-8)
-    eps_v = 1e-6 * max(vb - va, 1e-8)
+    pg = face.eval_fn(ug, vg)[0].reshape(-1, 3)
+    im = np.argmin(np.linalg.norm(pos_t[:, None] - pg[None], axis=-1), axis=1)
+    uc, vc = ug.ravel()[im].copy(), vg.ravel()[im].copy()
+    eu, ev = 1e-6 * max(ub - ua, 1e-8), 1e-6 * max(vb - va, 1e-8)
+
+    def _jac(u, v):
+        return (
+            (face.eval_fn(u + eu, v)[0] - face.eval_fn(u - eu, v)[0]) / (2.0 * eu),
+            (face.eval_fn(u, v + ev)[0] - face.eval_fn(u, v - ev)[0]) / (2.0 * ev),
+        )
 
     for _ in range(n_iter):
-        p0 = face.eval_fn(u_cl, v_cl)[0]
-        ju = (
-            face.eval_fn(u_cl + eps_u, v_cl)[0] - face.eval_fn(u_cl - eps_u, v_cl)[0]
-        ) / (2.0 * eps_u)
-        jv = (
-            face.eval_fn(u_cl, v_cl + eps_v)[0] - face.eval_fn(u_cl, v_cl - eps_v)[0]
-        ) / (2.0 * eps_v)
-        res_v = pos_t - p0
+        rv = pos_t - face.eval_fn(uc, vc)[0]
+        ju, jv = _jac(uc, vc)
         g11 = np.sum(ju * ju, axis=-1) + 1e-18
         g12 = np.sum(ju * jv, axis=-1)
         g22 = np.sum(jv * jv, axis=-1) + 1e-18
-        b1 = np.sum(ju * res_v, axis=-1)
-        b2 = np.sum(jv * res_v, axis=-1)
+        b1, b2 = np.sum(ju * rv, axis=-1), np.sum(jv * rv, axis=-1)
         det = np.maximum(g11 * g22 - g12 * g12, 1e-28)
-        du_s = (g22 * b1 - g12 * b2) / det
-        dv_s = (-g12 * b1 + g11 * b2) / det
-        u_new = np.clip(u_cl + du_s, ua, ub)
-        v_new = np.clip(v_cl + dv_s, va, vb)
+        du, dv = (g22 * b1 - g12 * b2) / det, (-g12 * b1 + g11 * b2) / det
+        un, vn = np.clip(uc + du, ua, ub), np.clip(vc + dv, va, vb)
         if refine_edges:
-            p_new = face.eval_fn(u_new, v_new)[0]
-            imp = (
-                np.sum((pos_t - p_new) ** 2, axis=-1)
-                <= np.sum(res_v**2, axis=-1) + 1e-30
-            )
-            u_cl = np.where(imp, u_new, np.clip(u_cl + 0.5 * du_s, ua, ub))
-            v_cl = np.where(imp, v_new, np.clip(v_cl + 0.5 * dv_s, va, vb))
+            d2n = np.sum((pos_t - face.eval_fn(un, vn)[0]) ** 2, axis=-1)
+            imp = d2n <= np.sum(rv**2, axis=-1) + 1e-30
+            uc = np.where(imp, un, np.clip(uc + 0.5 * du, ua, ub))
+            vc = np.where(imp, vn, np.clip(vc + 0.5 * dv, va, vb))
         else:
-            u_cl, v_cl = u_new, v_new
-
+            uc, vc = un, vn
     if refine_edges:
-        for on_edge, vary_u in (
-            ((u_cl <= ua + 1e-13) | (u_cl >= ub - 1e-13), False),
-            ((v_cl <= va + 1e-13) | (v_cl >= vb - 1e-13), True),
+        for mask, vary_u in (
+            ((uc <= ua + 1e-13) | (uc >= ub - 1e-13), False),
+            ((vc <= va + 1e-13) | (vc >= vb - 1e-13), True),
         ):
-            if np.any(on_edge):
-                idx = np.where(on_edge)[0]
+            if np.any(mask):
+                idx = np.where(mask)[0]
                 for _ in range(4):
-                    p0 = face.eval_fn(u_cl[idx], v_cl[idx])[0]
+                    p0 = face.eval_fn(uc[idx], vc[idx])[0]
+                    je = _jac(uc[idx], vc[idx])[0 if vary_u else 1]
+                    st = np.sum(je * (pos_t[idx] - p0), -1) / (
+                        np.sum(je * je, -1) + 1e-18
+                    )
                     if vary_u:
-                        j_e = (
-                            face.eval_fn(u_cl[idx] + eps_u, v_cl[idx])[0]
-                            - face.eval_fn(u_cl[idx] - eps_u, v_cl[idx])[0]
-                        ) / (2.0 * eps_u)
-                        step = np.sum(j_e * (pos_t[idx] - p0), axis=-1) / (
-                            np.sum(j_e * j_e, axis=-1) + 1e-18
-                        )
-                        u_cl[idx] = np.clip(u_cl[idx] + step, ua, ub)
+                        uc[idx] = np.clip(uc[idx] + st, ua, ub)
                     else:
-                        j_e = (
-                            face.eval_fn(u_cl[idx], v_cl[idx] + eps_v)[0]
-                            - face.eval_fn(u_cl[idx], v_cl[idx] - eps_v)[0]
-                        ) / (2.0 * eps_v)
-                        step = np.sum(j_e * (pos_t[idx] - p0), axis=-1) / (
-                            np.sum(j_e * j_e, axis=-1) + 1e-18
-                        )
-                        v_cl[idx] = np.clip(v_cl[idx] + step, va, vb)
-
-    p_cl = face.eval_fn(u_cl, v_cl)[0]
-    ju = (
-        face.eval_fn(u_cl + eps_u, v_cl)[0] - face.eval_fn(u_cl - eps_u, v_cl)[0]
-    ) / (2.0 * eps_u)
-    jv = (
-        face.eval_fn(u_cl, v_cl + eps_v)[0] - face.eval_fn(u_cl, v_cl - eps_v)[0]
-    ) / (2.0 * eps_v)
-    return u_cl, v_cl, np.linalg.norm(pos_t - p_cl, axis=-1), ju, jv
-
+                        vc[idx] = np.clip(vc[idx] + st, va, vb)
+    ju, jv = _jac(uc, vc)
+    return uc, vc, np.linalg.norm(pos_t - face.eval_fn(uc, vc)[0], axis=-1), ju, jv
 
 def composite_polar_sinh_quad(
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-    u0: float,
-    v0: float,
-    dist: float,
-    ju: np.ndarray,
-    jv: np.ndarray,
-    n_theta: int = 16,
-    n_r_per: int = 10,
-    xi_step: float = 2.0,
+    ua: float, ub: float, va: float, vb: float, u0: float, v0: float, dist: float,
+    ju: np.ndarray, jv: np.ndarray,
+    n_theta: int = 16, n_r_per: int = 10, xi_step: float = 2.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build metric-isotropic composite polar-``sinh`` quadrature on a rectangle.
-
-    Maps ``[ua, ub] x [va, vb]`` around ``(u0, v0)`` into an orthonormal
-    tangent plane spanned by ``(ju, jv)`` so near-singular peaks are strictly
-    radial even on severely skewed faces, achieving ``< 1e-11`` accuracy down
-    to ``dist = 1e-8 h``.
-
-    Parameters:
-        ua: Lower ``u`` bound.
-        ub: Upper ``u`` bound.
-        va: Lower ``v`` bound.
-        vb: Upper ``v`` bound.
-        u0: Closest-point ``u`` coordinate in ``[ua, ub]``.
-        v0: Closest-point ``v`` coordinate in ``[va, vb]``.
-        dist: Physical target distance from the surface at ``(u0, v0)``.
-        ju: 3D tangent vector ``dx/du`` at ``(u0, v0)``.
-        jv: 3D tangent vector ``dx/dv`` at ``(u0, v0)``.
-        n_theta: Angular Gauss-Legendre nodes per triangular sector.
-        n_r_per: Radial Gauss-Legendre nodes per ``sinh`` sub-panel.
-        xi_step: Maximum ``xi`` panel width.
-
-    Returns:
-        Tuple ``(uq, vq, wq)`` of 1D parameter nodes and ``du dv`` weights.
-    """
-    ju_v = np.asarray(ju, dtype=float)
-    jv_v = np.asarray(jv, dtype=float)
-    a11 = max(float(np.linalg.norm(ju_v)), 1e-12)
-    ex = ju_v / a11
-    a12 = float(np.dot(jv_v, ex))
-    a22 = max(float(np.linalg.norm(jv_v - a12 * ex)), 1e-12)
-    inv_det = 1.0 / (a11 * a22)
-
+    """Build metric-isotropic composite polar-``sinh`` quadrature on a rectangle."""
+    juv, jvv = np.asarray(ju, float), np.asarray(jv, float)
+    a11 = max(float(np.linalg.norm(juv)), 1e-12)
+    ex = juv / a11
+    a12 = float(jvv @ ex)
+    a22 = max(float(np.linalg.norm(jvv - a12 * ex)), 1e-12)
+    inv_d, deff = 1.0 / (a11 * a22), max(float(dist), 1e-14)
     corners = tuple(
-        np.array(
-            [a11 * (u_v - u0) + a12 * (v_v - v0), a22 * (v_v - v0)], dtype=float
-        )
-        for u_v, v_v in ((ua, va), (ub, va), (ub, vb), (ua, vb))
+        np.array([a11 * (uv - u0) + a12 * (vv - v0), a22 * (vv - v0)], float)
+        for uv, vv in ((ua, va), (ub, va), (ub, vb), (ua, vb))
     )
-    d_eff = max(float(dist), 1e-14)
-    t_ref, w_ref = gl_panel(n_r_per, 0.0, 1.0)
-    n_th_per = max(10, min(14, n_theta)) if n_theta >= 14 else max(8, n_theta)
-    t_gl, w_gl = gl_panel(n_th_per, 0.0, 1.0)
-
-    us_all: list[np.ndarray] = []
-    vs_all: list[np.ndarray] = []
-    ws_all: list[np.ndarray] = []
+    tr, wr = _pr.gl_panel(n_r_per, 0.0, 1.0)
+    ntg = max(10, min(14, n_theta)) if n_theta >= 14 else max(8, n_theta)
+    tgl, wgl = _pr.gl_panel(ntg, 0.0, 1.0)
+    usa, vsa, wsa = [], [], []
     for i in range(4):
         p0, p1 = corners[i], corners[(i + 1) % 4]
-        edge = p1 - p0
-        e_len = float(np.linalg.norm(edge))
-        if e_len <= 1e-15:
+        ed = p1 - p0
+        if (el := float(np.linalg.norm(ed))) <= 1e-15:
             continue
-        t_hat = edge / e_len
-        n_hat = np.array([t_hat[1], -t_hat[0]], dtype=float)
-        perp = float(np.dot(p0, n_hat))
-        s_lo, s_hi = float(np.dot(p0, t_hat)), float(np.dot(p1, t_hat))
-        if perp <= 1e-15 or s_hi <= s_lo + 1e-15:
+        th = ed / el
+        nh = np.array([th[1], -th[0]], float)
+        perp, s0, s1 = float(p0 @ nh), float(p0 @ th), float(p1 @ th)
+        if perp <= 1e-15 or s1 <= s0 + 1e-15:
             continue
-
-        tau_lo, tau_hi = math.asinh(s_lo / perp), math.asinh(s_hi / perp)
-        if tau_lo < -1e-12 and tau_hi > 1e-12:
-            t_edges = np.concatenate(
-                [
-                    np.linspace(
-                        tau_lo, 0.0, max(1, math.ceil(abs(tau_lo) / 1.5)) + 1
-                    )[:-1],
-                    np.linspace(
-                        0.0, tau_hi, max(1, math.ceil(abs(tau_hi) / 1.5)) + 1
-                    ),
-                ]
-            )
-        else:
-            t_edges = np.linspace(
-                tau_lo, tau_hi, max(1, math.ceil(abs(tau_hi - tau_lo) / 1.5)) + 1
-            )
-
-        dt = t_edges[1:, None] - t_edges[:-1, None]
-        tau = (t_edges[:-1, None] + dt * t_gl[None, :]).ravel()
-        w_tau = (dt * w_gl[None, :]).ravel()
-        ch_tau, sh_tau = np.cosh(tau), np.sinh(tau)
-        xi_max = np.arcsinh((perp * ch_tau) / d_eff)
-        n_seg = max(1, math.ceil(float(np.max(xi_max)) / xi_step))
-        edges = np.linspace(0.0, 1.0, n_seg + 1)
-        de = edges[1:, None] - edges[:-1, None]
-        s_nodes = (edges[:-1, None] + de * t_ref[None, :]).ravel()
-        s_wts = (de * w_ref[None, :]).ravel()
-
-        xi = xi_max[:, None] * s_nodes[None, :]
-        r = d_eff * np.sinh(xi)
-        w_xy = (
-            (w_tau / ch_tau)[:, None]
-            * (xi_max[:, None] * s_wts[None, :])
-            * (d_eff * np.cosh(xi) * r)
+        t0, t1 = math.asinh(s0 / perp), math.asinh(s1 / perp)
+        ted = (
+            np.concatenate([
+                np.linspace(t0, 0.0, max(1, math.ceil(abs(t0) / 1.5)) + 1)[:-1],
+                np.linspace(0.0, t1, max(1, math.ceil(abs(t1) / 1.5)) + 1),
+            ])
+            if (t0 < -1e-12 and t1 > 1e-12)
+            else np.linspace(t0, t1, max(1, math.ceil(abs(t1 - t0) / 1.5)) + 1)
         )
-        rc = r / ch_tau[:, None]
-        rs = r * (sh_tau / ch_tau)[:, None]
-        dv_pt = (rc * n_hat[1] + rs * t_hat[1]) / a22
-        du_pt = ((rc * n_hat[0] + rs * t_hat[0]) - a12 * dv_pt) / a11
-        us_all.append(np.clip(u0 + du_pt, ua, ub).ravel())
-        vs_all.append(np.clip(v0 + dv_pt, va, vb).ravel())
-        ws_all.append((w_xy * inv_det).ravel())
-
-    if not us_all:
-        return (
-            np.array([u0], dtype=float),
-            np.array([v0], dtype=float),
-            np.array([0.0], dtype=float),
+        dt = ted[1:, None] - ted[:-1, None]
+        tau = (ted[:-1, None] + dt * tgl[None, :]).ravel()
+        wtau = (dt * wgl[None, :]).ravel()
+        ct, st = np.cosh(tau), np.sinh(tau)
+        xm = np.arcsinh((perp * ct) / deff)
+        nr_s = max(1, math.ceil(float(np.max(xm)) / xi_step))
+        edr = np.linspace(0.0, 1.0, nr_s + 1)
+        de = edr[1:, None] - edr[:-1, None]
+        sn = (edr[:-1, None] + de * tr[None, :]).ravel()
+        sw = (de * wr[None, :]).ravel()
+        xi = xm[:, None] * sn[None, :]
+        r = deff * np.sinh(xi)
+        wxy = (
+            (wtau / ct)[:, None] * (xm[:, None] * sw[None])
+            * (deff * np.cosh(xi) * r)
         )
-    return np.concatenate(us_all), np.concatenate(vs_all), np.concatenate(ws_all)
-
+        rc, rs = r / ct[:, None], r * (st / ct)[:, None]
+        dvp = (rc * nh[1] + rs * th[1]) / a22
+        dup = ((rc * nh[0] + rs * th[0]) - a12 * dvp) / a11
+        usa.append(np.clip(u0 + dup, ua, ub).ravel())
+        vsa.append(np.clip(v0 + dvp, va, vb).ravel())
+        wsa.append((wxy * inv_d).ravel())
+    if not usa:
+        return np.array([u0]), np.array([v0]), np.array([0.0])
+    return np.concatenate(usa), np.concatenate(vsa), np.concatenate(wsa)
 
 def _eval_face_quad_block(
-    pos_t: np.ndarray,
-    face: VertexFace3D,
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-    order: int | tuple[int, int],
-    pde: str,
-    param: float,
-    same_quad: bool = False,
-    diff_only: bool = False,
-    nq_hi: int = 20,
-    target_plane_id: int = -2,
-    *,
-    hardened: bool = False,
-    high_accuracy_close: bool = False,
-) -> np.ndarray:
-    """Assemble ``(nt, order_u*order_v)`` DLP block (standard or hardened)."""
-    dtype = np.complex128 if pde == "helmholtz" else np.float64
-    n_t = len(pos_t)
-    order_u, order_v = _quad_orders(order)
-    n_s = order_u * order_v
-
+    pos_t, face, ua, ub, va, vb, order, pde, param,
+    same_quad=False, diff_only=False, nq_hi=20, target_plane_id=-2, *,
+    hardened=False, high_accuracy_close=False,
+):
+    dt, nt = _pr._pde_dtype(pde), len(pos_t)
+    ou, ov = _quad_orders(order)
+    ns = ou * ov
     if face.plane_id >= 0 and target_plane_id == face.plane_id:
-        return np.zeros((n_t, n_s), dtype=dtype)
+        return np.zeros((nt, ns), dt)
     if face.plane_info is not None:
-        p_pl, n_pl = face.plane_info
-        d_pl = pos_t - p_pl[None, :]
-        hp_pl = np.abs(d_pl @ n_pl)
-        ref_pl = np.linalg.norm(d_pl, axis=-1)
-        if bool(np.all(hp_pl <= 1e-14 * ref_pl)):
-            return np.zeros((n_t, n_s), dtype=dtype)
-
-    u_cl_all = np.empty(0, dtype=float)
-    v_cl_all = np.empty(0, dtype=float)
+        dp = pos_t - face.plane_info[0][None, :]
+        if np.all(
+            np.abs(dp @ face.plane_info[1]) <= 1e-14 * np.linalg.norm(dp, axis=-1)
+        ):
+            return np.zeros((nt, ns), dt)
+    uc_a = vc_a = np.empty(0, float)
     if face.flat_geom is not None:
-        o_s, e1_s, e2_s, n_s_vec = face.flat_geom
-        d_fl = pos_t - o_s[None, :]
-        hp_all = np.abs(d_fl @ n_s_vec)
-        ref_fl = np.linalg.norm(d_fl, axis=-1)
-        if bool(np.all(hp_all <= 1e-14 * ref_fl)):
-            return np.zeros((n_t, n_s), dtype=dtype)
-        u_cl_all, v_cl_all, dist_est = _closest_point_flat_quad(
-            pos_t, face.flat_geom, ua, ub, va, vb
+        os, e1, e2, nsv = face.flat_geom
+        df = pos_t - os[None, :]
+        if np.all(np.abs(df @ nsv) <= 1e-14 * np.linalg.norm(df, axis=-1)):
+            return np.zeros((nt, ns), dt)
+        uc_a, vc_a, dest = _closest_point_flat_quad(
+            pos_t, face.flat_geom, ua, ub, va, vb,
         )
-        d1, d2 = (ub - ua) * e1_s, (vb - va) * e2_s
+        d1, d2 = (ub - ua) * e1, (vb - va) * e2
         diam = max(
-            float(np.linalg.norm(d1 + d2)), float(np.linalg.norm(d1 - d2)), 1e-14
+            float(np.linalg.norm(d1 + d2)), float(np.linalg.norm(d1 - d2)), 1e-14,
         )
     else:
-        ps_chk = _eval_face_quad_nodes(face, ua, ub, va, vb, (order_u, order_v))[0]
-        p_min, p_max = np.min(ps_chk, axis=0), np.max(ps_chk, axis=0)
-        ctr = 0.5 * (p_min + p_max)
-        half_d = float(np.linalg.norm(0.5 * (p_max - p_min)))
-        diam = max(2.0 * half_d, 1e-14)
-        dist_est = np.maximum(
-            np.linalg.norm(pos_t - ctr[None, :], axis=-1) - half_d, 0.0
+        pc = _eval_face_quad_nodes(face, ua, ub, va, vb, (ou, ov))[0]
+        pmin, pmax = np.min(pc, axis=0), np.max(pc, axis=0)
+        hd = float(np.linalg.norm(0.5 * (pmax - pmin)))
+        diam = max(2.0 * hd, 1e-14)
+        dest = np.maximum(
+            np.linalg.norm(pos_t - 0.5 * (pmin + pmax)[None, :], axis=-1) - hd, 0.0,
         )
 
-    def _keval(xt: np.ndarray, xs: np.ndarray, ns: np.ndarray) -> np.ndarray:
+    def _keval(xt, xs, nrm):
         if diff_only:
-            return dlp_kernel_3d_diff_from_laplace(xt, xs, ns, pde, param)
-        return dlp_kernel_3d_split(xt, xs, ns, 1.0, pde, param, "full")
+            return _pr.dlp_kernel_3d_diff_from_laplace(xt, xs, nrm, pde, param)
+        return _pr.dlp_kernel_3d_split(xt, xs, nrm, 1.0, pde, param, "full")
 
-    us, _ = gl_panel(order_u, ua, ub)
-    vs, _ = gl_panel(order_v, va, vb)
+    us, vs = _pr.gl_panel(ou, ua, ub)[0], _pr.gl_panel(ov, va, vb)[0]
+
+    def _cpt(it, uq, vq, wq):
+        pq, nq, jq = face.eval_fn(uq, vq)
+        kv = _keval(pos_t[it, None, :], pq, nq) * jq * wq
+        b2 = (
+            _pr._bary_matrix_quiet(us, uq)[:, :, None]
+            * _pr._bary_matrix_quiet(vs, vq)[:, None, :]
+        )
+        return kv @ b2.reshape(len(uq), ns)
 
     if same_quad:
         if face.plane_id >= 0:
-            return np.zeros((n_t, n_s), dtype=dtype)
-        k_mat = np.zeros((n_t, n_s), dtype=dtype)
-        um, vm = 0.5 * (ua + ub), 0.5 * (va + vb)
-        eps = 1e-4 * min(ub - ua, vb - va)
-        sx = max(
-            float(
-                np.linalg.norm(
-                    face.eval_fn(np.array([um + eps]), np.array([vm]))[0]
-                    - face.eval_fn(np.array([um - eps]), np.array([vm]))[0]
-                )
-            )
-            / (2.0 * eps),
-            1e-6,
-        )
-        sy = max(
-            float(
-                np.linalg.norm(
-                    face.eval_fn(np.array([um]), np.array([vm + eps]))[0]
-                    - face.eval_fn(np.array([um]), np.array([vm - eps]))[0]
-                )
-            )
-            / (2.0 * eps),
-            1e-6,
-        )
-        ord_m = max(order_u, order_v)
+            return np.zeros((nt, ns), dt)
+        km = np.zeros((nt, ns), dt)
+        um, vm, eps = 0.5 * (ua + ub), 0.5 * (va + vb), 1e-4 * min(ub - ua, vb - va)
+        sx = max(float(np.linalg.norm(
+            face.eval_fn(np.array([um + eps]), np.array([vm]))[0]
+            - face.eval_fn(np.array([um - eps]), np.array([vm]))[0],
+        )) / (2 * eps), 1e-6)
+        sy = max(float(np.linalg.norm(
+            face.eval_fn(np.array([um]), np.array([vm + eps]))[0]
+            - face.eval_fn(np.array([um]), np.array([vm - eps]))[0],
+        )) / (2 * eps), 1e-6)
+        om = max(ou, ov)
         for ia, u0 in enumerate(us):
             for ib, v0 in enumerate(vs):
-                it = ia * order_v + ib
-                uq, vq, wq = sinh_polar_rect_quad(
-                    ua,
-                    ub,
-                    va,
-                    vb,
-                    float(u0),
-                    float(v0),
-                    sx,
-                    sy,
-                    n_tau=max(10, ord_m + 3),
-                    n_r=max(14, ord_m + 7),
+                q_p = _pr.sinh_polar_rect_quad(
+                    ua, ub, va, vb, float(u0), float(v0), sx, sy,
+                    n_tau=max(10, om + 3), n_r=max(14, om + 7),
                     tau_breaks=(-3.0, -1.5, 0.0, 1.5, 3.0),
                 )
-                pos_q, nrm_q, jac_q = face.eval_fn(uq, vq)
-                kv = _keval(pos_t[it, None, :], pos_q, nrm_q) * jac_q * wq
-                lu = _bary_matrix_quiet(us, uq)
-                lv = _bary_matrix_quiet(vs, vq)
-                k_mat[it] = kv @ (lu[:, :, None] * lv[:, None, :]).reshape(
-                    len(uq), n_s
-                )
-        return k_mat
-
-    ps, ns, ws = _eval_face_quad_nodes(face, ua, ub, va, vb, (order_u, order_v))
-    k_mat = np.zeros((n_t, n_s), dtype=dtype)
-
-    if diff_only:
-        far_th, mid_th, ultra_th = 1.2, 0.25, 0.0
-    elif hardened and high_accuracy_close:
-        far_th, mid_th, ultra_th = 1.8, 0.65, 0.15
-    elif hardened:
-        far_th, mid_th, ultra_th = 1.5, 0.55, 0.0
-    else:
-        far_th, mid_th, ultra_th = 1.5, 0.6, 0.0
-
-    far = dist_est > far_th * diam
-    mid = (~far) & (dist_est > mid_th * diam)
-    close_idx = np.where((~far) & (~mid))[0]
-    u_cl_c = v_cl_c = dist_c = np.empty(0, dtype=float)
-    ju_c = jv_c = np.empty((0, 3), dtype=float)
-
-    if len(close_idx) > 0:
+                km[ia * ov + ib] = _cpt(ia * ov + ib, *q_p)
+        return km
+    ps, nrms, ws = _eval_face_quad_nodes(face, ua, ub, va, vb, (ou, ov))
+    km = np.zeros((nt, ns), dt)
+    fth, mth, uth = (
+        (1.2, 0.25, 0.0) if diff_only else (
+            (1.8, 0.65, 0.15) if (hardened and high_accuracy_close)
+            else ((1.5, 0.55, 0.0) if hardened else (1.5, 0.6, 0.0))
+        )
+    )
+    far, mid = dest > fth * diam, (dest <= fth * diam) & (dest > mth * diam)
+    ci = np.where((~far) & (~mid))[0]
+    ucc = vcc = dc = np.empty(0, float)
+    juc = jvc = np.empty((0, 3), float)
+    if len(ci) > 0:
         if face.flat_geom is not None:
-            _, e1_s, e2_s, _ = face.flat_geom
-            u_cl_c, v_cl_c, dist_c = (
-                u_cl_all[close_idx],
-                v_cl_all[close_idx],
-                dist_est[close_idx],
-            )
-            ju_c = np.broadcast_to(e1_s, (len(close_idx), 3))
-            jv_c = np.broadcast_to(e2_s, (len(close_idx), 3))
+            ucc, vcc, dc = uc_a[ci], vc_a[ci], dest[ci]
+            juc = np.broadcast_to(face.flat_geom[1], (len(ci), 3))
+            jvc = np.broadcast_to(face.flat_geom[2], (len(ci), 3))
         else:
-            u_cl_c, v_cl_c, dist_c, ju_c, jv_c = _closest_point_general_quad(
-                pos_t[close_idx],
-                face,
-                ua,
-                ub,
-                va,
-                vb,
-                n_iter=6 if hardened else 3,
-                refine_edges=hardened,
+            ucc, vcc, dc, juc, jvc = _closest_point_general_quad(
+                pos_t[ci], face, ua, ub, va, vb,
+                n_iter=6 if hardened else 3, refine_edges=hardened,
             )
             if hardened:
-                re_far = dist_c > far_th * diam
-                re_mid = (~re_far) & (dist_c > mid_th * diam)
-                far[close_idx[re_far]] = True
-                mid[close_idx[re_mid]] = True
-                keep = (~re_far) & (~re_mid)
-                close_idx = close_idx[keep]
-                u_cl_c, v_cl_c, dist_c = u_cl_c[keep], v_cl_c[keep], dist_c[keep]
-                ju_c, jv_c = ju_c[keep], jv_c[keep]
-
+                rf, rm = dc > fth * diam, (dc <= fth * diam) & (dc > mth * diam)
+                far[ci[rf]], mid[ci[rm]] = True, True
+                kp = (~rf) & (~rm)
+                ci, ucc, vcc, dc, juc, jvc = (
+                    ci[kp], ucc[kp], vcc[kp], dc[kp], juc[kp], jvc[kp],
+                )
     if np.any(far):
-        k_mat[far] = (
-            _keval(pos_t[far, None, :], ps[None, :, :], ns[None, :, :]) * ws[None, :]
-        )
-
+        km[far] = _keval(pos_t[far, None, :], ps[None], nrms[None]) * ws[None]
     if np.any(mid):
-        nm_u = (
-            max(14, order_u + 6)
-            if (hardened and high_accuracy_close)
-            else max(12, order_u + 4)
-        )
-        nm_v = (
-            max(14, order_v + 6)
-            if (hardened and high_accuracy_close)
-            else max(12, order_v + 4)
-        )
-        um, wum = gl_panel(nm_u, ua, ub)
-        vm, wvm = gl_panel(nm_v, va, vb)
-        lu_m, lv_m = _bary_matrix_quiet(us, um), _bary_matrix_quiet(vs, vm)
+        hi_c = hardened and high_accuracy_close
+        nmu = max(14, ou + 6) if hi_c else max(12, ou + 4)
+        nmv = max(14, ov + 6) if hi_c else max(12, ov + 4)
+        um, wum = _pr.gl_panel(nmu, ua, ub)
+        vm, wvm = _pr.gl_panel(nmv, va, vb)
+        lum, lvm = _pr._bary_matrix_quiet(us, um), _pr._bary_matrix_quiet(vs, vm)
         uum, vvm = np.meshgrid(um, vm, indexing="ij")
-        pm, nm_a, jm = face.eval_fn(uum, vvm)
+        pm, nma, jm = face.eval_fn(uum, vvm)
         wm = (wum[:, None] * wvm[None, :] * jm).ravel()
-        km = (
-            _keval(pos_t[mid, None, :], pm.reshape(1, -1, 3), nm_a.reshape(1, -1, 3))
-            * wm[None, :]
-        ).reshape(-1, nm_u, nm_v)
-        k_mat[mid] = np.matmul(lu_m.T, np.matmul(km, lv_m)).reshape(-1, n_s)
+        k_m = _keval(
+            pos_t[mid, None, :], pm.reshape(1, -1, 3), nma.reshape(1, -1, 3),
+        )
+        km[mid] = np.matmul(
+            lum.T, np.matmul((k_m * wm[None]).reshape(-1, nmu, nmv), lvm),
+        ).reshape(-1, ns)
+    if len(ci) > 0:
+        su = np.maximum(np.linalg.norm(juc, axis=-1), 1e-12)
+        sv = np.maximum(np.linalg.norm(jvc, axis=-1), 1e-12)
 
-    if len(close_idx) > 0:
-        su_all = np.maximum(np.linalg.norm(ju_c, axis=-1), 1e-12)
-        sv_all = np.maximum(np.linalg.norm(jv_c, axis=-1), 1e-12)
-
-        def _tensor_sinh(
-            idx_s: np.ndarray,
-            uq: np.ndarray,
-            wuq: np.ndarray,
-            vq: np.ndarray,
-            wvq: np.ndarray,
-        ) -> None:
-            pt_n = pos_t[idx_s]
-            lu = barycentric_lagrange_batch(us, uq)
-            lv = barycentric_lagrange_batch(vs, vq)
-            shp = (len(pt_n), uq.shape[1], vq.shape[1])
-            pos_q, nrm_q, jac_q = face.eval_fn(
+        def _tsinh(ixs, uq, wuq, vq, wvq):
+            ptn = pos_t[ixs]
+            lu = _pr.barycentric_lagrange_batch(us, uq)
+            lv = _pr.barycentric_lagrange_batch(vs, vq)
+            shp = (len(ptn), uq.shape[1], vq.shape[1])
+            pq, nq, jq = face.eval_fn(
                 np.broadcast_to(uq[:, :, None], shp),
                 np.broadcast_to(vq[:, None, :], shp),
             )
-            kv = (
-                _keval(pt_n[:, None, None, :], pos_q, nrm_q)
-                * jac_q
-                * wuq[:, :, None]
-                * wvq[:, None, :]
-            )
-            k_mat[idx_s] = np.matmul(
-                np.swapaxes(lu, -1, -2), np.matmul(kv, lv)
-            ).reshape(-1, n_s)
+            kv = _keval(ptn[:, None, None, :], pq, nq) * jq
+            kv *= wuq[:, :, None] * wvq[:, None, :]
+            km[ixs] = np.matmul(
+                np.swapaxes(lu, -1, -2), np.matmul(kv, lv),
+            ).reshape(-1, ns)
 
         if not hardened:
-            tiers: tuple[tuple[np.ndarray, int], ...] = (
-                ((np.ones(len(close_idx), dtype=bool), 14),)
-                if diff_only
-                else ((dist_c > 0.15 * diam, 14), (dist_c <= 0.15 * diam, nq_hi))
+            tiers = (
+                ((np.ones(len(ci), bool), 14),) if diff_only
+                else ((dc > 0.15 * diam, 14), (dc <= 0.15 * diam, nq_hi))
             )
-            for m_sub, nq in tiers:
-                if np.any(m_sub):
-                    uq, wuq = sinh_quad_1d_batch(
-                        ua, ub, u_cl_c[m_sub], dist_c[m_sub] / su_all[m_sub], nq
+            for ms, nq in tiers:
+                if np.any(ms):
+                    u_q = _pr.sinh_quad_1d_batch(
+                        ua, ub, ucc[ms], dc[ms] / su[ms], nq,
                     )
-                    vq, wvq = sinh_quad_1d_batch(
-                        va, vb, v_cl_c[m_sub], dist_c[m_sub] / sv_all[m_sub], nq
+                    v_q = _pr.sinh_quad_1d_batch(
+                        va, vb, vcc[ms], dc[ms] / sv[ms], nq,
                     )
-                    _tensor_sinh(close_idx[m_sub], uq, wuq, vq, wvq)
+                    _tsinh(ci[ms], *u_q, *v_q)
         else:
-            min_side = np.minimum((ub - ua) * su_all, (vb - va) * sv_all)
-            cos_skew = np.abs(np.sum(ju_c * jv_c, axis=-1)) / (su_all * sv_all)
-            is_ultra = (
-                (dist_c <= ultra_th * min_side)
-                | ((cos_skew > 0.35) & (dist_c <= 0.25 * min_side))
-                if ultra_th > 0.0
-                else np.zeros(len(close_idx), dtype=bool)
+            mside = np.minimum((ub - ua) * su, (vb - va) * sv)
+            csk = np.abs(np.sum(juc * jvc, axis=-1)) / (su * sv)
+            is_u = (
+                (dc <= uth * mside) | ((csk > 0.35) & (dc <= 0.25 * mside))
+                if uth > 0.0 else np.zeros(len(ci), bool)
             )
-            is_near = ~is_ultra
-            if np.any(is_near):
-                xi_st = 4.5 if diff_only else (1.6 if high_accuracy_close else 2.8)
-                n_per = 7 if diff_only else (12 if high_accuracy_close else 9)
-                uq, wuq = _composite_sinh_1d_batch(
-                    ua,
-                    ub,
-                    u_cl_c[is_near],
-                    dist_c[is_near] / su_all[is_near],
-                    xi_st,
-                    n_per,
+            if np.any(nu := ~is_u):
+                xs, np_ = (
+                    (4.5, 7) if diff_only
+                    else ((1.6, 12) if high_accuracy_close else (2.8, 9))
                 )
-                vq, wvq = _composite_sinh_1d_batch(
-                    va,
-                    vb,
-                    v_cl_c[is_near],
-                    dist_c[is_near] / sv_all[is_near],
-                    xi_st,
-                    n_per,
+                u_q = _composite_sinh_1d_batch(
+                    ua, ub, ucc[nu], dc[nu] / su[nu], xs, np_,
                 )
-                _tensor_sinh(close_idx[is_near], uq, wuq, vq, wvq)
-            if np.any(is_ultra):
-                n_th = 22 if high_accuracy_close else 14
-                n_rp = 12 if high_accuracy_close else 8
-                xi_st = 1.8 if high_accuracy_close else 2.4
-                for li in np.where(is_ultra)[0]:
-                    gi = int(close_idx[li])
-                    uq, vq, wq = composite_polar_sinh_quad(
-                        ua,
-                        ub,
-                        va,
-                        vb,
-                        float(u_cl_c[li]),
-                        float(v_cl_c[li]),
-                        dist=float(dist_c[li]),
-                        ju=ju_c[li],
-                        jv=jv_c[li],
-                        n_theta=n_th,
-                        n_r_per=n_rp,
-                        xi_step=xi_st,
+                v_q = _composite_sinh_1d_batch(
+                    va, vb, vcc[nu], dc[nu] / sv[nu], xs, np_,
+                )
+                _tsinh(ci[nu], *u_q, *v_q)
+            if np.any(is_u):
+                nth, nrp, xs = (22, 12, 1.8) if high_accuracy_close else (14, 8, 2.4)
+                for li in np.where(is_u)[0]:
+                    gi = int(ci[li])
+                    qp = composite_polar_sinh_quad(
+                        ua, ub, va, vb, float(ucc[li]), float(vcc[li]),
+                        float(dc[li]), juc[li], jvc[li],
+                        n_theta=nth, n_r_per=nrp, xi_step=xs,
                     )
-                    pos_q, nrm_q, jac_q = face.eval_fn(uq, vq)
-                    kv = _keval(pos_t[gi, None, :], pos_q, nrm_q) * jac_q * wq
-                    lu, lv = _bary_matrix_quiet(us, uq), _bary_matrix_quiet(vs, vq)
-                    k_mat[gi] = kv @ (lu[:, :, None] * lv[:, None, :]).reshape(
-                        len(uq), n_s
-                    )
-    return k_mat
-
+                    km[gi] = _cpt(gi, *qp)
+    return km
 
 def eval_face_quad_block_hardened(
-    pos_t: np.ndarray,
-    face: VertexFace3D,
-    ua: float,
-    ub: float,
-    va: float,
-    vb: float,
-    order: int | tuple[int, int],
-    pde: str,
-    param: float,
-    same_quad: bool = False,
-    diff_only: bool = False,
-    target_plane_id: int = -2,
-    high_accuracy_close: bool = False,
+    pos_t: np.ndarray, face: _vd.VertexFace3D,
+    ua: float, ub: float, va: float, vb: float,
+    order: int | tuple[int, int], pde: str, param: float,
+    same_quad: bool = False, diff_only: bool = False,
+    target_plane_id: int = -2, high_accuracy_close: bool = False,
 ) -> np.ndarray:
     """Assemble ``(nt, order_u*order_v)`` DLP block with close-eval hardening."""
     return _eval_face_quad_block(
-        pos_t,
-        face,
-        ua,
-        ub,
-        va,
-        vb,
-        order,
-        pde,
-        param,
-        same_quad=same_quad,
-        diff_only=diff_only,
-        target_plane_id=target_plane_id,
-        hardened=True,
-        high_accuracy_close=high_accuracy_close,
+        pos_t, face, ua, ub, va, vb, order, pde, param,
+        same_quad=same_quad, diff_only=diff_only, target_plane_id=target_plane_id,
+        hardened=True, high_accuracy_close=high_accuracy_close,
     )
-
 
 def _assemble_quad_group_mat(
-    quads_t: Sequence[tuple[Any, float, float, float, float, int | tuple[int, int]]],
-    quads_s: Sequence[tuple[Any, float, float, float, float, int | tuple[int, int]]],
-    pde: str,
-    param: float,
-    *,
-    faces: Sequence[VertexFace3D] | None = None,
-    same_group: bool = False,
-    diff_only: bool = False,
-    hardened: bool = False,
-) -> np.ndarray:
-    """Assemble DLP kernel matrix between two quad groups."""
-
-    def _face(ref: Any) -> VertexFace3D:
+    quads_t, quads_s, pde, param, *, faces=None,
+    same_group=False, diff_only=False, hardened=False,
+):
+    def _f(ref):
         return faces[ref] if (faces is not None and isinstance(ref, int)) else ref
 
-    dt = np.complex128 if pde == "helmholtz" else np.float64
-    pt_t = np.vstack(
-        [
-            _eval_face_quad_nodes(_face(f), ua, ub, va, vb, qo)[0]
-            for f, ua, ub, va, vb, qo in quads_t
-        ]
-    )
-    t_sizes = [_quad_n_dof(q[5]) for q in quads_t]
-    s_sizes = [_quad_n_dof(q[5]) for q in quads_s]
-    t_offs = np.cumsum([0, *t_sizes[:-1]]).tolist() if t_sizes else []
-    s_offs = np.cumsum([0, *s_sizes[:-1]]).tolist() if s_sizes else []
-    mat = np.zeros((sum(t_sizes), sum(s_sizes)), dtype=dt)
-    t_planes = [_face(f).plane_id for f, *_ in quads_t]
-
-    for j, (f_ref, ua, ub, va, vb, qo_s) in enumerate(quads_s):
-        fs = _face(f_ref)
-        col_sl = slice(s_offs[j], s_offs[j] + s_sizes[j])
+    pt = np.vstack([
+        _eval_face_quad_nodes(_f(f), ua, ub, va, vb, qo)[0]
+        for f, ua, ub, va, vb, qo in quads_t
+    ])
+    ts = [_quad_n_dof(q[5]) for q in quads_t]
+    ss = [_quad_n_dof(q[5]) for q in quads_s]
+    to = np.cumsum([0, *ts[:-1]]).tolist() if ts else []
+    so = np.cumsum([0, *ss[:-1]]).tolist() if ss else []
+    mat = np.zeros((sum(ts), sum(ss)), dtype=_pr._pde_dtype(pde))
+    tpl = [_f(f).plane_id for f, *_ in quads_t]
+    for j, (fref, ua, ub, va, vb, qos) in enumerate(quads_s):
+        fs, csl = _f(fref), slice(so[j], so[j] + ss[j])
         if same_group and fs.plane_id < 0:
-            row_sl = slice(t_offs[j], t_offs[j] + t_sizes[j])
-            mat[row_sl, col_sl] = _eval_face_quad_block(
-                pt_t[row_sl],
-                fs,
-                ua,
-                ub,
-                va,
-                vb,
-                qo_s,
-                pde,
-                param,
-                same_quad=True,
-                diff_only=diff_only,
-                hardened=hardened,
+            rsl = slice(to[j], to[j] + ts[j])
+            mat[rsl, csl] = _eval_face_quad_block(
+                pt[rsl], fs, ua, ub, va, vb, qos, pde, param,
+                same_quad=True, diff_only=diff_only, hardened=hardened,
             )
-        active = [
-            i
-            for i, tp in enumerate(t_planes)
+        act = [
+            i for i, tp in enumerate(tpl)
             if not (same_group and i == j)
             and not (fs.plane_id >= 0 and tp == fs.plane_id)
         ]
-        if active:
-            idx = np.concatenate(
-                [np.arange(t_offs[i], t_offs[i] + t_sizes[i]) for i in active]
-            )
-            mat[idx, col_sl] = _eval_face_quad_block(
-                pt_t[idx],
-                fs,
-                ua,
-                ub,
-                va,
-                vb,
-                qo_s,
-                pde,
-                param,
-                same_quad=False,
-                diff_only=diff_only,
-                hardened=hardened,
+        if act:
+            idx = np.concatenate([np.arange(to[i], to[i] + ts[i]) for i in act])
+            mat[idx, csl] = _eval_face_quad_block(
+                pt[idx], fs, ua, ub, va, vb, qos, pde, param,
+                same_quad=False, diff_only=diff_only, hardened=hardened,
             )
     return mat
 
-
-def _cluster_at_origin(cluster: VertexCluster3D) -> VertexCluster3D:
-    """Return ``cluster`` moved so that its vertex is the origin, if possible."""
+def _cluster_at_origin(cluster: _vd.VertexCluster3D) -> _vd.VertexCluster3D:
     if any(f.at_origin is None for f in cluster.faces):
         return cluster
-    return VertexCluster3D(
-        kind=cluster.kind,
-        faces=tuple(f.at_origin() for f in cluster.faces if f.at_origin),
-        anchor=np.zeros(3),
-        congruence_key=cluster.congruence_key,
-        scale_invariant=cluster.scale_invariant,
+    f0 = tuple(f.at_origin() for f in cluster.faces if f.at_origin)
+    return _vd.VertexCluster3D(
+        cluster.kind, f0, np.zeros(3), cluster.congruence_key,
+        cluster.scale_invariant,
     )
 
-
-def _normalize_vertex_face_cuts(
-    n_faces: int, cuts: Sequence[Any]
-) -> tuple[tuple[tuple[float, ...], tuple[float, ...]], ...]:
-    """Normalize uniform ``edge_cuts`` or per-face ``(u_cuts, v_cuts)`` tuples."""
+def _normalize_vertex_face_cuts(n_faces: int, cuts):
     if cuts and isinstance(cuts[0], (int, float)):
-        c_tup = tuple(float(c) for c in cuts)
-        return tuple((c_tup, c_tup) for _ in range(n_faces))
+        ct = tuple(float(c) for c in cuts)
+        return tuple((ct, ct) for _ in range(n_faces))
     return tuple(
         (tuple(float(x) for x in u), tuple(float(x) for x in v)) for u, v in cuts
     )
 
-
-def _build_cluster_step_ops(
-    kind: str,
-    n_faces: int,
-    p_shell: int,
-    edge_cuts: Sequence[Any],
-    p_core: int | None = None,
-) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """Build exact ``(P_step, PW_step, n_c, n_s)`` for uniform or per-face cuts."""
-    p = p_shell
-    pc = p_shell if p_core is None else p_core
-    p2_dof, pc2_dof = p * p, pc * pc
-    tc, wc = gl_panel(pc, 0.0, 1.0)
-    t_lo_c, w_lo_c = gl_panel(pc, 0.0, 0.5)
-    t_hi_s, w_hi_s = gl_panel(p, 0.5, 1.0)
-    p_lo_c, p_hi_s = _bary_matrix_quiet(tc, t_lo_c), _bary_matrix_quiet(tc, t_hi_s)
-    pw_lo_c = (p_lo_c.T * w_lo_c[None, :]) / wc[:, None]
-    pw_hi_s = (p_hi_s.T * w_hi_s[None, :]) / wc[:, None]
-
+def _build_cluster_step_ops(kind, n_faces, p_shell, edge_cuts, p_core=None):
+    p, pc = p_shell, p_shell if p_core is None else p_core
+    p2, pc2 = p * p, pc * pc
+    tc, wc = _pr.gl_panel(pc, 0.0, 1.0)
+    plc, pwlc = _pr._bary_pw_1d(tc, wc, pc, 0.0, 0.5)
+    phs, pwhs = _pr._bary_pw_1d(tc, wc, p, 0.5, 1.0)
     if kind == "edge":
-        t_v_c, w_v_c = gl_panel(pc, 0.0, 1.0)
-        t_v_s, w_v_s = gl_panel(p, 0.0, 1.0)
-        p_v_cs = _bary_matrix_quiet(t_v_c, t_v_s)
-        pw_v_sc = (p_v_cs.T * w_v_s[None, :]) / w_v_c[:, None]
-        eye_pc = np.eye(pc, dtype=float)
-        n_c, n_s = n_faces * pc2_dof, n_faces * p2_dof
-        p_step = np.zeros((n_c + n_s, n_c), dtype=float)
-        pw_step = np.zeros((n_c, n_c + n_s), dtype=float)
-        p_u_lo, p_u_hi = np.kron(p_lo_c, eye_pc), np.kron(p_hi_s, p_v_cs)
-        pw_u_lo, pw_u_hi = np.kron(pw_lo_c, eye_pc), np.kron(pw_hi_s, pw_v_sc)
+        pvcs, pwv = _pr._bary_pw_1d(tc, wc, p, 0.0, 1.0)
+        epc, nc, ns = np.eye(pc), n_faces * pc2, n_faces * p2
+        ps, pws = np.zeros((nc + ns, nc)), np.zeros((nc, nc + ns))
+        plo, phi = np.kron(plc, epc), np.kron(phs, pvcs)
+        pwlo, pwhi = np.kron(pwlc, epc), np.kron(pwhs, pwv)
         for f in range(n_faces):
-            sl_c = slice(f * pc2_dof, (f + 1) * pc2_dof)
-            sl_s = slice(n_c + f * p2_dof, n_c + (f + 1) * p2_dof)
-            p_step[sl_c, sl_c], p_step[sl_s, sl_c] = p_u_lo, p_u_hi
-            pw_step[sl_c, sl_c], pw_step[sl_c, sl_s] = pw_u_lo, pw_u_hi
-        return p_step, pw_step, n_c, n_s
-
-    face_cuts = _normalize_vertex_face_cuts(n_faces, edge_cuts)
-    n_c = n_faces * pc2_dof
-    n_s = sum(((len(uc) - 1) + (len(vc) - 1) + 1) * p2_dof for uc, vc in face_cuts)
-    p_step = np.zeros((n_c + n_s, n_c), dtype=float)
-    pw_step = np.zeros((n_c, n_c + n_s), dtype=float)
-    shell_off = n_c
-    for f, (u_cuts, v_cuts) in enumerate(face_cuts):
-        sl_c = slice(f * pc2_dof, (f + 1) * pc2_dof)
-        p_step[sl_c, sl_c] = np.kron(p_lo_c, p_lo_c)
-        pw_step[sl_c, sl_c] = np.kron(pw_lo_c, pw_lo_c)
-        for a, b in pairwise(u_cuts):
-            te, we = gl_panel(p, 0.5 * a, 0.5 * b)
-            pe = _bary_matrix_quiet(tc, te)
-            sl_b = slice(shell_off, shell_off + p2_dof)
-            p_step[sl_b, sl_c] = np.kron(pe, p_hi_s)
-            pw_step[sl_c, sl_b] = np.kron(
-                (pe.T * we[None, :]) / wc[:, None], pw_hi_s
-            )
-            shell_off += p2_dof
-        for a, b in pairwise(v_cuts):
-            te, we = gl_panel(p, 0.5 * a, 0.5 * b)
-            pe = _bary_matrix_quiet(tc, te)
-            sl_b = slice(shell_off, shell_off + p2_dof)
-            p_step[sl_b, sl_c] = np.kron(p_hi_s, pe)
-            pw_step[sl_c, sl_b] = np.kron(
-                pw_hi_s, (pe.T * we[None, :]) / wc[:, None]
-            )
-            shell_off += p2_dof
-        sl_b = slice(shell_off, shell_off + p2_dof)
-        p_step[sl_b, sl_c] = np.kron(p_hi_s, p_hi_s)
-        pw_step[sl_c, sl_b] = np.kron(pw_hi_s, pw_hi_s)
-        shell_off += p2_dof
-    return p_step, pw_step, n_c, n_s
-
+            sc = slice(f * pc2, (f + 1) * pc2)
+            ss = slice(nc + f * p2, nc + (f + 1) * p2)
+            ps[sc, sc], ps[ss, sc], pws[sc, sc], pws[sc, ss] = plo, phi, pwlo, pwhi
+        return ps, pws, nc, ns
+    fcuts = _normalize_vertex_face_cuts(n_faces, edge_cuts)
+    nc = n_faces * pc2
+    ns = sum(((len(u) - 1) + (len(v) - 1) + 1) * p2 for u, v in fcuts)
+    ps, pws, soff = np.zeros((nc + ns, nc)), np.zeros((nc, nc + ns)), nc
+    for f, (uc, vc) in enumerate(fcuts):
+        sc = slice(f * pc2, (f + 1) * pc2)
+        ps[sc, sc], pws[sc, sc] = np.kron(plc, plc), np.kron(pwlc, pwlc)
+        for is_u, cuts_ax in ((True, uc), (False, vc)):
+            for a, b in pairwise(cuts_ax):
+                pe, pwe = _pr._bary_pw_1d(tc, wc, p, 0.5 * a, 0.5 * b)
+                sb = slice(soff, soff + p2)
+                ps[sb, sc] = np.kron(pe, phs) if is_u else np.kron(phs, pe)
+                pws[sc, sb] = np.kron(pwe, pwhs) if is_u else np.kron(pwhs, pwe)
+                soff += p2
+        sb = slice(soff, soff + p2)
+        ps[sb, sc], pws[sc, sb] = np.kron(phs, phs), np.kron(pwhs, pwhs)
+        soff += p2
+    return ps, pws, nc, ns
 
 def _cluster_shell_quads(
-    kind: str,
-    n_faces: int,
-    r_in: float,
-    r_out: float,
-    shell_type: str,
-    edge_cuts: Sequence[Any],
-    p_shell: int,
-    p_core: int | None = None,
-    face_r_scales: Sequence[float] | None = None,
-) -> list[tuple[int, float, float, float, float, int]]:
-    """Enumerate ``(face_idx, ua, ub, va, vb, order)`` quads in a cluster shell."""
+    kind, n_faces, r_in, r_out, shell_type, edge_cuts, p_shell,
+    p_core=None, face_r_scales=None,
+):
     pc = p_shell if p_core is None else p_core
     if kind == "smooth":
         return [(f, 0.0, 1.0, 0.0, 1.0, pc) for f in range(n_faces)]
     if kind == "edge":
-        return [
-            (
-                f,
-                0.0
-                if shell_type == "core"
-                else r_in
-                * (1.0 if face_r_scales is None else float(face_r_scales[f])),
-                r_out * (1.0 if face_r_scales is None else float(face_r_scales[f])),
-                0.0,
-                1.0,
-                pc if shell_type == "core" else p_shell,
-            )
-            for f in range(n_faces)
-        ]
-    face_cuts = _normalize_vertex_face_cuts(n_faces, edge_cuts)
-    quads: list[tuple[int, float, float, float, float, int]] = []
-    for f, (u_cuts, v_cuts) in enumerate(face_cuts):
+        out = []
+        for f in range(n_faces):
+            sc = 1.0 if face_r_scales is None else float(face_r_scales[f])
+            r0 = 0.0 if shell_type == "core" else r_in * sc
+            qo = pc if shell_type == "core" else p_shell
+            out.append((f, r0, r_out * sc, 0.0, 1.0, qo))
+        return out
+    quads = []
+    for f, (uc, vc) in enumerate(_normalize_vertex_face_cuts(n_faces, edge_cuts)):
         if shell_type == "core":
             quads.append((f, 0.0, r_out, 0.0, r_out, pc))
         else:
-            quads.extend(
-                (f, r_in * a, r_in * b, r_in, r_out, p_shell)
-                for a, b in pairwise(u_cuts)
-            )
-            quads.extend(
-                (f, r_in, r_out, r_in * a, r_in * b, p_shell)
-                for a, b in pairwise(v_cuts)
-            )
+            for a, b in pairwise(uc):
+                quads.append((f, r_in * a, r_in * b, r_in, r_out, p_shell))
+            for a, b in pairwise(vc):
+                quads.append((f, r_in, r_out, r_in * a, r_in * b, p_shell))
             quads.append((f, r_in, r_out, r_in, r_out, p_shell))
     return quads
 
-
-def _edge_cluster_dihedral_and_ratio(
-    cluster: VertexCluster3D,
-) -> tuple[float, float]:
-    """Compute interior dihedral angle and arm ratio of an edge cluster."""
-    u_pr, v_pr = (
-        np.array([0.0, 1e-6], dtype=float),
-        np.array([0.5, 0.5], dtype=float),
-    )
-    p0, n0, _ = cluster.faces[0].eval_fn(u_pr, v_pr)
-    p1, _, _ = cluster.faces[1].eval_fn(u_pr, v_pr)
+def _edge_cluster_dihedral_and_ratio(cluster):
+    up, vp = np.array([0.0, 1e-6]), np.array([0.5, 0.5])
+    p0, n0, _ = cluster.faces[0].eval_fn(up, vp)
+    p1 = cluster.faces[1].eval_fn(up, vp)[0]
     t0, t1 = p0[1] - p0[0], p1[1] - p1[0]
     l0, l1 = float(np.linalg.norm(t0)), float(np.linalg.norm(t1))
     u0, u1 = t0 / max(l0, 1e-300), t1 / max(l1, 1e-300)
-    angle = math.acos(float(np.clip(np.dot(u0, u1), -1.0, 1.0)))
-    if float(np.dot(u1, n0[0])) > 0.0:
-        angle = 2.0 * math.pi - angle
-    return angle, l1 / max(l0, 1e-300)
+    ang = math.acos(float(np.clip(u0 @ u1, -1.0, 1.0)))
+    dih = 2.0 * math.pi - ang if float(u1 @ n0[0]) > 0.0 else ang
+    return dih, l1 / max(l0, 1e-300)
