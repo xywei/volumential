@@ -290,11 +290,12 @@ class _RowIndex:
                 targets.append(u.astype(np.int64))
                 counts.append(cnt.astype(np.int64))
         emp = np.empty(0, dtype=np.int64)
-        self.row_case = np.concatenate(cases) if cases else emp
-        self.row_target = np.concatenate(targets) if targets else emp
-        cnt_all = np.concatenate(counts) if counts else emp
-        self.starts = np.concatenate([np.zeros(1, dtype=np.int64),
-                                      np.cumsum(cnt_all)])
+        self.row_case, self.row_target = (
+            np.concatenate(cases) if cases else emp,
+            np.concatenate(targets) if targets else emp)
+        self.starts = np.concatenate([
+            np.zeros(1, dtype=np.int64),
+            np.cumsum(np.concatenate(counts) if counts else emp)])
         self.case_start = bounds[:-1].astype(np.int64)
 
     def positions(self, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -302,9 +303,8 @@ class _RowIndex:
         local = np.repeat(np.arange(idx.size, dtype=np.int64), cnt)
         within = np.arange(int(cnt.sum()), dtype=np.int64) - np.repeat(
             np.cumsum(cnt) - cnt, cnt)
-        pos = self.case_start[self.row_case[idx]][local] + self.order[
-            np.repeat(lo, cnt) + within]
-        return pos, local
+        return (self.case_start[self.row_case[idx]][local]
+                + self.order[np.repeat(lo, cnt) + within]), local
 
 
 @dataclass(frozen=True)
@@ -417,8 +417,7 @@ def build_identity_table(
         quad_order=q, dim=dim, kernel_type=scale_type,
         sumpy_kernel=_sumpy_kernel_for(dim, kernel_type),
         source_box_extent=extent, dtype=np.float64, progress_bar=False)
-    t_table = time.perf_counter()
-    filled = _fill_table(table, channel, region, cfg)
+    t_table, filled = time.perf_counter(), _fill_table(table, channel, region, cfg)
     setup, stats = filled.setup, filled.stats
     table.build_method, table.is_built = EXTERNAL_TABLE_BUILD_METHOD, True
     table.build_routing = table.build_fallback_reason = table.builder_revision = None

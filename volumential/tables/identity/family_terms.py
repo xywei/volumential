@@ -65,7 +65,7 @@ class Kernel:
     __rmul__ = __mul__
 
     def __truediv__(self, divisor: float) -> Kernel:
-        return self * (1.0 / divisor)
+        return self._collect([(k, c / divisor) for k, c in self.terms], self.dim)
 
     def __neg__(self) -> Kernel:
         return self * -1.0

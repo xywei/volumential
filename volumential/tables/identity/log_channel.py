@@ -88,10 +88,9 @@ class LogDistanceChannel:
 
     def __post_init__(self) -> None:
         """Reject a derivative axis other than 0 and 1."""
-        axis = self.target_derivative
-        if axis is not None and (isinstance(axis, bool) or axis not in (0, 1)):
-            raise ValueError(
-                f"target_derivative must be None, 0 or 1, got {axis!r}")
+        ax = self.target_derivative
+        if ax is not None and (isinstance(ax, bool) or ax not in (0, 1)):
+            raise ValueError(f"target_derivative must be None, 0 or 1, got {ax!r}")
 
     dim = 2
     scale = -1.0 / (2.0 * math.pi)

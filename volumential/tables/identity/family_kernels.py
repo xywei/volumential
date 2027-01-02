@@ -48,8 +48,8 @@ def _line_functions(
             Qb[s, b, i] = (miller[b, 0] * lam[i] * Qb[s, b + 1, i]
                            - miller[b, 1] * Qb[s, b + 2, i])
     for b, i in Q.dom:
-        Q[b, i] = where(
-            rho[i] <= rho_forward, Qf[b, i], q0[i] * Qb[s, b, i] / Qb[s, 0, i])
+        Q[b, i] = where(rho[i] <= rho_forward, Qf[b, i],
+                        q0[i] * Qb[s, b, i] / Qb[s, 0, i])
     return near, far, lam_m1, mu, P, Q
 
 
@@ -204,7 +204,9 @@ def directional_stress_faces(
             lam, l2m1 = 1.0 + lam_m1[i], lam_m1[i] * (lam_m1[i] + 2.0)
             lam2, mu2, w, sep = lam * lam, mu[i] * mu[i], d2[i] / l2m1, (
                 near[i] * far[i])
-            rat, sc = d2[i] / sep, 2.0 / (3.0 * sep * sep)
+            has_stress = (T[3, i] != 0.0) | (T[4, i] != 0.0)
+            rat = where(has_stress, d2[i] / fmax(sep, 1e-300), 0.0)
+            sc = where(has_stress, 2.0 / fmax(3.0 * sep * sep, 1e-300), 0.0)
             c[0, i] = sc * (
                 T[4, i] * lam * w * ((lam2 + 1.0) * w + 2.0 * (lam2 + mu2) * rat)
                 - T[3, i] * rat * mu[i] * (3.0 * lam2 + mu2))
@@ -327,9 +329,8 @@ def times_offset(
     for a, b, i in out.dom:
         below[a + 1, b, i] = (a + 1) * moments[a, b, i]
     for a, b, i in out.dom:
-        out[a, b, i] = (
-            ((a + 1) * moments[a + 1, b, i] + below[a, b, i]) / (2 * a + 1)
-            - eta[i] * moments[a, b, i])
+        out[a, b, i] = (((a + 1) * moments[a + 1, b, i] + below[a, b, i])
+                        / (2 * a + 1) - eta[i] * moments[a, b, i])
 
 
 @kernel
@@ -358,15 +359,15 @@ def solid_angle_faces(
     _add_solid_angle(height, eta, W, signed=True)
     for b in Fin[n]:
         for i in Fin[nf]:
-            W[1, b + 2, i] = (
-                (2 * b + 1) * (eta[1, i] * W[1, b + 1, i] + second[0, b, i])
-                - b * W[1, b, i]) / (b + 1)
+            W[1, b + 2, i] = ((2 * b + 1) * (eta[1, i] * W[1, b + 1, i]
+                                             + second[0, b, i])
+                              - b * W[1, b, i]) / (b + 1)
     for a in Fin[n]:
         for b in Fin[n + 1]:
             for i in Fin[nf]:
-                W[a + 2, b + 1, i] = (
-                    (2 * a + 1) * (eta[0, i] * W[a + 1, b + 1, i] + first[a, b, i])
-                    - a * W[a, b + 1, i]) / (a + 1)
+                W[a + 2, b + 1, i] = ((2 * a + 1) * (eta[0, i] * W[a + 1, b + 1, i]
+                                                     + first[a, b, i])
+                                      - a * W[a, b + 1, i]) / (a + 1)
     for a, b, i in out.dom:
         out[a, b, i] = W[a + 1, b + 1, i]
 

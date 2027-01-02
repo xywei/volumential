@@ -91,20 +91,16 @@ def euler_rows(
     basis: np.ndarray | None = None,
 ) -> np.ndarray:
     """Rows ``(T, n, n)`` from edge moments ``(2, 2, n, T)``."""
-    n, log_part = edges.shape[2], kernel.log_part
-    source = np.zeros((n, n, xi.shape[0]))
-    if log_part is not None:
-        source += polynomial_rows(
-            log_part, xi, *weighted_legendre(n, n // 2 + 1 + log_part.degree))
-    rows = np.empty((xi.shape[0], n, n))
-    per_call = max(16, 32768 // n**2)
-    for start in range(0, xi.shape[0], per_call):
-        part = slice(start, start + per_call)
+    n, lp = edges.shape[2], kernel.log_part
+    src = (polynomial_rows(lp, xi, *weighted_legendre(n, n // 2 + 1 + lp.degree))
+           if lp is not None else np.zeros((n, n, xi.shape[0])))
+    rows, per = np.empty((xi.shape[0], n, n)), max(16, 32768 // n**2)
+    for start in range(0, xi.shape[0], per):
+        p = slice(start, start + per)
         compiled("euler_area_rows")(
-            xi=np.ascontiguousarray(xi[part].T),
-            edges=np.ascontiguousarray(edges[..., part]),
-            source=np.ascontiguousarray(source[..., part]),
-            rows=rows[part], base=float(2 + kernel.degree))
+            xi=np.ascontiguousarray(xi[p].T), base=float(2 + kernel.degree),
+            source=np.ascontiguousarray(src[..., p]),
+            edges=np.ascontiguousarray(edges[..., p]), rows=rows[p])
     return rows if basis is None else routes._to_cardinal(rows, (1, 2), basis)
 
 

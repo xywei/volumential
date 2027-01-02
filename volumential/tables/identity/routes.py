@@ -89,23 +89,23 @@ class IdentityBuildConfig:
 
     def row_cap(self, q_order: int) -> int:
         """Budgeted Gauss nodes per axis of a slab/strip or tensor row."""
-        return (int(self.row_node_cap) if self.row_node_cap is not None
-                else min(8 * q_order + 32, int(self.node_ceiling)))
+        return (min(8 * q_order + 32, int(self.node_ceiling))
+                if self.row_node_cap is None else int(self.row_node_cap))
 
     def face_cap(self, q_order: int) -> int:
         """Budgeted Gauss nodes of a semi-analytic face."""
-        return (int(self.face_node_cap) if self.face_node_cap is not None
-                else min(32 * q_order, int(self.node_ceiling)))
+        return (min(32 * q_order, int(self.node_ceiling))
+                if self.face_node_cap is None else int(self.face_node_cap))
 
     def row_limit(self, q_order: int) -> int:
         """Hard limit on Gauss nodes per axis of a row beyond budget."""
-        return (int(self.row_node_cap) if self.row_node_cap is not None
-                else max(self.row_cap(q_order), int(self.node_ceiling)))
+        return (max(self.row_cap(q_order), int(self.node_ceiling))
+                if self.row_node_cap is None else int(self.row_node_cap))
 
     def face_limit(self, q_order: int) -> int:
         """Hard limit on Gauss nodes of a face beyond budget."""
-        return (int(self.face_node_cap) if self.face_node_cap is not None
-                else max(self.face_cap(q_order), int(self.node_ceiling)))
+        return (max(self.face_cap(q_order), int(self.node_ceiling))
+                if self.face_node_cap is None else int(self.face_node_cap))
 
 
 @dataclass(frozen=True)
@@ -132,13 +132,11 @@ class RouteSetup:
 
     def row_limit(self) -> int:
         """Maximum Gauss nodes per axis of any row."""
-        return (self.row_node_cap if self.row_node_limit is None
-                else max(self.row_node_cap, self.row_node_limit))
+        return max(self.row_node_cap, self.row_node_limit or 0)
 
     def face_limit(self) -> int:
         """Maximum Gauss nodes of any semi-analytic face."""
-        return (self.face_node_cap if self.face_node_limit is None
-                else max(self.face_node_cap, self.face_node_limit))
+        return max(self.face_node_cap, self.face_node_limit or 0)
 
     def widened(self) -> RouteSetup:
         """Return a copy with node caps raised to the hard limits."""
@@ -176,8 +174,7 @@ def _axis_node_counts(xi: np.ndarray, n: int, tol: float) -> np.ndarray:
     dim, d, out = xi.shape[1], np.maximum(0.0, np.abs(xi) - 1.0), np.empty(xi.shape)
     for k in range(dim):
         oth = [j for j in range(dim) if j != k]
-        dk = (d[:, oth[0]] if dim == 2
-              else np.sqrt(d[:, oth[0]] ** 2 + d[:, oth[1]] ** 2))
+        dk = d[:, oth[0]] if dim == 2 else np.hypot(d[:, oth[0]], d[:, oth[1]])
         out[:, k] = gauss_node_count(np.abs(xi[:, k]) + 1j * dk, n, tol)
     return out
 
@@ -186,8 +183,8 @@ def _semianalytic_choice(
     h: np.ndarray, e0: np.ndarray, e1: np.ndarray, n: int, tol: float
 ) -> tuple[np.ndarray, np.ndarray]:
     d0, d1 = np.maximum(0.0, np.abs(e0) - 1.0), np.maximum(0.0, np.abs(e1) - 1.0)
-    m0 = gauss_node_count(e0 + 1j * np.sqrt(h * h + d1 * d1), n, tol)
-    m1 = gauss_node_count(e1 + 1j * np.sqrt(h * h + d0 * d0), n, tol)
+    m0 = gauss_node_count(e0 + 1j * np.hypot(h, d1), n, tol)
+    m1 = gauss_node_count(e1 + 1j * np.hypot(h, d0), n, tol)
     return np.where(m0 <= m1, 0, 1), np.minimum(m0, m1)
 
 
@@ -348,8 +345,8 @@ def _plan_within(
 ) -> RoutePlan:
     n, tau, tol = setup.q_order, setup.threshold, setup.quadrature_tolerance
     n_rows, cap = x.shape[0], setup.row_node_cap
-    growth = np.prod(legendre_growth(np.abs(x), n), axis=1)
-    counts = _axis_node_counts(x, n, tol)
+    growth, counts = np.prod(legendre_growth(np.abs(x), n), axis=1), (
+        _axis_node_counts(x, n, tol))
     cost = np.full((n_rows, len(ROUTE_NAMES)), np.inf)
     if dim == 2:
         ec = _edge_cost(n + 1, n, False)
@@ -368,8 +365,8 @@ def _plan_within(
     rec_cost = (4 * _edge_cost(n + 2, n, True) + 4 * _W_ELEM + 9 * _W_DIV
                 + 40 + 28 * n * n)
     ec_f, axis = _edge_cost(n, n, False), setup.target_derivative
-    cost_v = np.full(n_rows, 30.0 * n**3 + 6.0 * n**4)
-    faces_ok = np.ones(n_rows, dtype=bool)
+    cost_v, faces_ok = np.full(n_rows, 30.0 * n**3 + 6.0 * n**4), np.ones(
+        n_rows, dtype=bool)
     for f in region.faces():
         k, h = f.normal_axis, f.side - x[:, f.normal_axis]
         e0, e1 = x[:, f.in_face_axes[0]], x[:, f.in_face_axes[1]]
@@ -379,8 +376,8 @@ def _plan_within(
                          _grad.gradient_face_rule(rec, h, e0, e1, n, tau))
         _, mf = _semianalytic_choice(h, e0, e1, n, tol)
         faces_ok &= ~live | rec | (mf <= setup.face_node_cap)
-        use_rec = _apply_closed_face_cap(rec, h, e0, e1, n, setup) if (
-            setup.closed_face_nodes is not None) else rec
+        use_rec = (rec if setup.closed_face_nodes is None
+                   else rec & (mf > setup.closed_face_nodes))
         mc = np.where(np.isfinite(mf), mf, setup.face_node_cap)
         cost_v += np.where(live, np.where(
             use_rec, rec_cost, mc * (ec_f + 2 * n * n + 4)), 0.0)
@@ -525,16 +522,15 @@ def _solve_faces(
             f"{_RAISE_HINT}")
     counters.faces_semianalytic += int(semi.size)
     counters.max_face_nodes = max(counters.max_face_nodes, int(m.max()))
-    uniq, group = np.unique(
-        np.column_stack([axis.astype(np.int64), m.astype(np.int64)]),
-        axis=0, return_inverse=True)
-    for g, key in enumerate(uniq):
-        sel, g_ax, n_nodes = semi[group.ravel() == g], int(key[0]), int(key[1])
-        per = max(1, (1 << 22) // max(1, n_nodes * n))
+    uniq, grp = np.unique(
+        np.column_stack([axis.astype(int), m.astype(int)]), axis=0,
+        return_inverse=True)
+    for g, (g_ax, nn) in enumerate(uniq):
+        sel, per = semi[grp.ravel() == g], max(1, (1 << 22) // max(1, int(nn) * n))
         for start in range(0, sel.size, per):
             ii = sel[start:start + per]
             out[:, :, ii] = channel.face_moments_semianalytic(
-                h[ii], e0[ii], e1[ii], n, g_ax, n_nodes)
+                h[ii], e0[ii], e1[ii], n, int(g_ax), int(nn))
     return out
 
 

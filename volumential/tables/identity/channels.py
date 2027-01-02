@@ -205,10 +205,10 @@ class InverseDistanceChannel(_SpatialPowerBase):
 
     def __post_init__(self) -> None:
         """Reject a derivative axis other than 0, 1 and 2."""
-        axis = self.target_derivative
-        if axis is not None and (isinstance(axis, bool) or axis not in (0, 1, 2)):
+        ax = self.target_derivative
+        if ax is not None and (isinstance(ax, bool) or ax not in (0, 1, 2)):
             raise ValueError(
-                f"target_derivative must be None, 0, 1 or 2, got {axis!r}")
+                f"target_derivative must be None, 0, 1 or 2, got {ax!r}")
 
     @property
     def center_potential(self) -> float:
@@ -234,8 +234,7 @@ def _semianalytic_face_moments(
     height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray,
     n: int, gauss_axis: int, n_nodes: int, *, power: int = -1,
 ) -> np.ndarray:
-    h, e0, e1 = (np.asarray(v, dtype=np.float64).ravel()
-                 for v in (height, eta0, eta1))
+    h, e0, e1 = (np.asarray(v, float).ravel() for v in (height, eta0, eta1))
     nodes, weights = gauss_rule(n_nodes)
     wp = weights[None, :] * legendre_values(nodes, n)
     e_gauss, e_line = (e0, e1) if gauss_axis == 0 else (e1, e0)
@@ -261,14 +260,18 @@ def _banded_mul_shift(
 def _face_recurrence(
     height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    from volumential.tables.identity.family_spatial import _NearFaces
+    from volumential.tables.identity.family_spatial import (
+        _FACES_PER_CALL,
+        _NearFaces,
+    )
 
-    h, e0, e1 = (np.asarray(v, dtype=np.float64).ravel()
-                 for v in (height, eta0, eta1))
-    if h.size == 0:
-        return np.empty((n, n, 0)), np.empty((n, n, 0))
-    nf = _NearFaces(h, np.stack([e0, e1]), n)
-    return nf._radial(-1, n), nf._radial(1, n)
+    h, e0, e1 = (np.asarray(v, float).ravel() for v in (height, eta0, eta1))
+    inv, dist = np.empty((n, n, h.size)), np.empty((n, n, h.size))
+    for s in range(0, h.size, _FACES_PER_CALL):
+        p = slice(s, s + _FACES_PER_CALL)
+        nf = _NearFaces(h[p], np.stack([e0[p], e1[p]]), n)
+        inv[:, :, p], dist[:, :, p] = nf._radial(-1, n), nf._radial(1, n)
+    return inv, dist
 
 
 _FACES_2D = (
@@ -283,8 +286,7 @@ def _odd_power_face_recurrence(
     _, moments = _face_recurrence(height, eta0, eta1, n)
     if power == 1:
         return moments
-    h, e0, e1 = (np.asarray(v, dtype=np.float64).ravel()
-                 for v in (height, eta0, eta1))
+    h, e0, e1 = (np.asarray(v, float).ravel() for v in (height, eta0, eta1))
     nf, h2 = h.size, h * h
     d2 = h2 + np.stack([1.0 - e0, 1.0 + e0, 1.0 - e1, 1.0 + e1]) ** 2
     edges = _odd_power_segment_moments(d2, np.stack([e1, e1, e0, e0]), n, power)

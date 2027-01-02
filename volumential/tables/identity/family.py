@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,16 +65,23 @@ class _FamilyChannelBase:
     @property
     def center_potential(self) -> float:
         """Integral over ``[-1, 1]^dim`` at its centre."""
-        return (family_planar if self.dim == 2 else family_spatial).center_potential(
-            self.member)
+        mod = family_planar if self.dim == 2 else family_spatial
+        return mod.center_potential(self.member)
 
     @property
     def threshold_channel(self) -> Any:
         """Potential whose route threshold a directional kernel takes."""
-        if self.member.is_radial:
-            return None
-        return (PlanarFamilyChannel(log_power(0)) if self.dim == 2
-                else FamilyChannel(power(-1)))
+        return None if self.member.is_radial else (
+            PlanarFamilyChannel(log_power(0)) if self.dim == 2
+            else FamilyChannel(power(-1)))
+
+    def evaluate_rows(
+        self, xi: np.ndarray, setup: _routes.RouteSetup, plan: _routes.RoutePlan,
+        on_rows: Callable[[np.ndarray, np.ndarray], None],
+    ) -> dict[str, float | int]:
+        """Evaluate rows of *xi* by their planned routes."""
+        mod = family_planar if self.dim == 2 else family_spatial
+        return mod.evaluate_rows(self, xi, setup, plan, on_rows)
 
 
 @dataclass(frozen=True)
@@ -151,19 +158,18 @@ class PlanarFamilyChannel(_FamilyChannelBase):
     ) -> np.ndarray:
         """Volume moments ``(n^2, T)`` from the edges."""
         edges = np.empty((2, 2, n, xi.shape[0]))
-        for face, values in zip(faces, edge_values, strict=True):
-            edges[face.normal_axis, int(face.side < 0)] = values
-        rows = family_planar.euler_rows(self.member, xi, edges)
-        return np.moveaxis(rows.reshape(xi.shape[0], n * n), 0, 1)
+        for f, v in zip(faces, edge_values, strict=True):
+            edges[f.normal_axis, int(f.side < 0)] = v
+        return np.moveaxis(family_planar.euler_rows(
+            self.member, xi, edges).reshape(xi.shape[0], n * n), 0, 1)
 
     def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
         """Cardinal moments ``(q, q, T)`` multiplying ``log(lam)``."""
         lp, n = self.member.log_part, change_of_basis.shape[0]
         if lp is None:
             return np.zeros((n, n, xi.shape[0]))
-        nodes, weights = weighted_legendre(n, n // 2 + 1 + lp.degree)
-        return family_planar.polynomial_rows(
-            lp, xi, nodes, change_of_basis @ weights)
+        nodes, w = weighted_legendre(n, n // 2 + 1 + lp.degree)
+        return family_planar.polynomial_rows(lp, xi, nodes, change_of_basis @ w)
 
 
 def family_channel(kernel: Kernel) -> Any:
@@ -191,7 +197,7 @@ def build_family_table(
     kernel: Kernel, sumpy_kernel: Any, q_order: int, *,
     source_box_extent: float = 1.0, config: IdentityBuildConfig | None = None,
 ) -> tuple[Any, dict[str, float | int]]:
-    """Build the near-field interaction table of *kernel* and return stats."""
+    """Return the near-field interaction table of *kernel* and return stats."""
     from volumential.tables.table import (
         EXTERNAL_TABLE_BUILD_METHOD,
         NearFieldInteractionTable,
@@ -203,6 +209,5 @@ def build_family_table(
     filled = _fill_table(
         table, family_channel(kernel), AxisAlignedBox(source_box_extent, kernel.dim),
         FAMILY_CONFIG if config is None else config)
-    table.build_method = EXTERNAL_TABLE_BUILD_METHOD
-    table.is_built = True
+    table.build_method, table.is_built = EXTERNAL_TABLE_BUILD_METHOD, True
     return table, {**filled.stats, "table_scale": filled.setup.table_scale}
