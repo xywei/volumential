@@ -509,7 +509,9 @@ class _TableCacheRoutingMixin:
         rsn = tbl.limit_exceeded(req.q_order, ext, window_theta=w_th)
         if rsn is not None:
             return None, rsn
-        eff_w = wrke.resolve_window_theta(abs(tbl.parameter) * ext, w_th)
+        eff_w = wrke.resolve_window_theta(
+            abs(tbl.parameter) * ext, w_th, dim=tbl.dim
+        )
         kopt = tbl.kernel if kwargs.get("sumpy_knl") is None else knl
         opts: dict[str, Any] = {"dtype": kwargs.get("dtype"), "sumpy_knl": kopt}
         if name is not None:

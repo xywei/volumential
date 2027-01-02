@@ -52,7 +52,8 @@ _NON_ORBIT_EXPORTS: dict[str, tuple[str, ...]] = {
         "fractional_cell_constant_table", "normalize_near_field_tables",
         "sumpy_kernel_to_lambda", "validate_near_field_tables"),
     "windowed_rke": (
-        "MAX_AUTO_MATCHED_WINDOW_THETA", "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
+        "MAX_AUTO_MATCHED_WINDOW_THETA", "MAX_AUTO_MATCHED_WINDOW_THETA_3D",
+        "WINDOW_COVERAGE_RELATIVE_TOLERANCE",
         "RKEAssemblyError", "RKEParameterRangeError", "RKEQuadratureError",
         "RKEWindowConditioningError", "RKEWindowCoverageError",
         "assemble_unwindowed_parameterized_table",
@@ -71,7 +72,7 @@ __all__ = [
     "B2_ORDER", "B3_ORDER", "BD_IDENTITY_CODE", "CANONICAL_ORBIT_VECS_2D",
     "CANONICAL_ORBIT_VECS_3D", "DUFFY_BUILD_ROUTINGS",
     "EXTERNAL_TABLE_BUILD_METHOD", "MAX_AUTO_MATCHED_WINDOW_THETA",
-    "ORBIT_BLOCK_WINDOW_ENTRIES",
+    "MAX_AUTO_MATCHED_WINDOW_THETA_3D", "ORBIT_BLOCK_WINDOW_ENTRIES",
     "PAYLOAD_CHUNK_BYTES", "TABLE_CACHE_SCHEMA_VERSION",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE", "CovariantDerivativeOrbitSpec",
     "CovariantDerivativeTableSet", "CovariantOrbitDeviceBundle",

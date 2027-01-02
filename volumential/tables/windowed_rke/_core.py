@@ -33,6 +33,7 @@ _CHANNEL_CACHE_FORMAT_VERSION = 2
 WINDOW_COVERAGE_RELATIVE_TOLERANCE = 1.0e-12
 MAX_AUTOMATIC_WINDOWED_ORDER, AUTOMATIC_WINDOW_THETA = 8, 16.0
 MAX_AUTO_MATCHED_WINDOW_THETA = 512.0
+MAX_AUTO_MATCHED_WINDOW_THETA_3D = 128.0
 _AUTO_WINDOW_THETAS = (16.0, 32.0, 64.0, 128.0, 256.0, 512.0)
 WINDOWED_PROVENANCE_METHOD = "windowed_rke"
 _DERIV_SUFFIX_MAP = {
@@ -956,25 +957,35 @@ def _finalize_assembled_table(
     return res
 
 
-def _window_theta_cap(window_theta: float | str) -> tuple[bool, float]:
+def _window_theta_cap(
+    window_theta: float | str, *, dim: int | None = None
+) -> tuple[bool, float]:
     if isinstance(window_theta, str):
         if window_theta != "auto":
             raise ValueError(
                 f"window_theta must be positive or 'auto', got {window_theta!r}"
             )
-        return True, MAX_AUTO_MATCHED_WINDOW_THETA
+        return True, (
+            MAX_AUTO_MATCHED_WINDOW_THETA_3D
+            if dim == 3
+            else MAX_AUTO_MATCHED_WINDOW_THETA
+        )
     return False, _req_pos("window_theta", window_theta)
 
+
 def resolve_window_theta(
-    theta: float, window_theta: float | str = AUTOMATIC_WINDOW_THETA
+    theta: float, window_theta: float | str = AUTOMATIC_WINDOW_THETA,
+    *, dim: int | None = None,
 ) -> float:
     """Resolve numeric or ``"auto"`` *window_theta* covering *theta*."""
     th = float(theta)
     if not np.isfinite(th) or th < 0.0:
         raise ValueError(f"theta must be finite non-negative, got {theta!r}")
-    is_auto, cap = _window_theta_cap(window_theta)
+    is_auto, cap = _window_theta_cap(window_theta, dim=dim)
     if is_auto:
         for cand in _AUTO_WINDOW_THETAS:
+            if cand > cap:
+                break
             if th <= cand * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
                 return cand
         raise RKEWindowCoverageError(
@@ -995,7 +1006,7 @@ def _assemble_unit(
     mc, z_u = _req_pos("max_condition", mc), _req_zeta(z_u)
     ext = _req_pos("box_extent", float(root_ext) * 0.5**lvl)
     th_a = float(np.sqrt(abs(z_u)))
-    w_th = resolve_window_theta(th_a, w_th_in)
+    w_th = resolve_window_theta(th_a, w_th_in, dim=dim)
     sq = (
         max(16, 2 * q, int(np.ceil(th_a / 2)) + 16, int(np.ceil(1.25 * w_th)) + 8)
         if sq_in is None else _req_int("smooth_quad_order", sq_in, 1)
@@ -1192,7 +1203,7 @@ class WindowedTable:
             return f"the {nm} = {self.parameter!r} is not positive"
         if q_order > MAX_AUTOMATIC_WINDOWED_ORDER:
             return f"the order {q_order} is above {MAX_AUTOMATIC_WINDOWED_ORDER}"
-        cap = _window_theta_cap(window_theta)[1]
+        cap = _window_theta_cap(window_theta, dim=self.dim)[1]
         if th > cap * (1.0 + WINDOW_COVERAGE_RELATIVE_TOLERANCE):
             return (
                 f"|{self.parameter_name}| times the box width is {th:g}, "
@@ -1340,7 +1351,8 @@ def build_windowed_table(
 
 __all__ = [
     "AUTOMATIC_WINDOW_THETA", "MAX_AUTOMATIC_WINDOWED_ORDER",
-    "MAX_AUTO_MATCHED_WINDOW_THETA", "WINDOWED_PROVENANCE_METHOD",
+    "MAX_AUTO_MATCHED_WINDOW_THETA", "MAX_AUTO_MATCHED_WINDOW_THETA_3D",
+    "WINDOWED_PROVENANCE_METHOD",
     "WINDOW_COVERAGE_RELATIVE_TOLERANCE", "RKEAssemblyError",
     "RKEWindowConditioningError", "RKEWindowCoverageError", "WindowedTable",
     "assemble_windowed_damped_table", "assemble_windowed_parameterized_table",

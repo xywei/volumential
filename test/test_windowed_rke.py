@@ -580,6 +580,10 @@ def test_resolve_window_theta_auto_ladder_and_refusals():
     assert resolve_window_theta(128.0, "auto") == 128.0
     assert resolve_window_theta(256.0, "auto") == 256.0
     assert resolve_window_theta(512.0, "auto") == MAX_AUTO_MATCHED_WINDOW_THETA
+    assert resolve_window_theta(128.0, "auto", dim=3) == 128.0
+    with pytest.raises(RKEWindowCoverageError):
+        resolve_window_theta(129.0, "auto", dim=3)
+    assert resolve_window_theta(256.0, 256.0, dim=3) == 256.0
     with pytest.raises(RKEWindowCoverageError):
         resolve_window_theta(512.5, "auto")
     with pytest.raises(RKEWindowCoverageError):
