@@ -86,7 +86,10 @@ def build_occupied_box_tree_from_offsets(
     rcen, rext = compute_bounding_cube(pts, pad_rel=1e-5, min_extent=1e-12, axis=0)
     origin, max_safe = rcen - 0.5 * rext, 30 if dim == 2 else 20
     if int(max_tree_depth) > max_safe:
-        raise ValueError(f"max_tree_depth={max_tree_depth} > {max_safe}")
+        raise ValueError(
+            f"max_tree_depth={max_tree_depth} exceeds int64 key limit "
+            f"({max_safe}) for dim={dim}"
+        )
     d_leaf = (choose_occupied_leaf_depth(
         pts, origin, rext, max_leaf_nodes=max(4, int(max_leaf_nodes)),
         max_tree_depth=max(1, int(max_tree_depth)),

@@ -684,7 +684,9 @@ def build_morton_hash_table(
     else:
         box_keys = _encode_morton_np(coords, geom.box_levels, geom.dim)
     if n_boxes >= (1 << 30):
-        raise OverflowError(f"n_boxes={n_boxes} exceeds int32 Morton hash capacity")
+        raise OverflowError(
+            f"n_boxes={n_boxes} exceeds int32 Morton hash capacity (2**30)"
+        )
     min_cap = max(8, math.ceil(n_boxes / max(0.25, min(0.75, load_factor))))
     cap = 1 << (min_cap - 1).bit_length()
     ht_k, ht_v, max_probe, mask = [-1] * cap, [-1] * cap, 1, cap - 1

@@ -258,7 +258,7 @@ class VolumePotentialSource(LayerPotentialSourceBase):
             raise ValueError(f"q_order must be >= 1, got {q_order}")
         eps = float(_h._DEFAULT_DMK_EPS if dmk_eps is None else dmk_eps)
         if not math.isfinite(eps) or eps <= 0.0:
-            raise ValueError(f"dmk_eps must be finite positive, got {dmk_eps!r}")
+            raise ValueError(f"dmk_eps must be finite and positive, got {dmk_eps!r}")
         if backend in ("flatiron_bdmk", "bdmk") and not (8e-13 <= eps < 1.0):
             raise ValueError(f"backend={backend!r} requires dmk_eps in [8e-13, 1.0)")
         if (fmm_order is not None or fmm_level_to_order is not None) and (

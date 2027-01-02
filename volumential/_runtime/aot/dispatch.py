@@ -253,7 +253,7 @@ def verify_wheel_manifest(
         rec = man.get_bundle(bundle)
         if n_isa is not None and n_isa not in rec.isa_artifacts:
             raise KeyError(
-                f"ISA {n_isa!r} not in bundle {bundle!r} "
+                f"ISA {n_isa!r} not present in bundle {bundle!r} "
                 f"(available: {sorted(rec.isa_artifacts)!r})"
             )
         man.verify_bundle(base_dir, bundle, isa=n_isa)

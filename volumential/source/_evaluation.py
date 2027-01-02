@@ -71,8 +71,11 @@ def _get_table_for_kernel_impl(self, knl, kernel_args, queue) -> Any:
                     TableRequest.from_args(dim, old, self._q_order, lev)
                 )):
                     raise
-                _warn(f"Read-only cache {mgr.filename} lacks {kname!r} at level "
-                      f"{lev}; serving legacy Duffy table {old!r}.")
+                _warn(
+                    f"Read-only cache {mgr.filename} lacks {kname!r} at level "
+                    f"{lev}; serving the one an earlier version stored as "
+                    f"{old!r}, built by Duffy quadrature."
+                )
                 return _gt(old, lev, sumpy_knl=knl)
 
         res = self._get_level_tables(_fetch_bih)

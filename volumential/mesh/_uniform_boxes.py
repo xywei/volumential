@@ -28,7 +28,7 @@ class UniformBoxes:
     def __init__(self, nodes: np.ndarray) -> None:
         nodes = np.asarray(nodes, np.float64)
         if nodes.ndim != 2 or nodes.shape[1] != 3 or len(nodes) % NODES_PER_BOX:
-            raise ValueError("nodes must be (n, 3) with 512 nodes per order-8 box")
+            raise ValueError("nodes must be (n, 3) with 512 nodes per order 8 box")
         by_box = nodes.reshape(-1, NODES_PER_BOX, 3)
         self.n_boxes = len(by_box)
         if self.n_boxes == 0:

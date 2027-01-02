@@ -185,7 +185,9 @@ def solve_volume_ie_mixed_precision(
             near_field_table is None
             and (backend == "pde_conforming" or outer_solver is None)
         ):
-            raise ValueError(f"backend={backend!r} missing q_order/q_weights/table")
+            raise ValueError(
+                f"backend={backend!r} missing q_order/q_weights/near_field_table"
+            )
         sk, ex = _resolve_knl(kernel, dim, for_dmk=False, lam=lam, k=k)
         qwh = (q_weights.get(queue=queue) if _is_cl_array(q_weights)
                else np.asarray(q_weights))

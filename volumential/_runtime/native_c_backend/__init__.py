@@ -79,7 +79,9 @@ def normalize_cpu_backend(
     if (norm := backend.strip().lower()) not in VALID_CPU_BACKENDS:
         raise ValueError(f"unknown backend={backend!r}; expected opencl/loopty-c")
     if use_native_c and norm != "loopty-c":
-        raise ValueError(f"conflicting backend={backend!r} with use_native_c=True")
+        raise ValueError(
+            f"conflicting options: backend={backend!r} with use_native_c=True"
+        )
     return "loopty-c" if norm == "loopty-c" else "opencl"
 
 

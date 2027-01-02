@@ -91,11 +91,15 @@ def _run_fmm_stages(
         if recorder is not None and pair[1] is not None:
             recorder.add(stage, pair[1])
         return pair[0]
-    def _st(name: str, hkey: str, o_args: tuple[Any, ...], *d_args: Any) -> Any:
+    def _st(
+        name: str, hkey: str, o_args: tuple[Any, ...],
+        t_attrs: tuple[str, ...], *tail: Any,
+    ) -> Any:
         ovr = hooks.get(hkey)
         return _rec(
             name, ovr(*o_args) if ovr is not None else _invoke_wrangler_stage(
-                wrangler, name, *d_args, actx=actx, boxtree_style=boxtree_style
+                wrangler, name, *(getattr(t, a) for a in t_attrs), *tail,
+                actx=actx, boxtree_style=boxtree_style,
             ),
         )
     fin = hooks.get("finalize_fn") or (
@@ -112,12 +116,12 @@ def _run_fmm_stages(
     if not list1_only:
         mp = _st(
             "form_multipoles", "eval_p2m", (src_weights,),
-            t.level_start_source_box_nrs, t.source_boxes,
+            ("level_start_source_box_nrs", "source_boxes"),
             list(src_weights) if boxtree_style else src_weights,
         )
         mp = _st(
             "coarsen_multipoles", "eval_m2m", (mp,),
-            t.level_start_source_parent_box_nrs, t.source_parent_boxes, mp,
+            ("level_start_source_parent_box_nrs", "source_parent_boxes"), mp,
         )
     pots = _rec("eval_direct", eval_list1(src_func))
     src_func = None
@@ -127,24 +131,39 @@ def _run_fmm_stages(
         src_weights = None
     loc = _st(
         "multipole_to_local", "eval_m2l", (mp,),
-        t.level_start_target_or_target_parent_box_nrs,
-        t.target_or_target_parent_boxes, t.from_sep_siblings_starts,
-        t.from_sep_siblings_lists, mp,
+        (
+            "level_start_target_or_target_parent_box_nrs",
+            "target_or_target_parent_boxes",
+            "from_sep_siblings_starts",
+            "from_sep_siblings_lists",
+        ),
+        mp,
     )
     mp_res = _st(
         "eval_multipoles", "eval_list3", (mp,),
-        t.target_boxes_sep_smaller_by_source_level, t.from_sep_smaller_by_level, mp,
+        (
+            "target_boxes_sep_smaller_by_source_level",
+            "from_sep_smaller_by_level",
+        ),
+        mp,
     )
     del mp
     if not _h._consume_stage_zero(wrangler) and mp_res is not None:
         pots = add_p(pots, mp_res)
     del mp_res
-    l4_w = list(src_weights) if (boxtree_style and src_weights is not None) else src_weights  # noqa: E501
+    l4_w = (
+        list(src_weights)
+        if (boxtree_style and src_weights is not None) else src_weights
+    )
     loc_res = _st(
         "form_locals", "eval_list4", (l4_w,),
-        t.level_start_target_or_target_parent_box_nrs,
-        t.target_or_target_parent_boxes, t.from_sep_bigger_starts,
-        t.from_sep_bigger_lists, l4_w,
+        (
+            "level_start_target_or_target_parent_box_nrs",
+            "target_or_target_parent_boxes",
+            "from_sep_bigger_starts",
+            "from_sep_bigger_lists",
+        ),
+        l4_w,
     )
     if not _h._consume_stage_zero(wrangler) and loc_res is not None:
         loc = add_l(loc, loc_res)
@@ -154,8 +173,11 @@ def _run_fmm_stages(
     src_weights = None
     loc = _st(
         "refine_locals", "eval_l2l", (loc,),
-        t.level_start_target_or_target_parent_box_nrs,
-        t.target_or_target_parent_boxes, loc,
+        (
+            "level_start_target_or_target_parent_box_nrs",
+            "target_or_target_parent_boxes",
+        ),
+        loc,
     )
     if (l2p := hooks.get("eval_l2p")) is not None:
         lpot = _rec("eval_locals", l2p(loc, pots))

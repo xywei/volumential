@@ -60,7 +60,10 @@ def _extract_windowed_parameter(sargs, pname: str, fam: str) -> float | complex:
     if (fam == "Helmholtz" and isinstance(v, (complex, np.complexfloating))
             and abs(v.imag) > 1e-14 * max(1.0, abs(v.real))):
         if v.imag < 0.0:
-            raise ValueError(f"{err} requires Im({pname}) >= 0, got {v!r}")
+            raise ValueError(
+                f"{err} requires a wavenumber {pname} whose "
+                f"imaginary part is not negative, got {v!r}"
+            )
         return complex(v)
     return _extract_real_kernel_param(sargs, pname, err)
 
@@ -172,7 +175,10 @@ def _to_dmk_kernel(knl: Kernel, kernel_args: Mapping[str, Any]):
         kv = _scalar_kernel_arg_value(kernel_args[knl.helmholtz_k_name])
         kc = complex(kv)
         if not (math.isfinite(kc.real) and math.isfinite(kc.imag)) or kc.imag != 0.0:
-            raise ValueError(f"HelmholtzDMKKernel needs finite real k; got {kv!r}")
+            raise ValueError(
+                "HelmholtzDMKKernel only supports real positive wavenumbers "
+                f"(zero imaginary part); got k={kv!r}."
+            )
         return HelmholtzDMKKernel(int(knl.dim), k=float(kc.real))
     if isinstance(knl, YukawaKernel):
         lam = float(np.real(_scalar_kernel_arg_value(
