@@ -1,172 +1,75 @@
 # SPDX-License-Identifier: MIT
-"""Deterministic far-field engine selection and consolidation registry.
-
-Volumential includes multiple far-field FMM and multilevel kernel-splitting
-engines spanning static elliptic PDEs, screened potentials, oscillatory wave
-equations, vector systems, and arbitrary symbolic kernels.  Rather than
-requiring users to guess among overlapping prototypes, this module defines:
-
-* :data:`ENGINE_REGISTRY` — the canonical inventory of every far-field engine
-  in :mod:`volumential.fmm` and :mod:`volumential.dmk`, together with its
-  maturity status (``"production"``, ``"experimental"``, or ``"legacy"``),
-  supported kernels, dimensions, execution targets, and fallback path.
-* :class:`EngineSpec` and :class:`EngineChoice` — immutable metadata records
-  describing each registered engine and the outcome of a selection query.
-* :func:`select_far_field_engine` — a deterministic rule mapping
-  ``(kernel, dim, tol, kh, adaptive, target)`` to **one** canonical recommended
-  engine, its mathematical rationale, recommended configuration hints, and an
-  explicit loop-free fallback chain.
-"""
+"""Deterministic far-field engine selection and consolidation registry."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
-
-#: Lifecycle maturity tier of a registered far-field engine.
-EngineStatus = Literal["production", "experimental", "legacy"]
-
-#: Target execution device class.
-ExecutionTarget = Literal["cpu", "gpu"]
-
-#: Normalized frequency or screening regime (:math:`kH` or :math:`\kappa H`).
-FrequencyRegime = Literal[
-    "static",
-    "low",
-    "intermediate",
-    "wideband",
-    "high",
-    "screened_moderate",
-    "screened_strong",
-]
-
-#: Canonical kernel families recognized by :func:`select_far_field_engine`.
-KernelFamily = Literal[
-    "laplace",
-    "yukawa",
-    "helmholtz",
-    "biharmonic",
-    "stokes",
-    "navier",
-    "maxwell",
-    "polyharmonic",
-    "convection_diffusion",
-    "anisotropic_elliptic",
-    "custom",
-]
-
-#: Canonical far-field engine identifiers registered in :data:`ENGINE_REGISTRY`.
-EngineName = Literal[
-    "exp_m2l",
-    "taylor_m2l",
-    "orthonormal_pde_m2l",
-    "box_dmk",
-    "dmk",
-    "wideband_helmholtz_2d",
-    "wideband_helmholtz_3d",
-    "pyfmmlib",
-    "sumpy",
-    "flatiron_fmm",
-]
-
-#: Maximum dimensionless :math:`kH` treated as low-frequency sub-wavelength.
-LOW_FREQ_KH_MAX: float = 1.0
-
-#: Dimensionless :math:`kH` crossover to wideband Helmholtz FMM.
-WIDEBAND_KH_SWITCH: float = 4.0
-
-#: Dimensionless :math:`kH` threshold for the deep high-frequency regime.
-HIGH_FREQ_KH_MIN: float = 16.0
-
-#: Dimensionless :math:`\kappa H` threshold for moderate Yukawa screening.
-YUKAWA_MODERATE_KH_MIN: float = 1.0
-
-#: Dimensionless :math:`\kappa H` threshold for strongly screened directional Yukawa.
-YUKAWA_STRONG_KH_MIN: float = 8.0
-
-#: Tolerance threshold at or below which unconditionally well-conditioned
-#: orthonormal Legendre PDE bases (:math:`\kappa_2(Q) = 1`) are preferred.
-HIGH_ACCURACY_TOL_THRESHOLD: float = 1.0e-10
-
-_STRICTLY_STATIC_KERNELS: frozenset[KernelFamily] = frozenset(
-    {"laplace", "biharmonic", "stokes", "polyharmonic"}
+from volumential.kernels.registry import (
+    UnsupportedCapabilityError,
+    resolve_kernel,
 )
 
-_OSCILLATORY_KERNELS: frozenset[KernelFamily] = frozenset({"helmholtz", "maxwell"})
 
-_KERNEL_ALIASES: dict[str, KernelFamily] = {
-    "laplace": "laplace",
-    "laplacian": "laplace",
-    "poisson": "laplace",
-    "harmonic": "laplace",
-    "yukawa": "yukawa",
-    "screened_laplace": "yukawa",
-    "screened_poisson": "yukawa",
-    "modified_helmholtz": "yukawa",
-    "helmholtz": "helmholtz",
-    "biharmonic": "biharmonic",
-    "stokes": "stokes",
-    "stokeslet": "stokes",
-    "stresslet": "stokes",
-    "brinkman": "stokes",
-    "brinkmanlet": "stokes",
-    "navier": "navier",
-    "navier_cauchy": "navier",
-    "elasticity": "navier",
-    "linear_elasticity": "navier",
-    "elastodynamics": "navier",
-    "maxwell": "maxwell",
-    "polyharmonic": "polyharmonic",
-    "screened_biharmonic": "polyharmonic",
-    "modified_biharmonic": "polyharmonic",
-    "multi_helmholtz": "polyharmonic",
+EngineStatus = Literal["production", "experimental", "legacy"]
+ExecutionTarget = Literal["cpu", "gpu"]
+FrequencyRegime = Literal[
+    "static", "low", "intermediate", "wideband", "high",
+    "screened_moderate", "screened_strong",
+]
+KernelFamily = Literal[
+    "laplace", "yukawa", "helmholtz", "biharmonic", "stokes", "navier",
+    "maxwell", "polyharmonic", "convection_diffusion", "anisotropic_elliptic",
+    "custom",
+]
+EngineName = Literal[
+    "exp_m2l", "taylor_m2l", "orthonormal_pde_m2l", "box_dmk", "dmk",
+    "wideband_helmholtz_2d", "wideband_helmholtz_3d",
+    "pyfmmlib", "sumpy", "flatiron_fmm",
+]
+
+LOW_FREQ_KH_MAX, WIDEBAND_KH_SWITCH, HIGH_FREQ_KH_MIN = 1.0, 4.0, 16.0
+YUKAWA_MODERATE_KH_MIN, YUKAWA_STRONG_KH_MIN = 1.0, 8.0
+HIGH_ACCURACY_TOL_THRESHOLD: float = 1.0e-10
+
+_ALL_FAMILIES: tuple[KernelFamily, ...] = get_args(KernelFamily)
+_ALL_REGIMES: tuple[FrequencyRegime, ...] = get_args(FrequencyRegime)
+_STRICTLY_STATIC = frozenset({"laplace", "biharmonic", "stokes", "polyharmonic"})
+_OSCILLATORY = frozenset({"helmholtz", "maxwell"})
+_NONCLASSICAL = frozenset(
+    {"polyharmonic", "convection_diffusion", "anisotropic_elliptic"}
+)
+_REGISTRY_TO_FAMILY: dict[str, KernelFamily] = {
+    "laplace": "laplace", "yukawa": "yukawa", "helmholtz": "helmholtz",
+    "biharmonic": "biharmonic", "stokes": "stokes", "elasticity": "navier",
+    "maxwell": "maxwell", "anisotropic_diffusion": "anisotropic_elliptic",
+}
+_EXTRA_ALIASES: dict[str, KernelFamily] = {
+    "laplacian": "laplace", "brinkman": "stokes", "brinkmanlet": "stokes",
+    "navier_cauchy": "navier", "elastodynamics": "navier",
+    "polyharmonic": "polyharmonic", "screened_biharmonic": "polyharmonic",
+    "modified_biharmonic": "polyharmonic", "multi_helmholtz": "polyharmonic",
     "convection_diffusion": "convection_diffusion",
     "advection_diffusion": "convection_diffusion",
-    "anisotropic": "anisotropic_elliptic",
     "anisotropic_elliptic": "anisotropic_elliptic",
-    "custom": "custom",
-    "generic": "custom",
-    "arbitrary": "custom",
-    "symbolic": "custom",
+    "custom": "custom", "generic": "custom",
+    "arbitrary": "custom", "symbolic": "custom",
 }
-
 _SUMPY_CLASS_TO_FAMILY: dict[str, KernelFamily] = {
-    "LaplaceKernel": "laplace",
-    "YukawaKernel": "yukawa",
-    "HelmholtzKernel": "helmholtz",
-    "BiharmonicKernel": "biharmonic",
-    "StokesletKernel": "stokes",
-    "StressletKernel": "stokes",
-    "NavierCauchyKernel": "navier",
-    "LaplaceDMKKernel": "laplace",
-    "YukawaDMKKernel": "yukawa",
-    "HelmholtzDMKKernel": "helmholtz",
-    "StokesDMKKernel": "stokes",
-    "MaxwellDMKKernel": "maxwell",
+    "LaplaceKernel": "laplace", "YukawaKernel": "yukawa",
+    "HelmholtzKernel": "helmholtz", "BiharmonicKernel": "biharmonic",
+    "StokesletKernel": "stokes", "StressletKernel": "stokes",
+    "NavierCauchyKernel": "navier", "LaplaceDMKKernel": "laplace",
+    "YukawaDMKKernel": "yukawa", "HelmholtzDMKKernel": "helmholtz",
+    "StokesDMKKernel": "stokes", "MaxwellDMKKernel": "maxwell",
 }
 
 
 @dataclass(frozen=True)
 class EngineSpec:
-    """Static registry specification for a far-field engine in Volumential.
-
-    :ivar name: Canonical engine identifier (key in :data:`ENGINE_REGISTRY`).
-    :ivar module: Importable Python module owning the engine.
-    :ivar entry_point: Primary public class or factory function name.
-    :ivar status: Maturity tier (``"production"``, ``"experimental"``, or
-        ``"legacy"``).
-    :ivar supported_dims: Spatial dimensions supported by this engine.
-    :ivar supported_kernels: Kernel families handled by this engine.
-    :ivar supported_targets: Execution device classes (``"cpu"``, ``"gpu"``).
-    :ivar supports_adaptive: Whether 2:1-balanced adaptive trees are supported.
-    :ivar requires_list1_table: Whether volume potentials require a precomputed
-        List 1 near-field table (``False`` for table-free Box-DMK).
-    :ivar frequency_regimes: Dimensionless frequency/screening regimes handled.
-    :ivar summary: Concise mathematical description of the algorithm.
-    :ivar default_fallback: Default fallback engine identifier, or ``None``.
-    """
+    """Static registry specification for a far-field engine in Volumential."""
 
     name: EngineName
     module: str
@@ -184,25 +87,7 @@ class EngineSpec:
 
 @dataclass(frozen=True)
 class EngineChoice:
-    r"""Deterministic recommendation returned by :func:`select_far_field_engine`.
-
-    :ivar engine: Canonical recommended engine identifier.
-    :ivar module: Importable Python module owning the recommended engine.
-    :ivar entry_point: Recommended class or factory function in :attr:`module`.
-    :ivar status: Maturity tier of :attr:`engine`.
-    :ivar kernel_family: Normalized kernel family from the query.
-    :ivar dim: Spatial dimension from the query.
-    :ivar tol: Target relative accuracy tolerance from the query.
-    :ivar kh: Dimensionless electrical or screening box size
-        (:math:`kH` or :math:`\kappa H`).
-    :ivar frequency_regime: Classified dimensionless frequency/screening regime.
-    :ivar target: Normalized execution target (``"cpu"`` or ``"gpu"``).
-    :ivar adaptive: Whether 2:1-balanced adaptive tree support was requested.
-    :ivar rationale: Mathematical and algorithmic justification for the choice.
-    :ivar fallback: Immediate fallback engine identifier, or ``None``.
-    :ivar fallback_chain: Ordered, loop-free fallback chain of engine names.
-    :ivar config_hints: Suggested keyword arguments for configuring the engine.
-    """
+    """Deterministic recommendation returned by :func:`select_far_field_engine`."""
 
     engine: EngineName
     module: str
@@ -221,281 +106,84 @@ class EngineChoice:
     config_hints: dict[str, Any] = field(default_factory=dict)
 
 
-#: Canonical registry of all far-field engines in Volumential.
+_TK: tuple[KernelFamily, ...] = (
+    "laplace", "yukawa", "helmholtz", "biharmonic", "stokes", "navier", "custom",
+)
+_OK: tuple[KernelFamily, ...] = (
+    *_TK[:-1], "polyharmonic", "convection_diffusion",
+    "anisotropic_elliptic", "custom",
+)
+_SM: tuple[FrequencyRegime, ...] = ("static", "low", "screened_moderate")
+_OR: tuple[FrequencyRegime, ...] = (
+    *_SM[:2], "intermediate", *_SM[2:], "screened_strong",
+)
+_WB: tuple[FrequencyRegime, ...] = ("low", "intermediate", "wideband", "high")
+_LG: tuple[FrequencyRegime, ...] = ("static", "low", "intermediate", "wideband")
+_CG: tuple[ExecutionTarget, ...] = ("cpu", "gpu")
+_SPEC_ROWS: tuple[tuple[Any, ...], ...] = (
+    ("exp_m2l", "volumential.fmm.exp_m2l", "make_exp_m2l_solver", "production",
+     (3,), ("laplace", "yukawa"), _CG, True, True, _SM,
+     "3D spherical-harmonic 6-cone diagonal exponential M2L.", "taylor_m2l"),
+    ("taylor_m2l", "volumential.fmm.taylor_m2l", "make_taylor_m2l_solver",
+     "production", (1, 2, 3), _TK, _CG, True, True, _SM,
+     "1D/2D/3D PDE-compressed Cartesian Taylor 2d-cone FMM.", "orthonormal_pde_m2l"),
+    ("orthonormal_pde_m2l", "volumential.fmm.taylor_m2l", "make_taylor_m2l_solver",
+     "production", (1, 2, 3), _OK, _CG, True, True, _OR,
+     "Orthonormal Legendre PDE nullspace basis inside TaylorM2L.", "taylor_m2l"),
+    ("box_dmk", "volumential.dmk.box_dmk", "make_box_dmk_solver", "production",
+     (2, 3), ("laplace", "yukawa"), _CG, True, False, _SM,
+     "Table-free Box-DMK with separable Sum-of-Gaussians List 1.", "taylor_m2l"),
+    ("dmk", "volumential.dmk.solver", "DMKBoxTreeSolver", "production",
+     (2, 3), ("laplace", "yukawa", "helmholtz", "stokes", "maxwell"), _CG,
+     True, True, ("static", "low", "intermediate", "screened_moderate"),
+     "Multi-kernel DMK with directional plane-wave sweeps.", "sumpy"),
+    ("wideband_helmholtz_2d", "volumential.fmm.wideband_helmholtz_2d",
+     "WidebandHelmholtz2DFMM", "production", (2,), ("helmholtz",), ("cpu",),
+     True, False, _WB, "Compiled C99+OpenMP 2D wideband Helmholtz FMM.",
+     "orthonormal_pde_m2l"),
+    ("wideband_helmholtz_3d", "volumential.fmm.wideband_helmholtz_3d",
+     "WidebandHelmholtz3DFMM", "production", (3,), ("helmholtz",), ("cpu",),
+     True, False, _WB, "Compiled C99+OpenMP 3D wideband Helmholtz FMM.",
+     "orthonormal_pde_m2l"),
+    ("pyfmmlib", "volumential.fmm.fmmlib", "FPNDFMMLibExpansionWrangler", "legacy",
+     (2, 3), ("laplace", "helmholtz"), ("cpu",), True, True, _LG,
+     "Host Fortran pyfmmlib M2L wrangler.", "sumpy"),
+    ("sumpy", "volumential.fmm.sumpy", "FPNDSumpyExpansionWrangler", "legacy",
+     (1, 2, 3), _ALL_FAMILIES, _CG, True, True, _ALL_REGIMES,
+     "Universal symbolic OpenCL sumpy wrangler.", None),
+    ("flatiron_fmm", "volumential.fmm.flatiron", "make_flatiron_fmm_solver",
+     "legacy", (2, 3), ("laplace", "helmholtz", "stokes", "biharmonic"), ("cpu",),
+     True, True, _LG, "External Flatiron fmm2dpy/fmm3dpy volume-FMM bridge.",
+     "taylor_m2l"),
+)
 ENGINE_REGISTRY: dict[EngineName, EngineSpec] = {
-    "exp_m2l": EngineSpec(
-        name="exp_m2l",
-        module="volumential.fmm.exp_m2l",
-        entry_point="make_exp_m2l_solver",
-        status="production",
-        supported_dims=(3,),
-        supported_kernels=("laplace", "yukawa"),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=("static", "low", "screened_moderate"),
-        summary=(
-            "3D real spherical-harmonic 6-cone diagonal exponential M2L "
-            "(Greengard-Rokhlin / CGR99 merge-and-shift) with Wave-14d PDE "
-            "recurrences, B3 butterfly / O(p^3) RSR M2M/L2L, PDE-conforming "
-            "or O(q^4) factored List 1, and Native-C/OpenCL execution."
-        ),
-        default_fallback="taylor_m2l",
-    ),
-    "taylor_m2l": EngineSpec(
-        name="taylor_m2l",
-        module="volumential.fmm.taylor_m2l",
-        entry_point="make_taylor_m2l_solver",
-        status="production",
-        supported_dims=(1, 2, 3),
-        supported_kernels=(
-            "laplace",
-            "yukawa",
-            "helmholtz",
-            "biharmonic",
-            "stokes",
-            "navier",
-            "custom",
-        ),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=("static", "low", "screened_moderate"),
-        summary=(
-            "Dimension-generic (1D/2D/3D) symbolic PDE-compressed Cartesian "
-            "Taylor 2d-cone FMM with Wave-14d PDE recurrences, register-"
-            "resident monomial_exp M2L and universal parity-blocked SVD M2L, "
-            "2^d-orthant Walsh-Hadamard M2M/L2L, PDE-conforming or O(q^4) "
-            "factored List 1, and cached adaptive List-3/List-4."
-        ),
-        default_fallback="orthonormal_pde_m2l",
-    ),
-    "orthonormal_pde_m2l": EngineSpec(
-        name="orthonormal_pde_m2l",
-        module="volumential.fmm.taylor_m2l",
-        entry_point="make_taylor_m2l_solver",
-        status="production",
-        supported_dims=(1, 2, 3),
-        supported_kernels=(
-            "laplace",
-            "yukawa",
-            "helmholtz",
-            "biharmonic",
-            "stokes",
-            "navier",
-            "polyharmonic",
-            "convection_diffusion",
-            "anisotropic_elliptic",
-            "custom",
-        ),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=(
-            "static",
-            "low",
-            "intermediate",
-            "screened_moderate",
-            "screened_strong",
-        ),
-        summary=(
-            "Unconditionally well-conditioned (kappa_2(Q) = 1) orthonormal "
-            "Legendre PDE nullspace basis with spherical-Bessel / 2-shell "
-            "collocation M2L (TaylorM2L basis='legendre' / pde_recurrence) "
-            "for high accuracy, intermediate kH, and general constant-coefficient "
-            "PDEs."
-        ),
-        default_fallback="taylor_m2l",
-    ),
-    "box_dmk": EngineSpec(
-        name="box_dmk",
-        module="volumential.dmk.box_dmk",
-        entry_point="make_box_dmk_solver",
-        status="production",
-        supported_dims=(2, 3),
-        supported_kernels=("laplace", "yukawa"),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=False,
-        frequency_regimes=("static", "low", "screened_moderate"),
-        summary=(
-            "Table-free Dual-Space Multilevel Kernel-Splitting (Box-DMK) using "
-            "separable Sum-of-Gaussians List 1 and a heat-semigroup tail "
-            "correction, eliminating q^d x q^d Duffy tables completely."
-        ),
-        default_fallback="taylor_m2l",
-    ),
-    "dmk": EngineSpec(
-        name="dmk",
-        module="volumential.dmk.solver",
-        entry_point="DMKBoxTreeSolver",
-        status="production",
-        supported_dims=(2, 3),
-        supported_kernels=("laplace", "yukawa", "helmholtz", "stokes", "maxwell"),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=("static", "low", "intermediate", "screened_moderate"),
-        summary=(
-            "General multi-kernel Dual-Space Multilevel Kernel-Splitting "
-            "engine with directional plane-wave colleague sweeps supporting "
-            "Laplace, Yukawa, Stokes, low-frequency Helmholtz, and 3D Maxwell."
-        ),
-        default_fallback="sumpy",
-    ),
-    "wideband_helmholtz_2d": EngineSpec(
-        name="wideband_helmholtz_2d",
-        module="volumential.fmm.wideband_helmholtz_2d",
-        entry_point="WidebandHelmholtz2DFMM",
-        status="production",
-        supported_dims=(2,),
-        supported_kernels=("helmholtz",),
-        supported_targets=("cpu",),
-        supports_adaptive=True,
-        requires_list1_table=False,
-        frequency_regimes=("low", "intermediate", "wideband", "high"),
-        summary=(
-            "Compiled C99+OpenMP 2D wideband Helmholtz FMM combining "
-            "r_scale-normalized Bessel/Hankel Graf multipole expansions at "
-            "low frequency with Rokhlin diagonalized far-field signatures, "
-            "5-smooth Stockham FFT M2M/L2L, and 7-orbit D_4 M2L tables at "
-            "high frequency across an automatic FP64-safe Fourier crossover."
-        ),
-        default_fallback="orthonormal_pde_m2l",
-    ),
-    "wideband_helmholtz_3d": EngineSpec(
-        name="wideband_helmholtz_3d",
-        module="volumential.fmm.wideband_helmholtz_3d",
-        entry_point="WidebandHelmholtz3DFMM",
-        status="production",
-        supported_dims=(3,),
-        supported_kernels=("helmholtz",),
-        supported_targets=("cpu",),
-        supports_adaptive=True,
-        requires_list1_table=False,
-        frequency_regimes=("low", "intermediate", "wideband", "high"),
-        summary=(
-            "Compiled C99+OpenMP 3D wideband Helmholtz FMM combining "
-            "double-factorial scaled spherical harmonics and streaming 6-cone "
-            "Sommerfeld plane-wave M2L at low/mid frequency with Rokhlin "
-            "spherical far-field signatures, Stockham azimuthal FFT / Legendre "
-            "polar M2M/L2L, and L1-resident Clenshaw T_L M2L at high frequency "
-            "across an exact spherical-harmonic crossover."
-        ),
-        default_fallback="orthonormal_pde_m2l",
-    ),
-    "pyfmmlib": EngineSpec(
-        name="pyfmmlib",
-        module="volumential.fmm.fmmlib",
-        entry_point="FPNDFMMLibExpansionWrangler",
-        status="legacy",
-        supported_dims=(2, 3),
-        supported_kernels=("laplace", "helmholtz"),
-        supported_targets=("cpu",),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=("static", "low", "intermediate", "wideband"),
-        summary=(
-            "Host Fortran rotation-based M2L wrangler backed by pyfmmlib "
-            "(OpenMP build required for multi-core CPU performance; coincident "
-            "source/target trees only)."
-        ),
-        default_fallback="sumpy",
-    ),
-    "sumpy": EngineSpec(
-        name="sumpy",
-        module="volumential.fmm.sumpy",
-        entry_point="FPNDSumpyExpansionWrangler",
-        status="legacy",
-        supported_dims=(1, 2, 3),
-        supported_kernels=(
-            "laplace",
-            "yukawa",
-            "helmholtz",
-            "biharmonic",
-            "stokes",
-            "navier",
-            "maxwell",
-            "polyharmonic",
-            "convection_diffusion",
-            "anisotropic_elliptic",
-            "custom",
-        ),
-        supported_targets=("cpu", "gpu"),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=(
-            "static",
-            "low",
-            "intermediate",
-            "wideband",
-            "high",
-            "screened_moderate",
-            "screened_strong",
-        ),
-        summary=(
-            "Universal symbolic OpenCL volume-Taylor FFT wrangler via sumpy; "
-            "supports arbitrary sumpy kernels, distinct-target traversals, and "
-            "pytential interop, at higher cold codegen and M2L table cost."
-        ),
-        default_fallback=None,
-    ),
-    "flatiron_fmm": EngineSpec(
-        name="flatiron_fmm",
-        module="volumential.fmm.flatiron",
-        entry_point="make_flatiron_fmm_solver",
-        status="legacy",
-        supported_dims=(2, 3),
-        supported_kernels=("laplace", "helmholtz", "stokes", "biharmonic"),
-        supported_targets=("cpu",),
-        supports_adaptive=True,
-        requires_list1_table=True,
-        frequency_regimes=("static", "low", "intermediate", "wideband"),
-        summary=(
-            "External Flatiron Institute fmm2dpy/fmm3dpy point-FMM bridge "
-            "paired with Volumential's fused canonical-orbit List 1 volume "
-            "correction; intended for external interoperability and baselines."
-        ),
-        default_fallback="taylor_m2l",
-    ),
+    row[0]: EngineSpec(*row) for row in _SPEC_ROWS
 }
 
 
 def normalize_kernel_family(kernel: Any) -> KernelFamily:
-    """Normalize a string alias, :mod:`sumpy` kernel, or DMK kernel to a family.
-
-    :arg kernel: Kernel family string (case-insensitive, hyphen/space tolerant),
-        :mod:`sumpy` kernel object (including derivative wrappers implementing
-        ``get_base_kernel()``), or :mod:`volumential.dmk` kernel object.
-    :returns: Canonical :data:`KernelFamily` string.
-    :raises ValueError: If *kernel* cannot be mapped to a recognized family.
-    """
+    """Normalize a string alias, :mod:`sumpy` kernel, or DMK kernel to a family."""
     if isinstance(kernel, str):
-        key = kernel.strip().lower().replace("-", "_").replace(" ", "_")
-        family = _KERNEL_ALIASES.get(key)
-        if family is None:
-            valid = ", ".join(sorted(set(_KERNEL_ALIASES.values())))
+        key = "_".join(kernel.strip().lower().replace("-", "_").split())
+        if key in _EXTRA_ALIASES:
+            return _EXTRA_ALIASES[key]
+        try:
+            return _REGISTRY_TO_FAMILY[resolve_kernel(key).name]
+        except UnsupportedCapabilityError:
+            valid = ", ".join(sorted(_ALL_FAMILIES))
             raise ValueError(
                 f"Unknown kernel family {kernel!r}; expected one of: {valid}"
-            )
-        return family
-
-    base = kernel
-    if hasattr(base, "get_base_kernel") and callable(base.get_base_kernel):
-        base = base.get_base_kernel()
-
+            ) from None
+    get_base = getattr(kernel, "get_base_kernel", None)
+    base = get_base() if callable(get_base) else kernel
     cls_name = type(base).__name__
-    mapped = _SUMPY_CLASS_TO_FAMILY.get(cls_name)
-    if mapped is not None:
-        return mapped
-
-    # Accept arbitrary sumpy Kernel subclasses as "custom".
+    if cls_name in _SUMPY_CLASS_TO_FAMILY:
+        return _SUMPY_CLASS_TO_FAMILY[cls_name]
     if any(
         c.__name__ == "Kernel" and c.__module__.startswith("sumpy")
         for c in type(base).__mro__
     ):
         return "custom"
-
     raise ValueError(
         f"Unsupported kernel object {kernel!r} (type {cls_name!r}); pass a "
         "kernel family name string, sumpy kernel, or DMK kernel."
@@ -503,60 +191,39 @@ def normalize_kernel_family(kernel: Any) -> KernelFamily:
 
 
 def classify_frequency_regime(
-    kernel_family: KernelFamily,
-    kh: float = 0.0,
+    kernel_family: KernelFamily, kh: float = 0.0
 ) -> FrequencyRegime:
-    r"""Classify the dimensionless frequency or screening regime for *kernel_family*.
-
-    :arg kernel_family: Canonical kernel family name.
-    :arg kh: Non-negative dimensionless electrical box size :math:`kH`
-        (oscillatory kernels) or screening size :math:`\kappa H` (Yukawa).
-    :returns: Canonical :data:`FrequencyRegime` label.
-    :raises ValueError: If *kh* is negative, non-finite, or positive for a
-        strictly scale-invariant static kernel.
-    """
+    """Classify the dimensionless frequency or screening regime."""
     kh_val = float(kh)
     if not math.isfinite(kh_val) or kh_val < 0.0:
         raise ValueError(f"kh must be finite and >= 0.0, got {kh!r}")
-
-    if kernel_family in _STRICTLY_STATIC_KERNELS:
+    if kernel_family in _STRICTLY_STATIC:
         if kh_val > 0.0:
             raise ValueError(
-                f"Static scale-invariant kernel {kernel_family!r} requires "
-                f"kh == 0.0, got {kh!r}"
+                f"Static kernel {kernel_family!r} requires kh == 0.0, got {kh!r}"
             )
         return "static"
-
     if kernel_family == "yukawa":
         if kh_val < YUKAWA_MODERATE_KH_MIN:
             return "low"
-        if kh_val < YUKAWA_STRONG_KH_MIN:
-            return "screened_moderate"
-        return "screened_strong"
-
-    if kernel_family in _OSCILLATORY_KERNELS or (
-        kernel_family == "navier" and kh_val > 0.0
-    ):
-        if kh_val < LOW_FREQ_KH_MAX:
-            return "low"
-        if kh_val < WIDEBAND_KH_SWITCH:
-            return "intermediate"
-        if kh_val < HIGH_FREQ_KH_MIN:
-            return "wideband"
-        return "high"
-
-    # Static Navier elasticity (kh == 0), convection-diffusion, anisotropic, custom.
-    if kh_val == 0.0:
+        return (
+            "screened_moderate"
+            if kh_val < YUKAWA_STRONG_KH_MIN else "screened_strong"
+        )
+    if kernel_family not in _OSCILLATORY and kh_val == 0.0:
         return "static"
     if kh_val < LOW_FREQ_KH_MAX:
         return "low"
     if kh_val < WIDEBAND_KH_SWITCH:
         return "intermediate"
+    if (
+        kernel_family in _OSCILLATORY or kernel_family == "navier"
+    ) and kh_val >= HIGH_FREQ_KH_MIN:
+        return "high"
     return "wideband"
 
 
 def _normalize_target(target: str) -> ExecutionTarget:
-    """Validate and normalize *target* to ``"cpu"`` or ``"gpu"``."""
     norm = str(target).strip().lower()
     if norm in ("cpu", "host", "openmp", "loopty-c", "pocl"):
         return "cpu"
@@ -565,865 +232,196 @@ def _normalize_target(target: str) -> ExecutionTarget:
     raise ValueError(f"Unsupported target {target!r}; expected 'cpu' or 'gpu'.")
 
 
-def _precision_hint_for_tol(tol: float) -> str:
-    """Map target tolerance *tol* to a recommended precision tier hint."""
-    if tol >= 1.0e-3:
-        return "fp16_mixed"
-    if tol >= 1.0e-6:
-        return "fp32"
-    return "fp64"
+def _resolve_policy(
+    fam: KernelFamily, dim: int, tol: float, kh: float,
+    reg: FrequencyRegime, tgt: ExecutionTarget, table_free: bool,
+) -> tuple[EngineName, str, tuple[EngineName, ...], dict[str, Any]]:
+    be, cpu = ("loopty-c" if tgt == "cpu" else "opencl"), tgt == "cpu"
+    prec = "fp16_mixed" if tol >= 1e-3 else ("fp32" if tol >= 1e-6 else "fp64")
+    hi = tol <= HIGH_ACCURACY_TOL_THRESHOLD
+    base: dict[str, Any] = {"tol": tol, "backend": be, "precision": prec}
+    ortho = {**base, "basis": "legendre", "precision": "fp64" if hi else prec}
+    auto = {**base, "basis": "auto"}
+    dmk_h = {"eps": tol, "backend": be, "precision": prec}
 
+    if table_free:
+        if dim not in (2, 3) or fam not in ("laplace", "yukawa"):
+            raise ValueError(
+                f"table_free=True is supported only for 2D/3D laplace/yukawa, "
+                f"got {fam!r} {dim}D"
+            )
+        fb0: tuple[EngineName, ...] = (
+            ("exp_m2l", "taylor_m2l", "sumpy") if dim == 3
+            else ("taylor_m2l", "sumpy")
+        )
+        return "box_dmk", f"Table-free Box-DMK for {dim}D {fam}.", fb0, dmk_h
+    if dim == 1:
+        if fam == "yukawa" and not hi and kh < 1.0:
+            return ("taylor_m2l", "1D weakly screened Yukawa via TaylorM2L.",
+                    ("orthonormal_pde_m2l", "sumpy"),
+                    {**auto, "m2l_mode": "monomial_exp"})
+        if hi or reg != "static":
+            return ("orthonormal_pde_m2l", f"1D {fam} ({reg}) via Legendre.",
+                    ("taylor_m2l", "sumpy"), {**ortho, "m2l_mode": "auto"})
+        return ("taylor_m2l", f"1D {fam} via 2-cone TaylorM2L.",
+                ("orthonormal_pde_m2l", "sumpy"), {**auto, "m2l_mode": "auto"})
+    if fam in ("laplace", "yukawa"):
+        k_kw = {"kernel_type": "yukawa"} if fam == "yukawa" else {}
+        tag = f"Yukawa (kappa*H={kh:g})" if fam == "yukawa" else "Laplace"
+        if (fam == "laplace" and dim == 2 and hi) or (
+            fam == "yukawa" and (hi or kh >= WIDEBAND_KH_SWITCH)
+        ):
+            fb: tuple[EngineName, ...] = (
+                ("exp_m2l", "taylor_m2l", "box_dmk", "sumpy")
+                if dim == 3 else ("taylor_m2l", "box_dmk", "sumpy")
+            )
+            return ("orthonormal_pde_m2l", f"{dim}D {tag} via Legendre PDE.", fb,
+                    {**ortho, "m2l_mode": "monomial_exp", "pde_conforming": "auto"})
+        if dim == 3:
+            ext = (
+                {"list1_strategy": "pde_conforming_or_factored",
+                 "traversal_mode": "implicit_morton" if cpu else "auto"}
+                if fam == "laplace" else {}
+            )
+            return ("exp_m2l", f"3D {tag} via 6-cone ExpM2L.",
+                    ("taylor_m2l", "orthonormal_pde_m2l", "box_dmk", "sumpy"),
+                    {**base, **k_kw, "use_merge_shift": True,
+                     "pde_conforming": "auto", **ext})
+        return ("taylor_m2l", f"2D {tag} via 4-cone TaylorM2L.",
+                ("box_dmk", "orthonormal_pde_m2l", "sumpy"),
+                {**auto, **k_kw, "m2l_mode": "monomial_exp",
+                 "pde_conforming": "auto"})
+    if fam == "helmholtz":
+        if reg in ("wideband", "high"):
+            if cpu:
+                wb: EngineName = (
+                    "wideband_helmholtz_2d" if dim == 2 else "wideband_helmholtz_3d"
+                )
+                return (wb, f"{dim}D Helmholtz (kH={kh:g}) on CPU via {wb}.",
+                        ("orthonormal_pde_m2l", "pyfmmlib", "sumpy"),
+                        {"tol": tol, "use_native_c": True,
+                         "normalization": "green"})
+            return ("orthonormal_pde_m2l",
+                    f"{dim}D Helmholtz (kH={kh:g}) on GPU via Legendre 2-shell.",
+                    ("sumpy",), {**ortho, "m2l_mode": "svd", "precision": "fp64"})
+        if reg == "intermediate" or hi:
+            fbh: tuple[EngineName, ...] = (
+                ("pyfmmlib", "dmk", "sumpy") if cpu else ("dmk", "sumpy")
+            )
+            return ("orthonormal_pde_m2l",
+                    f"{dim}D Helmholtz ({reg}) via Legendre 2-shell SVD.",
+                    fbh, {**ortho, "m2l_mode": "svd"})
+        fbhl: tuple[EngineName, ...] = (
+            ("orthonormal_pde_m2l", "dmk", "pyfmmlib", "sumpy")
+            if cpu else ("orthonormal_pde_m2l", "dmk", "sumpy")
+        )
+        return ("taylor_m2l", f"{dim}D low-kH Helmholtz via TaylorM2L.", fbhl,
+                {**auto, "kernel_type": "helmholtz", "m2l_mode": "auto"})
+    if fam == "maxwell":
+        return (
+            "dmk", f"3D Maxwell (kH={kh:g}) via DMKBoxTreeSolver.",
+            ("sumpy",), dmk_h,
+        )
 
-def _backend_hint(target: ExecutionTarget) -> str:
-    """Return the preferred Loopty execution backend string for *target*."""
-    return "loopty-c" if target == "cpu" else "opencl"
-
-
-def _filter_fallback_chain(
-    primary: EngineName,
-    candidates: tuple[EngineName, ...],
-    *,
-    allow_experimental: bool,
-) -> tuple[EngineName, ...]:
-    """Deduplicate *candidates*, dropping *primary* and disallowed entries."""
-    out: list[EngineName] = []
-    seen: set[EngineName] = {primary}
-    for name in candidates:
-        if name in seen:
-            continue
-        spec = ENGINE_REGISTRY[name]
-        if not allow_experimental and spec.status == "experimental":
-            continue
-        seen.add(name)
-        out.append(name)
-    return tuple(out)
-
-
-def _make_choice(
-    engine: EngineName,
-    *,
-    kernel_family: KernelFamily,
-    dim: int,
-    tol: float,
-    kh: float,
-    frequency_regime: FrequencyRegime,
-    target: ExecutionTarget,
-    adaptive: bool,
-    rationale: str,
-    fallbacks: tuple[EngineName, ...],
-    config_hints: dict[str, Any],
-    allow_experimental: bool,
-) -> EngineChoice:
-    """Build a validated :class:`EngineChoice` from :data:`ENGINE_REGISTRY`."""
-    spec = ENGINE_REGISTRY[engine]
-    chain = _filter_fallback_chain(
-        engine, fallbacks, allow_experimental=allow_experimental
+    mode = "monomial_exp" if (fam == "biharmonic" and dim == 3) else "svd"
+    ext = {"pde_conforming": "auto"} if fam in ("biharmonic", "stokes") else {}
+    if fam in _NONCLASSICAL or hi or reg != "static":
+        fbo: tuple[EngineName, ...] = (
+            ("taylor_m2l", "dmk", "sumpy") if fam == "stokes"
+            else ("taylor_m2l", "sumpy")
+        )
+        return ("orthonormal_pde_m2l", f"{dim}D {fam} via Legendre PDE.",
+                fbo, {**ortho, "m2l_mode": mode, **ext})
+    fbt: tuple[EngineName, ...] = (
+        ("dmk", "orthonormal_pde_m2l", "sumpy") if fam == "stokes"
+        else ("orthonormal_pde_m2l", "sumpy")
     )
-    return EngineChoice(
-        engine=engine,
-        module=spec.module,
-        entry_point=spec.entry_point,
-        status=spec.status,
-        kernel_family=kernel_family,
-        dim=dim,
-        tol=tol,
-        kh=kh,
-        frequency_regime=frequency_regime,
-        target=target,
-        adaptive=adaptive,
-        rationale=rationale,
-        fallback=chain[0] if chain else None,
-        fallback_chain=chain,
-        config_hints=config_hints,
-    )
+    return ("taylor_m2l", f"{dim}D {fam} via TaylorM2L ({mode}).",
+            fbt, {**auto, "m2l_mode": mode, **ext})
 
 
 def select_far_field_engine(
-    kernel: Any,
-    dim: int,
-    tol: float = 1.0e-9,
-    kh: float = 0.0,
-    adaptive: bool = False,
-    target: str = "cpu",
-    *,
-    table_free: bool = False,
-    allow_experimental: bool = True,
+    kernel: Any, dim: int, tol: float = 1.0e-9, kh: float = 0.0,
+    adaptive: bool = False, target: str = "cpu",
+    *, table_free: bool = False, allow_experimental: bool = True,
 ) -> EngineChoice:
-    r"""Select the single canonical far-field engine for a given problem regime.
-
-    Consolidates Volumential's far-field engines into one deterministic
-    decision rule covering spatial dimension, kernel family, accuracy target,
-    dimensionless frequency/screening size :math:`kH` (or :math:`\kappa H`),
-    tree adaptivity, and execution target.
-
-    :arg kernel: Kernel family name string (e.g. ``"laplace"``, ``"yukawa"``,
-        ``"helmholtz"``, ``"biharmonic"``, ``"stokes"``, ``"navier"``,
-        ``"maxwell"``, ``"polyharmonic"``, ``"convection_diffusion"``,
-        ``"anisotropic_elliptic"``, ``"custom"``), a :mod:`sumpy` kernel
-        instance, or a :mod:`volumential.dmk` kernel instance.
-    :arg dim: Spatial dimension (``1``, ``2``, or ``3``).
-    :arg tol: Target relative accuracy tolerance in ``(0, 1)`` (default
-        ``1e-9``).
-    :arg kh: Non-negative dimensionless electrical box size :math:`kH`
-        (oscillatory kernels) or screening size :math:`\kappa H` (Yukawa).
-    :arg adaptive: Whether 2:1-balanced adaptive tree support is required.
-    :arg target: Execution target class: ``"cpu"`` (default) or ``"gpu"``.
-    :arg table_free: If ``True``, require a table-free List 1 volume solver
-        (``"box_dmk"``), supported for 2D/3D Laplace and Yukawa.
-    :arg allow_experimental: If ``False``, restrict recommendations to
-        ``"production"`` and ``"legacy"`` engines only.
-    :returns: An immutable :class:`EngineChoice` naming the canonical engine,
-        mathematical rationale, configuration hints, and fallback chain.
-    :raises ValueError: If any argument is out of range or requests an
-        unsupported combination (such as ``maxwell`` in 1D/2D or
-        ``table_free=True`` for a kernel without a table-free solver).
-    """
+    """Select the single canonical far-field engine for a given problem regime."""
     if isinstance(dim, bool) or not isinstance(dim, int) or dim not in (1, 2, 3):
         raise ValueError(f"dim must be 1, 2, or 3, got {dim!r}")
-
     tol_val = float(tol)
     if not math.isfinite(tol_val) or not (0.0 < tol_val < 1.0):
         raise ValueError(f"tol must be strictly between 0 and 1, got {tol!r}")
 
-    family = normalize_kernel_family(kernel)
-    norm_target = _normalize_target(target)
-    kh_val = float(kh)
+    family, norm_target, kh_val = (
+        normalize_kernel_family(kernel), _normalize_target(target), float(kh)
+    )
     regime = classify_frequency_regime(family, kh_val)
-    adaptive_flag = bool(adaptive)
-    backend = _backend_hint(norm_target)
-    prec = _precision_hint_for_tol(tol_val)
-
     if family == "maxwell" and dim != 3:
         raise ValueError(
             f"Maxwell kernels are supported only in dim=3, got dim={dim}"
         )
     if family in ("stokes", "navier") and dim == 1:
         raise ValueError(
-            f"Vector PDE family {family!r} requires dim in (2, 3), got dim=1"
+            f"Vector PDE family {family!r} requires dim in (2, 3), got 1"
         )
 
-    # 1. Explicit table-free volume solver request -> Box-DMK.
-    if table_free:
-        if dim in (2, 3) and family in ("laplace", "yukawa"):
-            fallbacks: tuple[EngineName, ...] = (
-                ("exp_m2l", "taylor_m2l", "sumpy")
-                if dim == 3
-                else ("taylor_m2l", "sumpy")
-            )
-            return _make_choice(
-                "box_dmk",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"Table-free Box-DMK eliminates the q^{dim} x q^{dim} "
-                    f"Duffy List 1 table for {dim}D {family} using separable "
-                    "Sum-of-Gaussians sweeps and a heat-semigroup tail."
-                ),
-                fallbacks=fallbacks,
-                config_hints={
-                    "eps": tol_val,
-                    "backend": backend,
-                    "precision": prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        raise ValueError(
-            f"table_free=True is supported only for 2D/3D laplace and yukawa "
-            f"(got kernel={family!r}, dim={dim})."
-        )
-
-    # 2. 1D problems -> TaylorM2L (or orthonormal Legendre PDE basis at high tol).
-    if dim == 1:
-        if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or regime != "static":
-            if (
-                family == "yukawa"
-                and tol_val > HIGH_ACCURACY_TOL_THRESHOLD
-                and kh_val < 1.0
-            ):
-                return _make_choice(
-                    "taylor_m2l",
-                    kernel_family=family,
-                    dim=1,
-                    tol=tol_val,
-                    kh=kh_val,
-                    frequency_regime=regime,
-                    target=norm_target,
-                    adaptive=adaptive_flag,
-                    rationale=(
-                        "1D weakly screened Yukawa uses TaylorM2L with "
-                        "register-resident 2-cone monomial_exp M2L and exact "
-                        "2-mode PDE compression."
-                    ),
-                    fallbacks=("orthonormal_pde_m2l", "sumpy"),
-                    config_hints={
-                        "tol": tol_val,
-                        "m2l_mode": "monomial_exp",
-                        "basis": "auto",
-                        "backend": backend,
-                        "precision": prec,
-                    },
-                    allow_experimental=allow_experimental,
-                )
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=1,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"1D {family} at tol={tol_val:.1e} (regime={regime!r}) "
-                    "uses the unconditionally well-conditioned orthonormal "
-                    "Legendre PDE basis (kappa_2(Q) = 1) inside TaylorM2L."
-                ),
-                fallbacks=("taylor_m2l", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "auto",
-                    "backend": backend,
-                    "precision": "fp64"
-                    if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                    else prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=1,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"1D {family} uses dimension-generic TaylorM2L with 2-cone "
-                "dyadic translation and PDE-compressed basis."
-            ),
-            fallbacks=("orthonormal_pde_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "m2l_mode": "auto",
-                "basis": "auto",
-                "backend": backend,
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 3. Laplace (2D and 3D).
-    if family == "laplace":
-        if dim == 3:
-            return _make_choice(
-                "exp_m2l",
-                kernel_family=family,
-                dim=3,
-                tol=tol_val,
-                kh=0.0,
-                frequency_regime="static",
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    "3D Laplace uses 6-cone real spherical-harmonic ExpM2L "
-                    "with Wave-14d PDE recurrences, CGR99 merge-and-shift, "
-                    "B3 butterfly / O(p^3) RSR M2M/L2L, and PDE-conforming "
-                    "or O(q^4) factored List 1 (native host traversal on CPU)."
-                ),
-                fallbacks=("taylor_m2l", "orthonormal_pde_m2l", "box_dmk", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "backend": backend,
-                    "use_merge_shift": True,
-                    "pde_conforming": "auto",
-                    "list1_strategy": "pde_conforming_or_factored",
-                    "traversal_mode": (
-                        "implicit_morton" if norm_target == "cpu" else "auto"
-                    ),
-                    "precision": prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        # 2D Laplace
-        if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD:
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=2,
-                tol=tol_val,
-                kh=0.0,
-                frequency_regime="static",
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    "2D Laplace at high accuracy (tol <= 1e-10) uses "
-                    "orthonormal Legendre PDE basis (kappa_2(Q) = 1) with "
-                    "spherical-Bessel 4-cone M2L inside TaylorM2L."
-                ),
-                fallbacks=("taylor_m2l", "box_dmk", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "monomial_exp",
-                    "backend": backend,
-                    "pde_conforming": "auto",
-                    "precision": "fp64",
-                },
-                allow_experimental=allow_experimental,
-            )
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=2,
-            tol=tol_val,
-            kh=0.0,
-            frequency_regime="static",
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                "2D Laplace uses 4-cone TaylorM2L with register-resident "
-                "monomial_exp M2L, 2p+1 harmonic compression, and "
-                "PDE-conforming List 1."
-            ),
-            fallbacks=("box_dmk", "orthonormal_pde_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "m2l_mode": "monomial_exp",
-                "basis": "auto",
-                "backend": backend,
-                "pde_conforming": "auto",
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 4. Yukawa (2D and 3D).
-    if family == "yukawa":
-        if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or kh_val >= WIDEBAND_KH_SWITCH:
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D Yukawa at tol={tol_val:.1e}, kappa*H={kh_val:g} "
-                    "uses orthonormal Legendre PDE basis (kappa_2(Q) = 1) to "
-                    "prevent monomial ill-conditioning at high order or "
-                    "moderate-to-strong screening."
-                ),
-                fallbacks=(
-                    ("exp_m2l", "taylor_m2l", "box_dmk", "sumpy")
-                    if dim == 3
-                    else ("taylor_m2l", "box_dmk", "sumpy")
-                ),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "monomial_exp",
-                    "backend": backend,
-                    "pde_conforming": "auto",
-                    "precision": "fp64"
-                    if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                    else prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        if dim == 3:
-            return _make_choice(
-                "exp_m2l",
-                kernel_family=family,
-                dim=3,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"3D Yukawa (kappa*H={kh_val:g}) uses 6-cone modified "
-                    "spherical-Bessel ExpM2L with CGR99 merge-and-shift and "
-                    "PDE-conforming List 1."
-                ),
-                fallbacks=("taylor_m2l", "orthonormal_pde_m2l", "box_dmk", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "kernel_type": "yukawa",
-                    "backend": backend,
-                    "use_merge_shift": True,
-                    "pde_conforming": "auto",
-                    "precision": prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=2,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"2D Yukawa (kappa*H={kh_val:g}) uses 4-cone TaylorM2L with "
-                "register-resident monomial_exp M2L and PDE-conforming List 1."
-            ),
-            fallbacks=("box_dmk", "orthonormal_pde_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "kernel_type": "yukawa",
-                "m2l_mode": "monomial_exp",
-                "basis": "auto",
-                "backend": backend,
-                "pde_conforming": "auto",
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 5. Helmholtz (2D and 3D).
-    if family == "helmholtz":
-        if regime in ("wideband", "high"):
-            if norm_target == "cpu":
-                wb_engine: EngineName = (
-                    "wideband_helmholtz_2d" if dim == 2 else "wideband_helmholtz_3d"
-                )
-                wb_cls = (
-                    "WidebandHelmholtz2DFMM"
-                    if dim == 2
-                    else "WidebandHelmholtz3DFMM"
-                )
-                return _make_choice(
-                    wb_engine,
-                    kernel_family=family,
-                    dim=dim,
-                    tol=tol_val,
-                    kh=kh_val,
-                    frequency_regime=regime,
-                    target=norm_target,
-                    adaptive=adaptive_flag,
-                    rationale=(
-                        f"{dim}D oscillatory Helmholtz with kH={kh_val:g} >= "
-                        f"{WIDEBAND_KH_SWITCH:g} enters the super-wavelength "
-                        f"regime; {wb_cls} (compiled C99+OpenMP) combines "
-                        "sub-wavelength multipole expansions with Rokhlin "
-                        "diagonalized far-field signatures across an automatic "
-                        "FP64-safe crossover."
-                    ),
-                    fallbacks=("orthonormal_pde_m2l", "pyfmmlib", "sumpy"),
-                    config_hints={
-                        "tol": tol_val,
-                        "use_native_c": True,
-                        "normalization": "green",
-                    },
-                    allow_experimental=allow_experimental,
-                )
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D oscillatory Helmholtz (kH={kh_val:g}) on GPU uses "
-                    "resonance-free 2-shell collocation in the orthonormal "
-                    "Legendre PDE basis (kappa_2(Q) = 1); on CPU, "
-                    "WidebandHelmholtz2DFMM / WidebandHelmholtz3DFMM provide "
-                    "compiled C99+OpenMP diagonalized translation."
-                ),
-                fallbacks=("sumpy",),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "svd",
-                    "backend": backend,
-                    "precision": "fp64",
-                },
-                allow_experimental=allow_experimental,
-            )
-
-        if regime == "intermediate" or tol_val <= HIGH_ACCURACY_TOL_THRESHOLD:
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D Helmholtz in the {regime} regime (kH={kh_val:g}, "
-                    f"tol={tol_val:.1e}) uses orthonormal Legendre PDE basis "
-                    "with resonance-free 2-shell collocation and parity-blocked "
-                    "SVD M2L (kappa_2(Q) = 1)."
-                ),
-                fallbacks=(
-                    ("pyfmmlib", "dmk", "sumpy")
-                    if norm_target == "cpu"
-                    else ("dmk", "sumpy")
-                ),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "svd",
-                    "backend": backend,
-                    "precision": "fp64"
-                    if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                    else prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-
-        # Low-frequency Helmholtz (kh < 1.0, tol > 1e-10)
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=dim,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"{dim}D low-frequency Helmholtz (kH={kh_val:g} < 1.0) uses "
-                "TaylorM2L (m2l_mode='auto') avoiding sumpy's symbolic codegen "
-                "overhead while compressing the Helmholtz PDE nullspace."
-            ),
-            fallbacks=(
-                ("orthonormal_pde_m2l", "dmk", "pyfmmlib", "sumpy")
-                if norm_target == "cpu"
-                else ("orthonormal_pde_m2l", "dmk", "sumpy")
-            ),
-            config_hints={
-                "tol": tol_val,
-                "kernel_type": "helmholtz",
-                "m2l_mode": "auto",
-                "basis": "auto",
-                "backend": backend,
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 6. 3D Maxwell.
-    if family == "maxwell":
-        return _make_choice(
-            "dmk",
-            kernel_family=family,
-            dim=3,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"3D Maxwell (kH={kh_val:g}) uses DMKBoxTreeSolver with "
-                "MaxwellDMKKernel's 3x3 electric dyadic plane-wave sweeps."
-            ),
-            fallbacks=("sumpy",),
-            config_hints={
-                "eps": tol_val,
-                "backend": backend,
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 7. Navier elasticity / elastodynamics (2D and 3D).
-    if family == "navier":
-        if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or regime != "static":
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=kh_val,
-                frequency_regime=regime,
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D Navier elasticity ({regime} regime, "
-                    f"tol={tol_val:.1e}) uses orthonormal Legendre PDE basis "
-                    "(kappa_2(Q) = 1) with parity-blocked SVD M2L."
-                ),
-                fallbacks=("taylor_m2l", "sumpy"),
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "svd",
-                    "backend": backend,
-                    "precision": "fp64"
-                    if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                    else prec,
-                },
-                allow_experimental=allow_experimental,
-            )
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=dim,
-            tol=tol_val,
-            kh=0.0,
-            frequency_regime="static",
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"{dim}D static Navier elasticity uses TaylorM2L with "
-                "PDE-compressed basis and cached parity-blocked SVD M2L."
-            ),
-            fallbacks=("orthonormal_pde_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "m2l_mode": "svd",
-                "basis": "auto",
-                "backend": backend,
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 8. Biharmonic and Stokes (2D and 3D).
-    if family in ("biharmonic", "stokes"):
-        if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD:
-            fb: tuple[EngineName, ...] = (
-                ("taylor_m2l", "dmk", "sumpy")
-                if family == "stokes"
-                else ("taylor_m2l", "sumpy")
-            )
-            return _make_choice(
-                "orthonormal_pde_m2l",
-                kernel_family=family,
-                dim=dim,
-                tol=tol_val,
-                kh=0.0,
-                frequency_regime="static",
-                target=norm_target,
-                adaptive=adaptive_flag,
-                rationale=(
-                    f"{dim}D {family} at high accuracy (tol <= 1e-10) uses "
-                    "orthonormal Legendre PDE basis (kappa_2(Q) = 1) inside "
-                    "TaylorM2L."
-                ),
-                fallbacks=fb,
-                config_hints={
-                    "tol": tol_val,
-                    "basis": "legendre",
-                    "m2l_mode": "monomial_exp"
-                    if (family == "biharmonic" and dim == 3)
-                    else "svd",
-                    "backend": backend,
-                    "pde_conforming": "auto",
-                    "precision": "fp64",
-                },
-                allow_experimental=allow_experimental,
-            )
-        mode = "monomial_exp" if (family == "biharmonic" and dim == 3) else "svd"
-        fb_std: tuple[EngineName, ...] = (
-            ("dmk", "orthonormal_pde_m2l", "sumpy")
-            if family == "stokes"
-            else ("orthonormal_pde_m2l", "sumpy")
-        )
-        return _make_choice(
-            "taylor_m2l",
-            kernel_family=family,
-            dim=dim,
-            tol=tol_val,
-            kh=0.0,
-            frequency_regime="static",
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"{dim}D {family} uses TaylorM2L with 4th-order PDE "
-                f"compression and m2l_mode={mode!r}"
-                + (
-                    " (symbolic -d/dlambda lifting)."
-                    if mode == "monomial_exp"
-                    else " (cached parity-blocked SVD)."
-                )
-            ),
-            fallbacks=fb_std,
-            config_hints={
-                "tol": tol_val,
-                "m2l_mode": mode,
-                "basis": "auto",
-                "backend": backend,
-                "pde_conforming": "auto",
-                "precision": prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 9. Non-classical constant-coefficient PDEs -> orthonormal_pde_m2l.
-    if family in ("polyharmonic", "convection_diffusion", "anisotropic_elliptic"):
-        return _make_choice(
-            "orthonormal_pde_m2l",
-            kernel_family=family,
-            dim=dim,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"{dim}D {family} uses automatic reflection-parity-blocked "
-                "orthonormal Legendre PDE nullspace compression (and "
-                "affine-gauge L^2(B^d) recurrence when symmetry applies) "
-                "with kappa_2(Q) = 1."
-            ),
-            fallbacks=("taylor_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "basis": "legendre",
-                "m2l_mode": "svd",
-                "backend": backend,
-                "precision": "fp64"
-                if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                else prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-
-    # 10. Arbitrary / custom symbolic kernels.
-    if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD or regime != "static":
-        return _make_choice(
-            "orthonormal_pde_m2l",
-            kernel_family="custom",
-            dim=dim,
-            tol=tol_val,
-            kh=kh_val,
-            frequency_regime=regime,
-            target=norm_target,
-            adaptive=adaptive_flag,
-            rationale=(
-                f"{dim}D custom symbolic kernel (tol={tol_val:.1e}, "
-                f"regime={regime!r}) uses derivative-free 2-shell collocation "
-                "in the orthonormal Legendre basis with sumpy fallback."
-            ),
-            fallbacks=("taylor_m2l", "sumpy"),
-            config_hints={
-                "tol": tol_val,
-                "basis": "legendre",
-                "m2l_mode": "svd",
-                "backend": backend,
-                "precision": "fp64"
-                if tol_val <= HIGH_ACCURACY_TOL_THRESHOLD
-                else prec,
-            },
-            allow_experimental=allow_experimental,
-        )
-    return _make_choice(
-        "taylor_m2l",
-        kernel_family="custom",
-        dim=dim,
-        tol=tol_val,
-        kh=kh_val,
-        frequency_regime=regime,
-        target=norm_target,
-        adaptive=adaptive_flag,
-        rationale=(
-            f"{dim}D custom symbolic kernel uses TaylorM2L universal "
-            "m2l_mode='svd' to avoid sumpy symbolic codegen while falling "
-            "back to sumpy for distinct-target or pytential workflows."
-        ),
-        fallbacks=("orthonormal_pde_m2l", "sumpy"),
-        config_hints={
-            "tol": tol_val,
-            "m2l_mode": "svd",
-            "basis": "auto",
-            "backend": backend,
-            "precision": prec,
-        },
-        allow_experimental=allow_experimental,
+    engine, why, raw_fb, hints = _resolve_policy(
+        family, dim, tol_val, kh_val, regime, norm_target, table_free
+    )
+    spec = ENGINE_REGISTRY[engine]
+    chain: list[EngineName] = []
+    for n in raw_fb:
+        if n != engine and n not in chain and (
+            allow_experimental or ENGINE_REGISTRY[n].status != "experimental"
+        ):
+            chain.append(n)
+    fb_tuple = tuple(chain)
+    return EngineChoice(
+        engine, spec.module, spec.entry_point, spec.status, family, dim, tol_val,
+        kh_val, regime, norm_target, bool(adaptive), why,
+        fb_tuple[0] if fb_tuple else None, fb_tuple, hints,
     )
 
 
 def list_engines(
-    *,
-    status: EngineStatus | None = None,
-    dim: int | None = None,
-    kernel: Any | None = None,
-    target: str | None = None,
+    *, status: EngineStatus | None = None, dim: int | None = None,
+    kernel: Any | None = None, target: str | None = None,
 ) -> tuple[EngineSpec, ...]:
-    """Filter and return registered :class:`EngineSpec` entries.
-
-    :arg status: Optional maturity filter (``"production"``,
-        ``"experimental"``, or ``"legacy"``).
-    :arg dim: Optional spatial dimension filter (``1``, ``2``, or ``3``).
-    :arg kernel: Optional kernel family name or kernel object filter.
-    :arg target: Optional execution target filter (``"cpu"`` or ``"gpu"``).
-    :returns: Tuple of matching :class:`EngineSpec` records in registry order.
-    """
+    """Filter and return registered :class:`EngineSpec` entries."""
     fam = normalize_kernel_family(kernel) if kernel is not None else None
     norm_target = _normalize_target(target) if target is not None else None
-    result: list[EngineSpec] = []
-    for spec in ENGINE_REGISTRY.values():
-        if status is not None and spec.status != status:
-            continue
-        if dim is not None and dim not in spec.supported_dims:
-            continue
-        if fam is not None and fam not in spec.supported_kernels:
-            continue
-        if norm_target is not None and norm_target not in spec.supported_targets:
-            continue
-        result.append(spec)
-    return tuple(result)
+    return tuple(
+        s for s in ENGINE_REGISTRY.values()
+        if (status is None or s.status == status)
+        and (dim is None or dim in s.supported_dims)
+        and (fam is None or fam in s.supported_kernels)
+        and (norm_target is None or norm_target in s.supported_targets)
+    )
 
 
 def format_engine_table() -> str:
-    """Format :data:`ENGINE_REGISTRY` as a concise Markdown summary table.
-
-    :returns: Markdown table listing each registered far-field engine, its
-        status, dimensions, targets, adaptive support, and default fallback.
-    """
+    """Format :data:`ENGINE_REGISTRY` as a concise Markdown summary table."""
     lines = [
         "| Engine | Status | Dims | Targets | Adaptive | Table-Free | Fallback |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for spec in ENGINE_REGISTRY.values():
-        dims = "/".join(f"{d}D" for d in spec.supported_dims)
-        targets = ", ".join(spec.supported_targets)
-        adaptive = "yes" if spec.supports_adaptive else "no"
-        table_free = "yes" if not spec.requires_list1_table else "no"
-        fb = spec.default_fallback or "none"
+    for s in ENGINE_REGISTRY.values():
+        dims = "/".join(f"{d}D" for d in s.supported_dims)
         lines.append(
-            f"| `{spec.name}` | `{spec.status}` | {dims} | {targets} | "
-            f"{adaptive} | {table_free} | `{fb}` |"
+            f"| `{s.name}` | `{s.status}` | {dims} | "
+            f"{', '.join(s.supported_targets)} | "
+            f"{'yes' if s.supports_adaptive else 'no'} | "
+            f"{'yes' if not s.requires_list1_table else 'no'} | "
+            f"`{s.default_fallback or 'none'}` |"
         )
     return "\n".join(lines)
 
 
 __all__ = [
-    "ENGINE_REGISTRY",
-    "HIGH_ACCURACY_TOL_THRESHOLD",
-    "HIGH_FREQ_KH_MIN",
-    "LOW_FREQ_KH_MAX",
-    "WIDEBAND_KH_SWITCH",
-    "YUKAWA_MODERATE_KH_MIN",
-    "YUKAWA_STRONG_KH_MIN",
-    "EngineChoice",
-    "EngineName",
-    "EngineSpec",
-    "EngineStatus",
-    "ExecutionTarget",
-    "FrequencyRegime",
-    "KernelFamily",
-    "classify_frequency_regime",
-    "format_engine_table",
-    "list_engines",
-    "normalize_kernel_family",
-    "select_far_field_engine",
+    "ENGINE_REGISTRY", "HIGH_ACCURACY_TOL_THRESHOLD", "HIGH_FREQ_KH_MIN",
+    "LOW_FREQ_KH_MAX", "WIDEBAND_KH_SWITCH", "YUKAWA_MODERATE_KH_MIN",
+    "YUKAWA_STRONG_KH_MIN", "EngineChoice", "EngineName", "EngineSpec",
+    "EngineStatus", "ExecutionTarget", "FrequencyRegime", "KernelFamily",
+    "classify_frequency_regime", "format_engine_table", "list_engines",
+    "normalize_kernel_family", "select_far_field_engine",
 ]
