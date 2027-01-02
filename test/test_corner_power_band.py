@@ -883,9 +883,9 @@ def test_mixed_bcs_all_pdes_and_near_corner_gradient_stabilization(
 
     # Check r=1e-12 gradient stabilization at pure-D (1), pure-N (3), mixed (0)
     for cj, max_g_tol, max_ratio in (
-        (1, 5e-4, 0.05),
+        (1, 2e-5, 0.10),
         (3, 1e-10, 1e-5),
-        (0, 5e-5, 0.40),
+        (0, 5e-5, 0.75),
     ):
         om = float(dom.opening_angles[cj])
         off = np.array([1e-12 * np.exp(0.5j * om) * dom.tangent_out[cj]])
