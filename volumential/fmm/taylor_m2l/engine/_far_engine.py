@@ -125,26 +125,21 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         )
         if self._use_so3_basis:
             return build_so3_basis(p, kind=pk.kind, param_b=pk.param_at_extent(b_l))
-        if self.basis_kind == "recurrence":
+        if self.basis_kind in ("recurrence", "legendre"):
+            is_rec = self.basis_kind == "recurrence"
+            bld: Any = build_recurrence_basis if is_rec else build_legendre_basis
             if self._custom_pde_terms_phys is not None:
-                return build_recurrence_basis(
+                return bld(
                     p, pde_terms=self._custom_pde_terms_phys,
                     box_extent=b_l, dim=self.dim,
                 )
-            return build_recurrence_basis(
-                p, pde_kind=pk.kind, param_b=pk.param_at_extent(b_l),
-                box_extent=b_l, dim=self.dim,
+            kw = (
+                {"pde_kind": pk.kind, "param_b": pk.param_at_extent(b_l),
+                 "box_extent": b_l}
+                if is_rec
+                else {"pde_order": pk.pde_order, "sigma_b": pk.sigma_at_extent(b_l)}
             )
-        if self.basis_kind == "legendre":
-            if self._custom_pde_terms_phys is not None:
-                return build_legendre_basis(
-                    p, pde_terms=self._custom_pde_terms_phys,
-                    box_extent=b_l, dim=self.dim,
-                )
-            return build_legendre_basis(
-                p, pde_order=pk.pde_order,
-                sigma_b=pk.sigma_at_extent(b_l), dim=self.dim,
-            )
+            return bld(p, dim=self.dim, **kw)
         return build_taylor_basis(
             p, pde_order=pk.pde_order, sigma_b=pk.sigma_at_extent(b_l), dim=self.dim
         )
@@ -155,7 +150,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Return multipole/source basis for *level* (adjoint if needed)."""
         if self._custom_pde_terms_adj_phys is not None:
             lv = int(level)
-            bld = (
+            bld: Any = (
                 build_recurrence_basis if self.basis_kind == "recurrence"
                 else build_legendre_basis
             )
@@ -168,23 +163,23 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
     def memory_metrics(self) -> dict[str, Any]:
         """Return exact table-bytes-per-box and FLOP-to-byte telemetry."""
         avg_c = {1: 3.0, 2: 27.0, 3: 189.0}[self.dim]
+        common = {
+            "basis": self.basis_kind, "m2m_mode": self.m2m_mode,
+            "order_by_level": list(self._order_by_level),
+        }
         if self.m2l_mode == "monomial_exp" and self._ref_bessel_ops is not None:
             bo, dt_b = self._ref_bessel_ops.ops, int(self.work_dtype.itemsize)
             mca, avg_s = bo.rule.mode_counts_by_axis, bo.rule.avg_mode_count
             sep_b = int(sum(mca) * 18 * dt_b)
             tot_b = round(bo.table_bytes_f64 * (float(dt_b) / 8.0)) + sep_b
-            str_b, flp = float(avg_c * avg_s * 2 * dt_b + sep_b), float(
-                avg_c * avg_s * 12.0
-            )
+            str_b = float(avg_c * avg_s * 2 * dt_b + sep_b)
+            flp = float(avg_c * avg_s * 12.0)
             return {
-                "m2l_mode": "bessel_exp", "m2m_mode": self.m2m_mode,
-                "basis": self.basis_kind,
+                **common, "m2l_mode": "bessel_exp",
                 "use_lz_decoupling": bool(bo.use_lz_decoupling), "dim": int(bo.dim),
-                "order": int(self.order),
-                "order_by_level": list(self._order_by_level),
-                "n_modes": int(self.n_modes), "mode_counts_by_axis": mca,
-                "avg_mode_count": round(avg_s, 2), "table_bytes_total": tot_b,
-                "separable_shift_table_bytes": sep_b,
+                "order": int(self.order), "n_modes": int(self.n_modes),
+                "mode_counts_by_axis": mca, "avg_mode_count": round(avg_s, 2),
+                "table_bytes_total": tot_b, "separable_shift_table_bytes": sep_b,
                 "e2e_flops_per_box": round(flp, 1),
                 "e2e_stream_bytes_per_box": round(str_b, 1),
                 "e2e_flop_per_byte": round(flp / max(str_b, 1.0), 3),
@@ -200,10 +195,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             svd_ops=self._ref_svd_ops.ops if self._ref_svd_ops else None,
             is_complex=self.is_complex, lifting_extra_bytes=lb,
         )
-        res.update(
-            basis=self.basis_kind, m2m_mode=self.m2m_mode,
-            order_by_level=list(self._order_by_level),
-        )
+        res.update(common)
         return res
 
     def _populate_engine_memory_stats(self, memory_stats: dict[str, Any]) -> None:
@@ -235,9 +227,7 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             )
         )
 
-    def local_expansion_zeros(self) -> _LevelExpansionList:
-        """Allocate per-level zeroed Cartesian Taylor local arrays."""
-        return self.multipole_expansion_zeros()
+    local_expansion_zeros = multipole_expansion_zeros
 
     def _stage_level_zeros(self, name: str) -> _LevelExpansionList:
         """Return zeroed level arrays for a native-C stage."""
@@ -264,66 +254,62 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         n = (int(self.tree.ntargets),)
         if self._use_native_c:
             return obj_array_1d([np.zeros(n, dtype=self.dtype)])
-        _, cla = _require_pyopencl()
-        return obj_array_1d(
-            [cla.zeros(self.queue, n, dtype=self.dtype, allocator=self._mem_pool)]
-        )
+        return obj_array_1d([
+            _require_pyopencl()[1].zeros(
+                self.queue, n, dtype=self.dtype, allocator=self._mem_pool
+            )
+        ])
+
+    def _to_host_dt(self, arr: Any) -> np.ndarray:
+        return np.ascontiguousarray(to_host(self.queue, arr), dtype=self.dtype)
 
     def _to_dev_arr(self, arr: Any) -> Any:
-        """Ensure *arr* is a device array on ``self.queue``."""
         if _is_cl_array(arr):
             return arr.with_queue(self.queue)
-        return _require_pyopencl()[1].to_device(
-            self.queue, np.ascontiguousarray(arr, dtype=self.dtype)
-        )
+        return _require_pyopencl()[1].to_device(self.queue, self._to_host_dt(arr))
+
+    def _cached_host_perm(self, cache_attr: str, tree_attr: str) -> np.ndarray:
+        if (idx := getattr(self, cache_attr)) is None:
+            idx = np.ascontiguousarray(
+                to_host(self.queue, getattr(self.tree, tree_attr))
+            )
+            setattr(self, cache_attr, idx)
+        return idx
 
     def reorder_sources(self, source_array: FMMArray) -> FMMArray:
         """Reorder *source_array* from user order to tree source order."""
         if self._use_native_c:
-            if self._user_source_ids_host is None:
-                self._user_source_ids_host = np.ascontiguousarray(
-                    to_host(self.queue, self.tree.user_source_ids)
-                )
-            ah = np.ascontiguousarray(
-                to_host(self.queue, source_array), dtype=self.dtype
-            )
-            return np.ascontiguousarray(ah[self._user_source_ids_host])
+            idx = self._cached_host_perm("_user_source_ids_host", "user_source_ids")
+            return np.ascontiguousarray(self._to_host_dt(source_array)[idx])
         return self._to_dev_arr(source_array)[self.tree.user_source_ids]
 
     def reorder_potentials(self, potentials: FMMArray) -> FMMArray:
         """Reorder *potentials* from tree target order to user target order."""
         is_obj = isinstance(potentials, np.ndarray) and potentials.dtype == object
         if self._use_native_c:
-            if self._sorted_target_ids_host is None:
-                self._sorted_target_ids_host = np.ascontiguousarray(
-                    to_host(self.queue, self.tree.sorted_target_ids)
-                )
-            idx = self._sorted_target_ids_host
-            if is_obj:
-                return obj_array_1d(
-                    [np.ascontiguousarray(to_host(self.queue, p)[idx])
-                     for p in potentials]
-                )
-            return np.ascontiguousarray(to_host(self.queue, potentials)[idx])
-        sids = self.tree.sorted_target_ids.with_queue(self.queue)
-        if is_obj:
-            return obj_array_1d([p.with_queue(self.queue)[sids] for p in potentials])
-        return cast(Any, potentials).with_queue(self.queue)[sids]
+            idx = self._cached_host_perm(
+                "_sorted_target_ids_host", "sorted_target_ids"
+            )
+            fn = lambda p: np.ascontiguousarray(to_host(self.queue, p)[idx])  # noqa: E731
+        else:
+            sids = self.tree.sorted_target_ids.with_queue(self.queue)
+            fn = lambda p: p.with_queue(self.queue)[sids]  # noqa: E731
+        return (
+            obj_array_1d([fn(p) for p in potentials]) if is_obj else fn(potentials)
+        )
 
     def finalize_potentials(self, potentials: FMMArray) -> FMMArray:
         """Cast reordered potentials to ``self.dtype``."""
-        is_obj = isinstance(potentials, np.ndarray) and potentials.dtype == object
-
         def _fin(p: Any) -> Any:
             if self._use_native_c:
-                return np.ascontiguousarray(to_host(self.queue, p), dtype=self.dtype)
+                return self._to_host_dt(p)
             pd = p.with_queue(self.queue)
             return (
                 pd if np.dtype(pd.dtype) == self.dtype
                 else pd.astype(self.dtype, queue=self.queue)
             )
 
-        if is_obj:
+        if isinstance(potentials, np.ndarray) and potentials.dtype == object:
             res = [_fin(p) for p in potentials]
             return obj_array_1d(res) if len(res) > 1 else res[0]
         return _fin(potentials)
@@ -332,17 +318,11 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         self, traversal: Any, src_weights: FMMArray, src_func: FMMArray, queue: Any
     ) -> tuple[Any, FMMArray, FMMArray, Any]:
         """Ensure source arrays reside on ``self.queue`` (or host for Native-C)."""
-        q = self.queue
-
-        def _conv(seq: Any) -> Any:
-            if self._use_native_c:
-                return obj_array_1d(
-                    [np.ascontiguousarray(to_host(q, s), dtype=self.dtype)
-                     for s in seq]
-                )
-            return obj_array_1d([self._to_dev_arr(s) for s in seq])
-
-        return traversal, _conv(src_weights), _conv(src_func), q
+        fn = self._to_host_dt if self._use_native_c else self._to_dev_arr
+        return (
+            traversal, obj_array_1d([fn(s) for s in src_weights]),
+            obj_array_1d([fn(s) for s in src_func]), self.queue,
+        )
 
     def validate_source_fields(
         self, n_fields: int, *, list1_only: bool = False
@@ -387,16 +367,13 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
             ), None
         _, cla = _require_pyopencl()
         h = np.asarray(to_host(self.queue, arr))
-        return (
+        return tuple(
             cla.to_device(
-                self.queue, np.ascontiguousarray(np.real(h), dtype=dt),
+                self.queue, np.ascontiguousarray(part, dtype=dt),
                 allocator=self._mem_pool,
-            ),
-            cla.to_device(
-                self.queue, np.ascontiguousarray(np.imag(h), dtype=dt),
-                allocator=self._mem_pool,
-            ),
-        )
+            )
+            for part in (np.real(h), np.imag(h))
+        )  # type: ignore[return-value]
 
     def _split_real_imag_host(
         self, arr: Any
@@ -414,6 +391,27 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Return the route of List 3 and List 4 and the memory it holds."""
         return self._unequal_lists.report()
 
+    @property
+    def list1_fold_plans(self) -> tuple[Any, ...]:
+        """Return all active List-1 fold plans attached to this engine."""
+        plans: list[Any] = []
+        if (pe := getattr(self, "_pde_conforming_engine", None)) is not None:
+            for st in getattr(pe, "_target_states", ()):
+                if (op := getattr(st, "orbit_plan", None)) is not None and (
+                    lf := getattr(op, "_list1_fold", None)
+                ) is not None:
+                    plans.append(lf)
+        for k, v in getattr(self, "_list1_canon_executors", {}).items():
+            if isinstance(k, tuple) and k and k[0] == "list1_graded_fold":
+                plans.append(v)
+        return tuple(plans)
+
+    @property
+    def list1_fold_plan(self) -> Any:
+        """Return the active List-1 fold plan (or ``None`` if inactive)."""
+        plans = self.list1_fold_plans
+        return plans[0] if plans else None
+
     def _unequal_level_modes(self, kind: int, level: int) -> LevelModes:
         """Describe the expansions of *level* to :class:`UnequalLists`."""
         pk, b_l = self.parsed_kernel, self._root_extent * (0.5**level)
@@ -423,20 +421,14 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         if kind == 3:
             sh = sh and self._custom_pde_terms_adj_phys is None
             bas = self.source_basis_for_level(lb if sh else level)
-
-            def _modes(pts: np.ndarray) -> np.ndarray:
-                return self._eval_taylor_m2p_kernel_mat(bas, pts, ext)
-
+            modes = lambda pts: self._eval_taylor_m2p_kernel_mat(bas, pts, ext)  # noqa: E731
         else:
             bas = self.basis_for_level(lb)
-
-            def _modes(pts: np.ndarray) -> np.ndarray:
-                return self._eval_taylor_p2l_kernel_mat(bas, pts, ext).T
-
+            modes = lambda pts: self._eval_taylor_p2l_kernel_mat(bas, pts, ext).T  # noqa: E731
         return LevelModes(
             key=0 if sh else level,
             scale=float(pk.extent_scale(b_l)) if pk.is_homogeneous else 1.0,
-            n_modes=int(bas.n_modes), modes=_modes,
+            n_modes=int(bas.n_modes), modes=modes,
         )
 
     def _unequal_node_index(self, kind: int, boxes: np.ndarray) -> np.ndarray:
@@ -447,24 +439,22 @@ class TaylorM2LFarFieldEngine(_FPNDWranglerBase):
         """Return the sizes of the stored route for :class:`UnequalListsReport`."""
         l3 = list(self._list3_plan_cache.values())
         l4 = [p for p in self._list4_plan_cache.values() if p is not None]
-        plans = [*l3, *(lp for p in l4 for _, lp in p.level_plans)]
         mats: dict[int, int] = {}
-        idx = 0
-        for p in plans:
-            host = getattr(p, "_native_c_host", None)
-            arrays = [p.case_mats_t_re_dev, p.case_mats_t_im_dev]
-            index = [p.dst_idx_dev, p.box_gidx_dev]
-            rows = [p.pair_sbox_rows, p.pair_case_rows, p.pair_scale_rows]
-            if host is not None:
-                arrays += [host.case_mats_t_re, host.case_mats_t_im]
-                index += [host.dst_idx, host.box_gidx]
-                rows += [
-                    host.pair_sbox_rows, host.pair_case_rows, host.pair_scale_rows
-                ]
-            mats.update({id(a): int(a.nbytes) for a in arrays if a is not None})
-            idx += sum(int(a.nbytes) for a in index if a is not None)
+        idx = sum(int(p.src_gidx_dev.nbytes) for p in l4)
+        for pl in (*l3, *(lp for p4 in l4 for _, lp in p4.level_plans)):
+            h = getattr(pl, "_native_c_host", None)
+            arrs = [pl.case_mats_t_re_dev, pl.case_mats_t_im_dev] + (
+                [h.case_mats_t_re, h.case_mats_t_im] if h else []
+            )
+            idxs = [pl.dst_idx_dev, pl.box_gidx_dev] + (
+                [h.dst_idx, h.box_gidx] if h else []
+            )
+            rows = [pl.pair_sbox_rows, pl.pair_case_rows, pl.pair_scale_rows] + (
+                [h.pair_sbox_rows, h.pair_case_rows, h.pair_scale_rows] if h else []
+            )
+            mats.update({id(a): int(a.nbytes) for a in arrs if a is not None})
+            idx += sum(int(a.nbytes) for a in idxs if a is not None)
             idx += sum(int(r.values.nbytes) for r in rows)
-        idx += sum(int(p.src_gidx_dev.nbytes) for p in l4)
         return {
             "n_pairs": (
                 sum(int(p.n_pairs) for p in l3),

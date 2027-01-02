@@ -5,9 +5,27 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from loopty import Arr, Const, Distinct, Fin, kernel, let
 
 from volumential.fmm.taylor_m2l._batch_native_c import _kernels_far as _f
+
+
+def _emit_parity_mv(
+    x: Any, mat_vals: Any, col_idx: Any, src_idx: Any, dst_idx: Any, out: Any,
+    *, accumulate: bool, box_scale: Any = None,
+) -> None:
+    """Emit parity-sparse CSR matvec with optional per-box scaling."""
+    for b in src_idx.dom:
+        sb, db = src_idx[b], dst_idx[b]
+        sc = let(box_scale[b]) if box_scale is not None else None
+        for r in mat_vals.dom:
+            if not accumulate:
+                out[db, r] = 0.0
+            for p in mat_vals.dom[r]:
+                w = (sc * mat_vals[r, p]) if sc is not None else mat_vals[r, p]
+                out[db, r] += w * x[sb, col_idx[r, p]]
 
 
 @kernel
@@ -18,17 +36,12 @@ def _taylor_parity_matvec_single(
     src_idx: Arr[Fin[_f._nb_boxes], Fin[_f._nb_src]],
     dst_idx: Arr[Fin[_f._nb_boxes], Distinct[Fin[_f._nb_out]]],
     out: Arr[Fin[_f._nb_out], Fin[_f._nb_out_d], _f._T_out_b],
-    *,
-    accumulate: Const[bool] = False,
+    *, accumulate: Const[bool] = False,
 ):
     """Single-RHS parity-sparse matvec lifted via ``Schedule.batch``."""
-    for b in src_idx.dom:
-        sb, db = src_idx[b], dst_idx[b]
-        for r in mat_vals.dom:
-            if not accumulate:
-                out[db, r] = 0.0
-            for p in mat_vals.dom[r]:
-                out[db, r] += mat_vals[r, p] * x[sb, col_idx[r, p]]
+    _emit_parity_mv(
+        x, mat_vals, col_idx, src_idx, dst_idx, out, accumulate=accumulate
+    )
 
 
 @kernel
@@ -40,17 +53,13 @@ def _taylor_parity_matvec_bscale_single(
     dst_idx: Arr[Fin[_f._nb_boxes], Distinct[Fin[_f._nb_out]]],
     box_scale: Arr[Fin[_f._nb_boxes], _f._T_mat_b],
     out: Arr[Fin[_f._nb_out], Fin[_f._nb_out_d], _f._T_out_b],
-    *,
-    accumulate: Const[bool] = False,
+    *, accumulate: Const[bool] = False,
 ):
     """Single-RHS box-scaled parity-sparse matvec lifted via ``Schedule.batch``."""
-    for b in src_idx.dom:
-        sb, db, sc = src_idx[b], dst_idx[b], let(box_scale[b])
-        for r in mat_vals.dom:
-            if not accumulate:
-                out[db, r] = 0.0
-            for p in mat_vals.dom[r]:
-                out[db, r] += (sc * mat_vals[r, p]) * x[sb, col_idx[r, p]]
+    _emit_parity_mv(
+        x, mat_vals, col_idx, src_idx, dst_idx, out,
+        accumulate=accumulate, box_scale=box_scale,
+    )
 
 
 @kernel
@@ -59,9 +68,7 @@ def _taylor_octant_butterfly_single(
     node_oct_idx: Arr[Fin[_f._nb_q], Fin[_f._nb_oct]],
     node_par_signs: Arr[Fin[_f._nb_q], Fin[_f._nb_par], _f._T_mat_b],
     tgt_gidx: Arr[Fin[_f._nb_boxes], Fin[_f._nb_q], Distinct[Fin[_f._nb_pts]]],
-    pot: Arr[Fin[_f._nb_pts], _f._T_out_b],
-    *,
-    accumulate: Const[bool] = False,
+    pot: Arr[Fin[_f._nb_pts], _f._T_out_b], *, accumulate: Const[bool] = False,
 ):
     """Single-RHS octant butterfly decode & scatter lifted via ``Schedule.batch``."""
     for b in y_oct.dom:
@@ -155,8 +162,7 @@ def _taylor_stream_step_single(
     tbox_idx: Arr[Fin[_f._nb_pairs], Distinct[Fin[_f._nb_tgt]]],
     scale: Arr[Fin[_f._nb_pairs], _f._T_mat_b],
     u_h: Arr[Fin[_f._nb_tgt], Fin[_f._nb_out_d], _f._T_out_b],
-    *,
-    accumulate: Const[bool] = True,
+    *, accumulate: Const[bool] = True,
 ):
     """Single-RHS streamed List-1 GEMM lifted via ``Schedule.batch`` + ``split``."""
     for p in tbox_idx.dom:

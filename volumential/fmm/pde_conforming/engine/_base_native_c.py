@@ -9,6 +9,10 @@ import numpy as np
 
 from volumential._runtime.device import to_host
 from volumential._runtime.native_c_backend import SolverCalls
+from volumential.fmm.pde_conforming.engine._base_eval import (
+    _build_decode_slices,
+    _build_up_slices,
+)
 from volumential.fmm.pde_conforming.engine._helpers import (
     _check_fp16_leaf_range,
     _is_cl_array,
@@ -17,26 +21,25 @@ from volumential.fmm.pde_conforming.engine._helpers import (
 from volumential.fmm.pde_conforming.kernels import _compact_index_array
 
 
+_C = np.ascontiguousarray
+
+
 def _nc_calls_impl(self: Any) -> SolverCalls:
-    """Arrays and calls that stay from one solve of the wrangler to the next."""
     calls = getattr(self.wrangler, "_solver_calls", None)
     return self._nc_own_calls if calls is None else calls
 
 
 def _m_arr(q: Any, arr: Any, dt: Any) -> np.ndarray | None:
-    """Mirror an optional device/host array to contiguous host *dt*."""
-    return None if arr is None else np.ascontiguousarray(to_host(q, arr), dtype=dt)
+    return None if arr is None else _C(to_host(q, arr), dtype=dt)
 
 
 def _m_dict(q: Any, mp: Any, dt: Any) -> dict[int, np.ndarray] | None:
-    """Mirror an optional ``{id: arr}`` mapping to contiguous host *dt*."""
     return None if mp is None else {
-        int(k): np.ascontiguousarray(to_host(q, v), dtype=dt) for k, v in mp.items()
+        int(k): _C(to_host(q, v), dtype=dt) for k, v in mp.items()
     }
 
 
 def _m_cases(q: Any, h_obj: Any, d_obj: Any, dt: Any) -> Any:
-    """Mirror dense case table array or dict preferring existing host storage."""
     src = h_obj if h_obj is not None else d_obj
     if isinstance(src, dict):
         return _m_dict(q, src, dt)
@@ -46,31 +49,19 @@ def _m_cases(q: Any, h_obj: Any, d_obj: Any, dt: Any) -> Any:
 
 
 def _ensure_native_c_host_state_impl(self: Any) -> None:
-    """Lazily mirror static device tables to host once for ``backend='loopty-c'``."""
     if self._nc_host_ready:
         return
     q, dt = self.wrangler.queue, self.dtype
     self._nc_scratch = self._nc_calls.new_pool()
-    self._nc_c1d_host = tuple(
-        np.ascontiguousarray(to_host(q, m), dtype=dt) for m in self._c1d_dev
-    )
+    self._nc_c1d_host = tuple(_C(to_host(q, m), dt) for m in self._c1d_dev)
     self._nc_c1d_weighted_host = tuple(
-        np.ascontiguousarray(to_host(q, m), dtype=dt)
-        for m in self._c1d_weighted_dev
+        _C(to_host(q, m), dt) for m in self._c1d_weighted_dev
     )
     self._nc_mode_flat_idx_host = _m_arr(q, self._mode_flat_idx_dev, np.int32)
-    self._nc_act_inv_vol_dt_host = np.ascontiguousarray(
-        self._act_inv_vol_host, dtype=dt
-    )
-    self._nc_inv_w_unit_f64_host = np.ascontiguousarray(
-        1.0 / self._w_c_unit_host, dtype=np.float64
-    )
-    self._nc_oct_idx_host = np.ascontiguousarray(
-        self._oct_meta.node_oct_idx_host, dtype=np.int32
-    )
-    self._nc_par_signs_host = np.ascontiguousarray(
-        self._oct_meta.node_par_signs_host, dtype=dt
-    )
+    self._nc_act_inv_vol_dt_host = _C(self._act_inv_vol_host, dt)
+    self._nc_inv_w_unit_f64_host = _C(1.0 / self._w_c_unit_host, np.float64)
+    self._nc_oct_idx_host = _C(self._oct_meta.node_oct_idx_host, np.int32)
+    self._nc_par_signs_host = _C(self._oct_meta.node_par_signs_host, dt)
     self._nc_tbox_active_host = _m_arr(q, self._tbox_active_dev, np.int32)
     self._nc_tgt_pos_by_lev_host = _m_dict(q, self._tgt_pos_by_lev_dev, np.int32)
     self._nc_tgt_act_by_lev_host = _m_dict(q, self._tgt_act_by_lev_dev, np.int32)
@@ -81,8 +72,7 @@ def _ensure_native_c_host_state_impl(self: Any) -> None:
     self._nc_target_host = {}
     for i, st in enumerate(self._target_states):
         svd_src = (
-            None if st.svd_factors is None
-            else (
+            None if st.svd_factors is None else (
                 st.svd_factors.factors_host
                 if st.svd_factors.factors_host is not None
                 else st.svd_factors.factors_dev
@@ -102,15 +92,10 @@ def _ensure_native_c_host_state_impl(self: Any) -> None:
             "T_cases_T": _m_cases(q, st.T_cases_T_host, st.T_cases_T_dev, dt),
             "fp16_bits": _m_dict(q, st.T_cases_fp16_bits, np.uint16),
             "fp16_scales": _m_dict(q, st.T_cases_fp16_scales, np.float32),
-            "svd_factors_host": (
-                None if svd_src is None else {
-                    int(c): (
-                        np.ascontiguousarray(to_host(q, u), dtype=dt),
-                        np.ascontiguousarray(to_host(q, v), dtype=dt),
-                    )
-                    for c, (u, v) in svd_src.items()
-                }
-            ),
+            "svd_factors_host": None if svd_src is None else {
+                int(c): (_C(to_host(q, u), dt), _C(to_host(q, v), dt))
+                for c, (u, v) in svd_src.items()
+            },
         }
     self._nc_host_ready = True
 
@@ -118,7 +103,6 @@ def _ensure_native_c_host_state_impl(self: Any) -> None:
 def _encode_src_modes_native_c_impl(
     self: Any, values_tree_host: np.ndarray, *, is_weighted: bool
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Host Native-C separable Chebyshev source encode with zero OpenCL calls."""
     from volumential._runtime.native_c_backend import (
         gather_leaf_particles_native_c,
         per_box_rescale_native_c,
@@ -135,22 +119,19 @@ def _encode_src_modes_native_c_impl(
     n_act, empty, hold = (
         self.plan.n_active_boxes, self._nc_calls.empty, self._nc_calls.hold
     )
-    vals = np.ascontiguousarray(values_tree_host)
-    gidx = self._box_gidx_c_host
+    vals, gidx = _C(values_tree_host), self._box_gidx_c_host
     f_flat = gather_leaf_particles_native_c(
         vals.reshape(1, int(vals.size)), gidx,
         out=empty("leaf f", (len(gidx), 1, gidx.shape[1]), vals.dtype),
     )
 
     def _ftz(tag: str, arr: np.ndarray) -> np.ndarray:
-        """Flush FP32 subnormals into a cached scratch buffer."""
         return flush_fp32_subnormals_native_c(
             arr, out=empty(f"{tag} ftz", arr.shape, np.float32),
             thresh_buf=empty(f"{tag} ftz thresh", (1,), np.float32),
         )
 
     def _rounded(name: str, x: np.ndarray) -> np.ndarray:
-        """Flush FP32 subnormals and round-trip *x* through per-box FP16."""
         xf = _ftz(f"leaf {name} f32", hold(f"leaf {name} f32", x, np.float32))
         bits, sc = per_box_rescale_native_c(xf, temporary=True)
         return per_box_unscale_native_c(
@@ -211,55 +192,31 @@ def _decode_u_H_to_pot_native_c_impl(
     self: Any, u_H_host: np.ndarray, pot_host: np.ndarray, *,
     accumulate: bool, extra_tail_by_lev: dict[int, Any] | None,
 ) -> None:
-    """Decode ``u_H_host`` (plus optional tail) into ``pot_host`` in Native-C."""
     from volumential.fmm.pde_conforming._native_c import (
         run_octant_butterfly_scatter_native_c,
         run_parity_matvec_native_c,
     )
 
     self._ensure_native_c_host_state()
-    om, plan, q = self._oct_meta, self.plan, self.wrangler.queue
+    om, q = self._oct_meta, self.wrangler.queue
     n_oct = om.n_par * om.n_oct
-    if self.is_homogeneous:
-        assert self._V_H_oct_unit_dev is not None
-        br = self._get_box_range_host(plan.n_tboxes)
-        tails = (
-            [(ti, tp, self._get_box_range_host(int(p.size)), p)
-             for ti, tp, p, _ in extra_tail_by_lev.values()]
-            if extra_tail_by_lev else []
-        )
-        slices = [
-            ("y_oct_h", plan.n_tboxes, self._V_H_oct_unit_dev,
-             br, br, self._tgt_gidx_c_host, tails)
-        ]
-    else:
-        slices = []
-        for lv in self._active_tgt_levels:
-            has_t = bool(extra_tail_by_lev and lv in extra_tail_by_lev)
-            if has_t:
-                assert extra_tail_by_lev is not None
-                ti, tp, pos, gidx = extra_tail_by_lev[lv]
-            else:
-                ti = tp = None
-                pos = self._nc_tgt_pos_by_lev_host[lv]
-                gidx = self._nc_tgt_gidx_by_lev_host[lv]
-            n_lv = int(pos.size)
-            br_lv = self._get_box_range_host(n_lv)
-            assert gidx is not None
-            slices.append((
-                f"y_oct_lv_{lv}", n_lv, self._V_H_oct_by_lev_dev[lv], pos, br_lv,
-                gidx, [(ti, tp, br_lv, br_lv)] if has_t else [],
-            ))
-    for s_name, n_b, pmat, s_idx, d_idx, gidx, tails in slices:
+    for s_name, n_b, pmat, s_idx, gidx, tails in _build_decode_slices(
+        self, extra_tail_by_lev, host=True
+    ):
+        br = self._get_box_range_host(n_b)
         y_oct = self._nc_scratch.get(s_name, (n_b, n_oct), self.dtype)
         run_parity_matvec_native_c(
-            u_H_host, pmat, y_oct, src_idx=s_idx, dst_idx=d_idx,
+            u_H_host, pmat, y_oct,
+            src_idx=br if s_idx is None else s_idx, dst_idx=br,
             accumulate=False, queue=q,
         )
-        for ti, tp, ts, td in tails:
+        for ti, tp, p_dst, _ in tails:
+            ts = br if p_dst is None else self._get_box_range_host(int(p_dst.size))
             run_parity_matvec_native_c(
-                ti, tp, y_oct, src_idx=ts, dst_idx=td, accumulate=True, queue=q
+                ti, tp, y_oct, src_idx=ts, dst_idx=br if p_dst is None else p_dst,
+                accumulate=True, queue=q,
             )
+        assert gidx is not None
         run_octant_butterfly_scatter_native_c(
             y_oct, self._nc_oct_idx_host, self._nc_par_signs_host,
             gidx, pot_host, accumulate=accumulate,
@@ -270,7 +227,6 @@ def _eval_direct_target_native_c_impl(
     self: Any, st_idx: int, src_raw_host: np.ndarray, src_act_host: np.ndarray,
     pot_host: np.ndarray, *, defer_decode: bool,
 ) -> np.ndarray | None:
-    """Evaluate online ``u_p`` + List 1 on host NumPy arrays in Native-C."""
     from volumential.fmm.pde_conforming._native_c import (
         run_box_disp_mass_native_c,
         run_compressed_list1_csr_native_c,
@@ -287,21 +243,9 @@ def _eval_direct_target_native_c_impl(
     st, st_h = self._target_states[st_idx], self._nc_target_host[st_idx]
     om, plan, q = self._oct_meta, st.plan, self.wrangler.queue
     n_oct = om.n_par * om.n_oct
-    up_iters = (
-        [(
-            "y_oct_up", plan.n_tboxes, st.S_up_oct_unit,
-            self._nc_tbox_active_host, st_h["tbox_up_scale"], self._tgt_gidx_c_host,
-        )]
-        if self.is_homogeneous else [
-            (
-                f"y_oct_up_{lv}", int(self._nc_tgt_act_by_lev_host[lv].size),
-                st.S_up_oct_by_lev[lv], self._nc_tgt_act_by_lev_host[lv],
-                None, self._nc_tgt_gidx_by_lev_host[lv],
-            )
-            for lv in self._active_tgt_levels
-        ]
-    )
-    for s_name, n_b, pmat, s_idx, bsc, gidx in up_iters:
+    for s_name, n_b, pmat, s_idx, bsc, gidx, _ in _build_up_slices(
+        self, st, host=True, tbox_up_scale=st_h["tbox_up_scale"]
+    ):
         y_up = self._nc_scratch.get(s_name, (n_b, n_oct), self.dtype)
         run_parity_matvec_native_c(
             src_raw_host, pmat, y_up, src_idx=s_idx,
@@ -315,13 +259,10 @@ def _eval_direct_target_native_c_impl(
 
     dm: np.ndarray | None = None
     if st_h["disp_w_src"] is not None:
-        dm_arr = self._nc_scratch.get(
-            "box_disp_mass", (plan.n_active_boxes,), self.dtype
-        )
+        dm = self._nc_scratch.get("box_disp_mass", (plan.n_active_boxes,), self.dtype)
         run_box_disp_mass_native_c(
-            src_act_host, st_h["disp_w_src"], st_h["disp_source_factor"], dm_arr
+            src_act_host, st_h["disp_w_src"], st_h["disp_source_factor"], dm
         )
-        dm = dm_arr
     dkw = {
         "box_disp_mass": dm, "csr_starts": st_h["csr_starts"],
         "pair_sbox": st_h["pair_sbox"], "n_pairs": plan.n_pairs,
@@ -331,11 +272,10 @@ def _eval_direct_target_native_c_impl(
             f"u_H_full_{st_idx}",
             (plan.n_tboxes + st.orbit_plan.pad_rows, self.n_tgt_H), self.dtype,
         )
-        run_l1 = (
+        (
             run_folded_orbit_list1_native_c
             if self.uses_folded_list1 else run_orbit_resident_list1_native_c
-        )
-        run_l1(src_act_host, st.orbit_tables, st.orbit_plan, u_f, queue=q, **dkw)
+        )(src_act_host, st.orbit_tables, st.orbit_plan, u_f, queue=q, **dkw)
         u_H = u_f[: plan.n_tboxes]
     elif st.stream_plan is not None:
         u_f = self._nc_scratch.get(
@@ -351,25 +291,23 @@ def _eval_direct_target_native_c_impl(
         u_H = u_f[: plan.n_tboxes]
     elif (
         isinstance(st_h["T_cases_T"], np.ndarray)
-        and st_h["csr_starts"] is not None
-        and st_h["pair_sbox"] is not None
-        and st_h["pair_cid"] is not None
-        and st_h["pair_scale"] is not None
+        and st_h["csr_starts"] is not None and st_h["pair_sbox"] is not None
+        and st_h["pair_cid"] is not None and st_h["pair_scale"] is not None
     ):
         u_H = self._nc_scratch.get(
             f"u_H_csr_{st_idx}", (plan.n_tboxes, self.n_tgt_H), self.dtype
         )
         run_compressed_list1_csr_native_c(
-            src_act_host, st_h["T_cases_T"], st_h["csr_starts"],
-            st_h["pair_sbox"], st_h["pair_cid"], st_h["pair_scale"], u_H,
+            src_act_host, st_h["T_cases_T"], st_h["csr_starts"], st_h["pair_sbox"],
+            st_h["pair_cid"], st_h["pair_scale"], u_H,
             n_pairs=plan.n_pairs, box_disp_mass=dm,
         )
     else:
         cl, cla = _require_pyopencl()
-        pot_d = cla.to_device(q, np.ascontiguousarray(pot_host))
+        pot_d = cla.to_device(q, _C(pot_host))
         u_hd, evt = self._eval_direct_target(
-            st, cla.to_device(q, np.ascontiguousarray(src_raw_host)),
-            cla.to_device(q, np.ascontiguousarray(src_act_host)), pot_d,
+            st, cla.to_device(q, _C(src_raw_host)),
+            cla.to_device(q, _C(src_act_host)), pot_d,
             defer_decode=defer_decode, evt=cl.enqueue_marker(q),
         )
         evt.wait()

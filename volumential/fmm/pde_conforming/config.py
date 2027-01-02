@@ -63,7 +63,6 @@ def _check_num(
     allow_auto: bool = False, lo: float = 0.0, lo_inc: bool = False,
     hi: float | None = None, hi_inc: bool = False,
 ) -> None:
-    """Validate bounded int/float *val* with optional ``None`` or ``'auto'``."""
     if (allow_none and val is None) or (allow_auto and val == "auto"):
         return
     if allow_auto and isinstance(val, str):
@@ -115,11 +114,9 @@ class PDEConformingConfig:
     @property
     def effective_backend(self) -> _ncb.CPUBackend:
         """Resolved CPU execution backend (``'opencl'`` or ``'loopty-c'``)."""
-        is_c = self.backend == "loopty-c" or self.use_native_c
-        return "loopty-c" if is_c else "opencl"
+        return "loopty-c" if (self.backend == "loopty-c" or self.use_native_c) else "opencl"
 
     def __post_init__(self) -> None:
-        """Validate configuration fields."""
         for name, valid in _CHOICES:
             val = getattr(self, name)
             if not isinstance(val, str) or val not in valid:
@@ -139,9 +136,7 @@ class PDEConformingConfig:
         ort = self.orbit_resident_tables
         if not isinstance(ort, bool) and ort != "auto":
             raise ValueError(f"orbit_resident_tables invalid: {ort!r}")
-        raw_b = None if (self.use_native_c and self.backend == "opencl") else (
-            self.backend
-        )
+        raw_b = None if (self.use_native_c and self.backend == "opencl") else self.backend
         res_b = _ncb.normalize_cpu_backend(raw_b, use_native_c=self.use_native_c)
         object.__setattr__(self, "backend", res_b)
         if res_b == "loopty-c" and not _ncb.native_c_available():
@@ -179,7 +174,6 @@ def normalize_pde_conforming_config(
 
 
 def _xor_bits(axes: Sequence[int]) -> int:
-    """XOR bitmask ``1 << ax`` across *axes*."""
     mask = 0
     for ax in axes:
         mask ^= 1 << ax
@@ -208,42 +202,34 @@ class _ParsedPDEKernel:
 
     @property
     def param_name(self) -> str | None:
-        """Primary scalar PDE parameter name, if any."""
         return self.param_names[0] if self.param_names else None
 
     @property
     def tgt_deriv_order(self) -> int:
-        """Number of target axis derivatives applied to the base kernel."""
         return len(self.tgt_axes)
 
     @property
     def src_deriv_order(self) -> int:
-        """Number of source axis derivatives applied to the base kernel."""
         return len(self.src_axes)
 
     @property
     def total_deriv_order(self) -> int:
-        """Total number of target plus source axis derivatives."""
         return len(self.tgt_axes) + len(self.src_axes)
 
     @property
     def base_parity_flip(self) -> int:
-        """Axis parity flip bitmask induced by tensor kernel components."""
         return _xor_bits(self.tensor_comps)
 
     @property
     def tgt_parity_flip(self) -> int:
-        """Axis parity flip bitmask induced by target axis derivatives."""
         return _xor_bits(self.tgt_axes)
 
     @property
     def total_parity_flip(self) -> int:
-        """Axis parity flip bitmask induced by all axis derivatives."""
         return _xor_bits(self.tgt_axes) ^ _xor_bits(self.src_axes)
 
     @property
     def up_parity_flip(self) -> int:
-        """Combined parity flip bitmask for local particular solution columns."""
         return self.base_parity_flip ^ self.total_parity_flip
 
 
@@ -251,7 +237,6 @@ def _get_param(
     kkw: Mapping[str, Any], name: str, *, real_only: bool = False,
     forbidden: float | None = None,
 ) -> float | complex | None:
-    """Fetch validated scalar parameter *name* from *kkw*."""
     if name not in kkw:
         return None
     raw = kkw[name]
@@ -276,18 +261,16 @@ def _get_param(
 
 
 def _sk_cls(sk: Any, name: str) -> Any:
-    """Resolve Sumpy kernel class *name*, preferring non-deprecated alias."""
-    if name.endswith("Kernel"):
-        comp = getattr(sk, f"{name[:-6]}ComponentKernel", None)
-        if comp is not None:
-            return comp
+    if name.endswith("Kernel") and (
+        comp := getattr(sk, f"{name[:-6]}ComponentKernel", None)
+    ) is not None:
+        return comp
     return getattr(sk, name, None)
 
 
 def _parse_pde_kernel(
     knl: Any, kernel_extra_kwargs: dict[str, Any]
 ) -> _ParsedPDEKernel | None:
-    """Parse *knl* as an axis-derivative wrapper around a supported Sumpy kernel."""
     import sumpy.kernel as sk
 
     tgt_axes, src_axes, cur = [], [], knl
@@ -301,8 +284,7 @@ def _parse_pde_kernel(
         c: spec for nm, spec in _PDE_SPECS.items()
         if (c := _sk_cls(sk, nm)) is not None
     }
-    spec = cls_map.get(type(cur)) if dim in (2, 3) else None
-    if spec is None:
+    if (spec := cls_map.get(type(cur)) if dim in (2, 3) else None) is None:
         return None
     kind, order, power, pspecs, cattrs = spec
     tcomps = tuple(int(getattr(cur, a)) for a in cattrs)
@@ -311,10 +293,9 @@ def _parse_pde_kernel(
     pnames, pvals = [], []
     for attr, real_o, forb in pspecs:
         pn = str(getattr(cur, attr))
-        pv = _get_param(
+        if (pv := _get_param(
             kernel_extra_kwargs, pn, real_only=bool(real_o), forbidden=forb
-        )
-        if pv is None:
+        )) is None:
             return None
         pnames.append(pn)
         pvals.append(pv)
@@ -377,11 +358,13 @@ def select_fmm_order(
                     and (kv := _get_param(kkw, pk.param_name)) is not None
                     and (k_osc := abs(complex(kv).real)) > 0.0
                 ):
-                    h_b = 0.25 if box_extent is None else float(box_extent)
-                    kap = 0.5 * math.sqrt(dim_i) * k_osc * h_b
+                    kap = 0.5 * math.sqrt(dim_i) * k_osc * (
+                        0.25 if box_extent is None else float(box_extent)
+                    )
                     l10 = max(1.0, -math.log10(tol_f))
-                    term = 1.05 * kap + 0.8 * math.sqrt(l10) * (kap ** (1 / 3))
-                    h_ex = max(h_ex, math.ceil(term))
+                    h_ex = max(
+                        h_ex, math.ceil(1.05 * kap + 0.8 * math.sqrt(l10) * kap ** (1 / 3))
+                    )
             else:
                 cur, dc = knl, 0
                 while hasattr(cur, "inner_kernel"):

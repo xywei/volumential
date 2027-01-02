@@ -36,19 +36,19 @@ from loopty import (
 from volumential._runtime import native_c_backend as _ncb
 from volumential._runtime.device import to_host
 from volumential.fmm.pde_conforming import kernels as _pk
+from volumential.fmm.pde_conforming.kernels._plans import (
+    _split_conflict_free_waves,
+)
 
 
 def _to_host(queue: Any, arr: Any, dtype: Any = None) -> np.ndarray:
-    """Copy *arr* to a C-contiguous host ``ndarray``."""
     h = to_host(queue, arr)
     return (
-        np.ascontiguousarray(h) if dtype is None
-        else np.ascontiguousarray(h, dtype)
+        np.ascontiguousarray(h) if dtype is None else np.ascontiguousarray(h, dtype)
     )
 
 
 def _cached_host_mirror(obj: Any, builder: Callable[[], Any]) -> Any:
-    """Return cached ``_native_c_host`` mirror on *obj*, creating it if absent."""
     if (cached := getattr(obj, "_native_c_host", None)) is not None:
         return cached
     host = builder()
@@ -58,10 +58,7 @@ def _cached_host_mirror(obj: Any, builder: Callable[[], Any]) -> Any:
 
 
 def _is_read_only_arg(val: Any) -> bool:
-    """Return ``True`` when host array or ``Rows`` buffer is read-only."""
-
     def _ro(arr: np.ndarray) -> bool:
-        """Walk NumPy view bases checking read-only write flag."""
         cur: Any = arr
         while isinstance(cur, np.ndarray):
             if not bool(cur.flags["W"]):
@@ -69,9 +66,9 @@ def _is_read_only_arg(val: Any) -> bool:
             cur = cur.base
         return False
 
-    if isinstance(val, np.ndarray):
-        return _ro(val)
-    return isinstance(val, Rows) and _ro(val.values) and _ro(val.offsets)
+    return _ro(val) if isinstance(val, np.ndarray) else (
+        isinstance(val, Rows) and _ro(val.values) and _ro(val.offsets)
+    )
 
 
 class _StageKernelHandle(_ncb.NativeCKernel):
@@ -80,7 +77,6 @@ class _StageKernelHandle(_ncb.NativeCKernel):
     __slots__ = ("_checked_inputs", "_once_cache", "_written")
 
     def __init__(self, inner: Any) -> None:
-        """Wrap compiled :class:`StageBundle` handle *inner*."""
         self._inner: Any = inner
         self._int_narrow_checks = ()
         self._once_cache: dict[tuple[str, ...], Any] = {}
@@ -131,30 +127,26 @@ class _StageKernelHandle(_ncb.NativeCKernel):
         return _StageKernelHandle(self._inner.auto_checking_once())
 
     def __getattr__(self, attr: str) -> Any:
-        """Forward metadata attributes (``so_path``, ``compile_flags``, etc.)."""
         return getattr(self._inner, attr)
 
     def __repr__(self) -> str:
-        """Return debug representation of the wrapped stage handle."""
         return repr(self._inner)
 
 
 def _compile_stage_bundle(
     name: str, stages: Mapping[str, Schedule]
 ) -> dict[str, _StageKernelHandle]:
-    """Compile *stages* in one ``cc`` invocation via :class:`loopty.StageBundle`."""
     if (caps := _ncb.probe_c_compiler()) is None:
         raise _ncb.NativeCUnavailableError(_ncb._NO_CC_MSG)
     with _ncb._with_volumential_cache_dir():
         compiled = StageBundle(
-            stages, name=name, openmp=True, opt_level=3,
-            native=True, explicit_cc=caps.compiler, cache=True,
+            stages, name=name, openmp=True, opt_level=3, native=True,
+            explicit_cc=caps.compiler, cache=True,
         ).compile()
     return {k: _StageKernelHandle(compiled[k]) for k in compiled.names}
 
 
 def _with_ftz_if_f32(sched: Schedule, dt: np.dtype[Any]) -> Schedule:
-    """Enable scoped FTZ/DAZ on single-precision FP32 schedules."""
     return sched.with_ftz("on") if dt == np.dtype(np.float32) else sched
 
 
@@ -186,9 +178,7 @@ def pde_orbit_gemm_scatter_c(
     x_packed: Arr[Fin[_n_g_c], Fin[tile_b], Fin[_n_src_c], _T_val_c],  # noqa: F821
     t_orb: Arr[Fin[_n_src_c], Fin[_n_tgt_c], _T_val_c],
     tgt_sgn: Arr[Fin[_n_tgt_c], _T_val_c],
-    tbox_idx: Arr[
-        Fin[_n_g_c], Fin[tile_b], Distinct[Fin[_n_tboxes_c]]  # noqa: F821
-    ],
+    tbox_idx: Arr[Fin[_n_g_c], Fin[tile_b], Distinct[Fin[_n_tboxes_c]]],  # noqa: F821
     u_h: Arr[Fin[_n_tboxes_c], Fin[_n_tgt_c], _T_val_c],
     *, tile_b: Const[int] = 6, tile_h: Const[int] = 16,
 ):
@@ -232,7 +222,6 @@ def pde_orbit_gemm_scatter_tail_c(
                 )
 
 
-#: L1 stack scratch buckets for fused parity-block GEMM input columns ``K_max``.
 _PARITY_FUSED_K_BUCKETS: tuple[int, ...] = (64, 160, 320, 640)
 (
     _n_x_pb, _n_in_pb, _n_b_pb, _n_g_pb, _n_blks_pb, _n_k_pb, _n_r_pb,
@@ -349,76 +338,65 @@ def pde_verify_canonical_weights_by_box(
     for b in diff_max.dom:
         if n_q > 0:
             diff_max[b] = reduce_max(
-                abs(
-                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
-                    - src_f[box_gidx[b, t]]
-                )
-                for t in Fin[n_q]
+                abs(src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]) for t in Fin[n_q]
             )
             diff_sum[b] = reduce_sum(
-                abs(
-                    src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
-                    - src_f[box_gidx[b, t]]
-                )
-                for t in Fin[n_q]
+                abs(src_w[box_gidx[b, t]] * (inv_box_vol[b] * inv_w_unit[t])
+                    - src_f[box_gidx[b, t]]) for t in Fin[n_q]
             )
             ref_max[b] = reduce_max(abs(src_f[box_gidx[b, t]]) for t in Fin[n_q])
 
 
-@lru_cache(maxsize=48)
+@lru_cache(48)
 def _unit_scale(val_dt_str: str, shape: tuple[int, ...]) -> np.ndarray:
-    """Return read-only ones array of *shape* for inactive scale parameters."""
     arr = np.ones(shape, dtype=np.dtype(val_dt_str))
     arr.setflags(write=False)
     return arr
 
 
 def _build_parity_sign_lut(par: np.ndarray, dtype: np.dtype[Any]) -> np.ndarray:
-    """Precompute ``(8, n)`` reflection sign table ``(-1)**popcount(bc & par)``."""
     bits = np.arange(8, dtype=np.uint8)[:, None] & (par[None, :] & np.uint8(7))
     odd = (bits ^ (bits >> np.uint8(1)) ^ (bits >> np.uint8(2))) & np.uint8(1)
     return np.ascontiguousarray(np.where(odd == 0, 1.0, -1.0), dtype=dtype)
 
 
 def _par_sched(k: Any, axis: Any) -> Schedule:
-    """Build a host-ISA parallel Native-C schedule on *axis*."""
     return Schedule(k, target="c").parallel(axis).with_host_isa()
 
 
 def _mixed_parity_oct_stages(
     v_dt: np.dtype[Any], o_dt: np.dtype[Any]
 ) -> dict[str, Schedule]:
-    """Build ``parity_matvec`` & ``octant_butterfly`` schedules for ``v_dt/o_dt``."""
     k_bs = _pk.pde_parity_matvec_box_scale.specialize(T_val=v_dt, T_out=o_dt)
-    out = {"parity_matvec_box_scale_False": _par_sched(k_bs, k_bs.b)}
-    for acc in (False, True):
-        for pfx, base_k in (
-            ("parity_matvec_plain", _pk.pde_parity_matvec),
-            ("parity_matvec_out_scale", _pk.pde_parity_matvec_out_scale),
-            ("octant_butterfly", _pk.pde_octant_butterfly_scatter),
-        ):
-            k = base_k.specialize(T_val=v_dt, T_out=o_dt, accumulate=acc)
-            out[f"{pfx}_{acc}"] = _par_sched(k, k.b)
-    return out
+    return {
+        "parity_matvec_box_scale_False": _par_sched(k_bs, k_bs.b),
+        **{
+            f"{pfx}_{acc}": _par_sched(k, k.b)
+            for acc in (False, True)
+            for pfx, base_k in (
+                ("parity_matvec_plain", _pk.pde_parity_matvec),
+                ("parity_matvec_out_scale", _pk.pde_parity_matvec_out_scale),
+                ("octant_butterfly", _pk.pde_octant_butterfly_scatter),
+            )
+            for k in (base_k.specialize(T_val=v_dt, T_out=o_dt, accumulate=acc),)
+        },
+    }
 
 
-@lru_cache(maxsize=8)
+@lru_cache(8)
 def _pde_core_bundle(val_dt_str: str) -> dict[str, _StageKernelHandle]:
-    """Compile all core ``pde_conforming`` stages for one dtype in 1 ``cc`` call."""
     dt = np.dtype(val_dt_str)
     is_c = bool(np.issubdtype(dt, np.complexfloating))
     tb = 8 if dt == np.dtype(np.float32) else 6
     k_pack = pde_orbit_pack_src_c.specialize(T_val_c=dt)
     k_gemm = pde_orbit_gemm_scatter_c.specialize(T_val_c=dt, tile_b=tb, tile_h=16)
     s_gemm = Schedule(k_gemm, target="c").parallel(k_gemm.g)
-    if not is_c:
-        s_gemm = s_gemm.unroll(k_gemm.bi).simd(k_gemm.lh)
+    s_gemm = s_gemm if is_c else s_gemm.unroll(k_gemm.bi).simd(k_gemm.lh)
 
-    def _exp_s(base_k: Any, par_ax: str) -> Schedule:
-        """Build reduction-expanded parallel SIMD schedule for *base_k*."""
+    def _exp_s(base_k: Any, ax: str) -> Schedule:
         k = base_k.specialize(T_val=dt)
-        s = Schedule(k, target="c").expand_reduction(k.u_H)
-        s = s.parallel(getattr(k, par_ax))
+        s = Schedule(k, target="c").expand_reduction(k.u_H).parallel(getattr(k, ax))
         return _with_ftz_if_f32((s if is_c else s.simd(k.h)).with_host_isa(), dt)
 
     k_tail = pde_orbit_gemm_scatter_tail_c.specialize(T_val_c=dt)
@@ -429,19 +407,21 @@ def _pde_core_bundle(val_dt_str: str) -> dict[str, _StageKernelHandle]:
         "orbit_gemm_tail": _with_ftz_if_f32(_par_sched(k_tail, k_tail.p), dt),
         "compressed_list1_csr": _exp_s(_pk.pde_compressed_list1_csr, "ti"),
         "stream_case_list1": _exp_s(_pk.pde_stream_case_list1, "b"),
+        **{
+            nm: _par_sched(k, getattr(getattr(k, ax[0]), ax[1])
+                           if len(ax) == 2 else getattr(k, ax[0]))
+            for nm, bk, ax in (
+                ("box_disp_mass", _pk.pde_box_disp_mass, ("b",)),
+                ("add_disp", _pk.pde_compressed_list1_add_disp, ("ti",)),
+                ("extract_modes_False", _pk.pde_extract_modes, ("out", "b")),
+                (
+                    "extract_modes_True", _pk.pde_extract_modes_box_scale,
+                    ("out", "b"),
+                ),
+            )
+            for k in (bk.specialize(T_val=dt),)
+        },
     }
-    for name, base_k, ax_path in (
-        ("box_disp_mass", _pk.pde_box_disp_mass, ("b",)),
-        ("add_disp", _pk.pde_compressed_list1_add_disp, ("ti",)),
-        ("extract_modes_False", _pk.pde_extract_modes, ("out", "b")),
-        ("extract_modes_True", _pk.pde_extract_modes_box_scale, ("out", "b")),
-    ):
-        k = base_k.specialize(T_val=dt)
-        ax = (
-            getattr(getattr(k, ax_path[0]), ax_path[1])
-            if len(ax_path) == 2 else getattr(k, ax_path[0])
-        )
-        stages[name] = _par_sched(k, ax)
     if not is_c:
         k_zr = pde_parity_zero_rows_c.specialize(T_pb=dt)
         k_vw = pde_verify_canonical_weights_by_box.specialize(T_val_v=dt)
@@ -455,56 +435,57 @@ def _pde_core_bundle(val_dt_str: str) -> dict[str, _StageKernelHandle]:
     return _compile_stage_bundle(f"pde_core_{dt.name}", stages)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(16)
 def _pde_parity_fused_bundle(
     val_dt_str: str, tile_b: int, tile_r: int, max_k: int
 ) -> dict[str, _StageKernelHandle]:
-    """Compile all 5 parity-block fused GEMM modes in 1 ``cc`` invocation."""
     dt, tb, tr, mk = np.dtype(val_dt_str), int(tile_b), int(tile_r), int(max_k)
     kw = {"T_pb": dt, "tile_b": tb, "tile_r": tr, "max_k": mk}
-
     def _fs(k: Any) -> Schedule:
-        """Build parallel unrolled SIMD schedule for fused parity GEMM *k*."""
-        s = Schedule(k, target="c").parallel(k.g).unroll(k.bi).simd(k.lr)
-        return _with_ftz_if_f32(s.with_host_isa(), dt)
-
-    stages = {
-        "box_scale_False": _fs(pde_parity_fused_gemm_box_scale_c.specialize(**kw)),
-        **{
-            f"{m}_{acc}": _fs(base.specialize(**kw, accumulate=acc))
-            for acc in (False, True)
-            for m, base in (
-                ("plain", pde_parity_fused_gemm_c),
-                ("out_scale", pde_parity_fused_gemm_out_scale_c),
-            )
-        },
-    }
-    bname = f"pde_parity_fused_{dt.name}_{tb}_{tr}_{mk}"
-    return _compile_stage_bundle(bname, stages)
-
-
-@lru_cache(maxsize=16)
-def _pde_svd_bundle(val_dt_str: str, tile_b: int) -> dict[str, _StageKernelHandle]:
-    """Compile case-streamed & orbit SVD List-1 stages in 1 ``cc`` call."""
-    dt, tb = np.dtype(val_dt_str), int(tile_b)
-    stages = {
-        key: _with_ftz_if_f32(_par_sched(k, k.g), dt)
-        for key, base_k in (
-            ("list1_svd_project", _pk.pde_list1_svd_project),
-            ("list1_svd_reconstruct", _pk.pde_list1_svd_reconstruct),
-            ("orbit_svd_project", _pk.pde_orbit_list1_svd_project),
-            ("orbit_svd_reconstruct", _pk.pde_orbit_list1_svd_reconstruct),
+        return _with_ftz_if_f32(
+            Schedule(k, target="c").parallel(k.g).unroll(k.bi).simd(k.lr)
+            .with_host_isa(), dt,
         )
-        for k in (base_k.specialize(T_val=dt, tile_b=tb),)
-    }
-    return _compile_stage_bundle(f"pde_svd_{dt.name}_{tb}", stages)
+    return _compile_stage_bundle(
+        f"pde_parity_fused_{dt.name}_{tb}_{tr}_{mk}",
+        {
+            "box_scale_False": _fs(
+                pde_parity_fused_gemm_box_scale_c.specialize(**kw)
+            ),
+            **{
+                f"{m}_{acc}": _fs(base.specialize(**kw, accumulate=acc))
+                for acc in (False, True)
+                for m, base in (
+                    ("plain", pde_parity_fused_gemm_c),
+                    ("out_scale", pde_parity_fused_gemm_out_scale_c),
+                )
+            },
+        },
+    )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(16)
+def _pde_svd_bundle(val_dt_str: str, tile_b: int) -> dict[str, _StageKernelHandle]:
+    dt, tb = np.dtype(val_dt_str), int(tile_b)
+    return _compile_stage_bundle(
+        f"pde_svd_{dt.name}_{tb}",
+        {
+            key: _with_ftz_if_f32(_par_sched(k, k.g), dt)
+            for key, base_k in (
+                ("list1_svd_project", _pk.pde_list1_svd_project),
+                ("list1_svd_reconstruct", _pk.pde_list1_svd_reconstruct),
+                ("orbit_svd_project", _pk.pde_orbit_list1_svd_project),
+                ("orbit_svd_reconstruct", _pk.pde_orbit_list1_svd_reconstruct),
+            )
+            for k in (base_k.specialize(T_val=dt, tile_b=tb),)
+        },
+    )
+
+
+@lru_cache(16)
 def _pde_mixed_dtype_bundle(
     val_dt_str: str, out_dt_str: str
 ) -> dict[str, _StageKernelHandle]:
-    """Compile mixed-dtype parity-matvec & octant-butterfly stages in 1 ``cc``."""
     v_dt, o_dt = np.dtype(val_dt_str), np.dtype(out_dt_str)
     return _compile_stage_bundle(
         f"pde_mixed_{v_dt.name}_{o_dt.name}", _mixed_parity_oct_stages(v_dt, o_dt)
@@ -512,7 +493,6 @@ def _pde_mixed_dtype_bundle(
 
 
 def _unpack_fp16_col_scaled_knl() -> _StageKernelHandle:
-    """Return bundled FP16 per-column unpack kernel handle."""
     return _pde_core_bundle(np.dtype(np.float32).str)["unpack_fp16_col_scaled"]
 
 
@@ -540,7 +520,6 @@ _StreamStepHost = namedtuple(
 @dataclass(frozen=True)
 class _ParityMatHost:
     """Host NumPy mirror of :class:`_ParitySparseMatrixDev`."""
-
     n_out: int
     n_in: int
     mat_vals: np.ndarray
@@ -554,7 +533,6 @@ def _extract_parity_fused_pack(
     n_out: int, n_in: int, mat_vals: np.ndarray,
     row_starts: np.ndarray, col_idx: np.ndarray,
 ) -> tuple[Any, np.ndarray | None]:
-    """Decompose a real CSR parity matrix into one padded fused GEMM tensor."""
     from scipy.sparse import bmat, csr_matrix
     from scipy.sparse.csgraph import connected_components
 
@@ -568,8 +546,9 @@ def _extract_parity_fused_pack(
     if zero_rows.size == n_out:
         return None, None
     csr = csr_matrix((mat_vals, col_idx, row_starts), shape=(n_out, n_in))
-    adj = bmat([[None, csr], [csr.T, None]], format="csr")
-    n_comp, labels = connected_components(adj, directed=False)
+    n_comp, labels = connected_components(
+        bmat([[None, csr], [csr.T, None]], format="csr"), directed=False
+    )
     r_lab, c_lab = labels[:n_out], labels[n_out:]
     comps = [
         (rg, cg) for cid in range(n_comp)
@@ -594,46 +573,36 @@ def _extract_parity_fused_pack(
     for bi, (rg, cg) in enumerate(comps):
         blk_rl[bi], blk_ci[bi, : cg.size], blk_ri[bi, : rg.size] = rg.size, cg, rg
         blk_mt[bi, : cg.size, : rg.size] = csr[rg][:, cg].toarray().T
-    pack = _ParityFusedPackHost(blk_ci, blk_mt, blk_ri, blk_rl, n_gr, tile_r, k_cap)
-    return pack, (zero_rows if zero_rows.size else None)
+    return (
+        _ParityFusedPackHost(blk_ci, blk_mt, blk_ri, blk_rl, n_gr, tile_r, k_cap),
+        zero_rows if zero_rows.size else None,
+    )
 
 
 def _mirror_parity_mat(queue: Any, pmat: Any) -> _ParityMatHost:
-    """Mirror a device parity-blocked CSR matrix to host NumPy with fused blocks."""
-
     def _build() -> _ParityMatHost:
-        """Copy CSR arrays to host and build optional fused block packing."""
         n_out, n_in = int(pmat.n_out), int(pmat.n_in)
         mv = _to_host(queue, pmat.mat_vals_dev)
         rs = _to_host(queue, pmat.row_starts_dev, np.int32)
         ci = _to_host(queue, pmat.col_idx_dev, np.int32)
         fp, zr = _extract_parity_fused_pack(n_out, n_in, mv, rs, ci)
         return _ParityMatHost(n_out, n_in, mv, rs, ci, fp, zr)
-
     return _cached_host_mirror(pmat, _build)
 
 
 def _mirror_dict_opt(
     queue: Any, src: dict[Any, Any] | None, dtype: Any = None
 ) -> dict[int, np.ndarray] | None:
-    """Mirror optional ``{int: array}`` mapping to C-contiguous host arrays."""
-    if src is None:
-        return None
-    return {int(k): _to_host(queue, v, dtype) for k, v in src.items()}
-
-
-def _mirror_step_arrays(
-    queue: Any, s: Any
-) -> tuple[
-    int, np.ndarray, np.ndarray, np.ndarray,
-    np.ndarray | None, np.ndarray | None, np.ndarray | None,
-]:
-    """Mirror common ``(n_pairs, tbox, sbox, scale, tiled_*)`` step fields."""
     return (
-        int(s.n_pairs),
-        _to_host(queue, s.tbox_idx_dev, np.int32),
-        _to_host(queue, s.sbox_idx_dev, np.int32),
-        _to_host(queue, s.scale_dev),
+        None if src is None
+        else {int(k): _to_host(queue, v, dtype) for k, v in src.items()}
+    )
+
+
+def _mirror_step_arrays(queue: Any, s: Any) -> tuple[Any, ...]:
+    return (
+        int(s.n_pairs), _to_host(queue, s.tbox_idx_dev, np.int32),
+        _to_host(queue, s.sbox_idx_dev, np.int32), _to_host(queue, s.scale_dev),
         None if s.tiled_tbox_idx_dev is None
         else _to_host(queue, s.tiled_tbox_idx_dev, np.int32),
         None if s.tiled_sbox_idx_dev is None
@@ -646,15 +615,15 @@ class _OrbitTablesHostMirror:
     """Cached host NumPy mirror of static canonical orbit tables."""
 
     def __init__(self, queue: Any, orbit_tables: Any) -> None:
-        """Copy canonical orbit tables and reflection parity arrays to host."""
         self.src_par = _to_host(queue, orbit_tables.src_mode_parity_dev, np.uint8)
         self.tgt_par = _to_host(queue, orbit_tables.tgt_mode_parity_dev, np.uint8)
         sg = _to_host(queue, orbit_tables.src_perm_gather_dev, np.int32)
         self.src_perm_rows = tuple(
             np.ascontiguousarray(sg[i], np.int32) for i in range(sg.shape[0])
         )
-        self.uses_svd = bool(orbit_tables.uses_svd)
-        self.uses_fp16 = bool(orbit_tables.uses_fp16)
+        self.uses_svd, self.uses_fp16 = (
+            bool(orbit_tables.uses_svd), bool(orbit_tables.uses_fp16)
+        )
         pk_dev = getattr(orbit_tables, "T_orbits_packed_dev", None)
         self.T_orbits_packed = None if pk_dev is None else _to_host(queue, pk_dev)
         self.T_orbits = _mirror_dict_opt(queue, orbit_tables.T_orbits_dev)
@@ -666,15 +635,13 @@ class _OrbitTablesHostMirror:
         )
         self.svd_ranks: dict[int, int] = dict(orbit_tables.svd_orbit_ranks or {})
         raw_svd = orbit_tables.svd_orbits_dev
-        self.svd_orbs: dict[int, tuple[np.ndarray, np.ndarray]] | None = (
-            None if raw_svd is None else {
-                int(oid): (_to_host(queue, uv[0]), _to_host(queue, uv[1]))
-                for oid, uv in raw_svd.items()
-            }
-        )
+        self.svd_orbs = None if raw_svd is None else {
+            int(oid): (_to_host(queue, uv[0]), _to_host(queue, uv[1]))
+            for oid, uv in raw_svd.items()
+        }
         raw_tp = orbit_tables.tgt_perm_mats_dev
         items = raw_tp.items() if isinstance(raw_tp, dict) else enumerate(raw_tp)
-        self.tgt_perm_mats: dict[int, _ParityMatHost | None] = {
+        self.tgt_perm_mats = {
             int(tf): (None if pm is None else _mirror_parity_mat(queue, pm))
             for tf, pm in items
         }
@@ -695,10 +662,9 @@ class _PlanHostBase:
     """Shared host-mirror base storing plan dimensions and scratch pool."""
 
     def __init__(self, plan: Any) -> None:
-        """Copy common box-count, tiling metadata, and scratch pool."""
-        self.n_tboxes = int(plan.n_tboxes)
-        self.tile_b = int(plan.tile_b)
-        self.pad_rows = int(plan.pad_rows)
+        self.n_tboxes, self.tile_b, self.pad_rows = (
+            int(plan.n_tboxes), int(plan.tile_b), int(plan.pad_rows)
+        )
         self.scratch = _ncb.HostScratchPool()
 
 
@@ -706,7 +672,6 @@ class _OrbitPlanHostMirror(_PlanHostBase):
     """Cached host NumPy mirror of static :class:`PDEList1OrbitPlan`."""
 
     def __init__(self, queue: Any, orbit_plan: Any) -> None:
-        """Copy static orbit plan CSR groups and GEMM steps to host NumPy."""
         super().__init__(orbit_plan)
         self.box_range = np.arange(self.n_tboxes, dtype=np.int32)
         self.csr_groups = tuple(
@@ -741,7 +706,6 @@ class _StreamPlanHostMirror(_PlanHostBase):
     """Cached host NumPy mirror of :class:`PDEList1StreamPlan`."""
 
     def __init__(self, queue: Any, stream_plan: Any) -> None:
-        """Copy static stream plan case steps to host NumPy arrays."""
         super().__init__(stream_plan)
         self.steps = tuple(
             _StreamStepHost(*_mirror_step_arrays(queue, s), int(s.case_id))
@@ -752,15 +716,15 @@ class _StreamPlanHostMirror(_PlanHostBase):
 def _build_gemm_steps_from_csr_groups(
     csr_groups: tuple[Any, ...],
 ) -> tuple[tuple[int, tuple[Any, ...]], ...]:
-    """Group CSR orbit pairs into conflict-free ``(oid, b_code)`` GEMM steps."""
     by_tf: dict[int, list[Any]] = {}
     for grp in csr_groups:
         if (n_p := grp.n_pairs) <= 0:
             continue
         counts = np.diff(grp.csr_starts)
         tboxes = np.repeat(np.arange(counts.size, dtype=np.int32), counts)
-        bcodes = (grp.pair_bcode[:n_p] & np.uint8(7)).astype(np.int64)
-        keys = (grp.pair_oid[:n_p].astype(np.int64) << 3) | bcodes
+        keys = (grp.pair_oid[:n_p].astype(np.int64) << 3) | (
+            grp.pair_bcode[:n_p] & np.uint8(7)
+        ).astype(np.int64)
         order = np.lexsort((tboxes, keys))
         ks, tbs = keys[order], tboxes[order]
         sbs, scs = grp.pair_sbox[:n_p][order], grp.pair_scale[:n_p][order]
@@ -768,40 +732,31 @@ def _build_gemm_steps_from_csr_groups(
         st_list = by_tf.setdefault(grp.tgt_transform_id, [])
         for r0, r1 in zip(starts, np.r_[starts[1:], ks.size], strict=True):
             oid_v, bc_v = int(ks[r0]) >> 3, np.uint8(int(ks[r0]) & 7)
-            tb_r, sb_r, sc_r = tbs[r0:r1], sbs[r0:r1], scs[r0:r1]
-            idx_a = np.arange(tb_r.size, dtype=np.int32)
-            waves = idx_a - np.maximum.accumulate(
-                np.where(np.r_[True, tb_r[1:] != tb_r[:-1]], idx_a, 0)
-            )
-            for w in range(int(waves.max()) + 1):
-                m = slice(None) if w == 0 and int(waves.max()) == 0 else (waves == w)
-                tb_w = np.ascontiguousarray(tb_r[m], np.int32)
-                st_list.append(
-                    _OrbitStepHost(
-                        tb_w.size, tb_w, np.ascontiguousarray(sb_r[m], np.int32),
-                        np.ascontiguousarray(sc_r[m]), None, None, None,
-                        oid_v, bc_v, grp.perm_idx,
-                    )
-                )
+            for tb_w, sb_w, sc_w in _split_conflict_free_waves(
+                tbs[r0:r1], sbs[r0:r1], scs[r0:r1]
+            ):
+                tb_c = np.ascontiguousarray(tb_w, np.int32)
+                st_list.append(_OrbitStepHost(
+                    tb_c.size, tb_c, np.ascontiguousarray(sb_w, np.int32),
+                    np.ascontiguousarray(sc_w), None, None, None,
+                    oid_v, bc_v, grp.perm_idx,
+                ))
     return tuple((tf_id, tuple(sl)) for tf_id, sl in by_tf.items())
 
 
 def _get_orbit_tables_host(queue: Any, orbit_tables: Any) -> _OrbitTablesHostMirror:
-    """Return cached host mirror for *orbit_tables*."""
     return _cached_host_mirror(
         orbit_tables, lambda: _OrbitTablesHostMirror(queue, orbit_tables)
     )
 
 
 def _get_orbit_plan_host(queue: Any, orbit_plan: Any) -> _OrbitPlanHostMirror:
-    """Return cached host mirror for *orbit_plan*."""
     return _cached_host_mirror(
         orbit_plan, lambda: _OrbitPlanHostMirror(queue, orbit_plan)
     )
 
 
 def _mirror_stream_plan(queue: Any, stream_plan: Any) -> _StreamPlanHostMirror:
-    """Return cached host mirror for *stream_plan*."""
     return _cached_host_mirror(
         stream_plan, lambda: _StreamPlanHostMirror(queue, stream_plan)
     )
@@ -816,13 +771,12 @@ def run_extract_modes_native_c(
         return out
     dt = np.dtype(out.dtype)
     x_arr = np.ascontiguousarray(x, dtype=dt)
-    kw: dict[str, Any] = {
-        "n_q": int(x_arr.shape[1]), "n_modes": int(out.shape[1]), "x": x_arr,
-        "mode_idx": np.ascontiguousarray(mode_idx, dtype=np.int32), "out": out,
-    }
-    if box_scale is not None:
-        kw["box_scale"] = np.ascontiguousarray(box_scale, dtype=dt)
-    _pde_core_bundle(dt.str)[f"extract_modes_{box_scale is not None}"](**kw)
+    _pde_core_bundle(dt.str)[f"extract_modes_{box_scale is not None}"](
+        n_q=int(x_arr.shape[1]), n_modes=int(out.shape[1]), x=x_arr,
+        mode_idx=np.ascontiguousarray(mode_idx, dtype=np.int32), out=out,
+        **({"box_scale": np.ascontiguousarray(box_scale, dtype=dt)}
+           if box_scale is not None else {}),
+    )
     return out
 
 
@@ -860,8 +814,7 @@ def run_parity_matvec_native_c(
 ) -> np.ndarray:
     """Execute ``pde_parity_matvec*`` directly on host NumPy arrays in Native-C."""
     pm = (
-        pmat if isinstance(pmat, _ParityMatHost)
-        else _mirror_parity_mat(queue, pmat)
+        pmat if isinstance(pmat, _ParityMatHost) else _mirror_parity_mat(queue, pmat)
     )
     if src_idx.size == 0 or out.size == 0:
         return out
@@ -897,8 +850,9 @@ def run_parity_matvec_native_c(
             if mode == "out_scale" and out_scale is not None
             else _unit_scale(v_dt.str, (max(int(out.shape[1]), 1),))
         )
-        fb = _pde_parity_fused_bundle(v_dt.str, tb, fp.tile_r, fp.k_cap)
-        fb[f"{mode}_{eff_acc}"](
+        _pde_parity_fused_bundle(v_dt.str, tb, fp.tile_r, fp.k_cap)[
+            f"{mode}_{eff_acc}"
+        ](
             n_gr=fp.n_gr, x=x_arr, src_idx=s_idx[:n_main].reshape(n_g, tb),
             dst_idx=d_idx[:n_main].reshape(n_g, tb), box_scale=bs_arg,
             out_scale=os_arg, blk_col_idx=fp.blk_col_idx, blk_mat_t=fp.blk_mat_t,
@@ -971,7 +925,6 @@ def _maybe_add_disp_mass_native_c(
     u_h: np.ndarray, n_tboxes: int, box_disp_mass: np.ndarray | None,
     csr_starts: np.ndarray | None, pair_sbox: np.ndarray | None, n_pairs: int,
 ) -> None:
-    """Add constant displacement-mass contribution to mode-0 output column."""
     if box_disp_mass is None or n_pairs <= 0:
         return
     assert csr_starts is not None and pair_sbox is not None
@@ -991,20 +944,19 @@ def _prepare_svd_workspace(
     steps: Any, ranks: Mapping[int, int], plan: _PlanHostBase,
     u_h_rows: int, val_dt: np.dtype[Any], pool: _ncb.HostScratchPool, *, kind: str,
 ) -> tuple[int, Any, Any, np.ndarray]:
-    """Allocate SVD scratch and fetch bundled project/reconstruct kernels."""
     use_tiled = (
         plan.tile_b > 1 and u_h_rows >= plan.n_tboxes + plan.pad_rows
         and all(s.tiled_tbox_idx is not None for s in steps)
     )
     svd_tb = plan.tile_b if use_tiled else 1
     svd_b = _pde_svd_bundle(val_dt.str, svd_tb)
-    pfx = "orbit_svd" if kind == "orbit" else "list1_svd"
-    id_a = "orbit_id" if kind == "orbit" else "case_id"
+    pfx, id_a = (
+        ("orbit_svd", "orbit_id") if kind == "orbit" else ("list1_svd", "case_id")
+    )
     max_r = max(int(ranks[getattr(s, id_a)]) for s in steps)
     max_rows = max(
         int(s.tiled_tbox_idx.size) if (svd_tb > 1 and s.tiled_tbox_idx is not None)
-        else int(s.n_pairs)
-        for s in steps
+        else int(s.n_pairs) for s in steps
     )
     return (
         svd_tb, svd_b[f"{pfx}_project"], svd_b[f"{pfx}_reconstruct"],
@@ -1019,14 +971,17 @@ def _exec_svd_step(
     u_acc: np.ndarray, n_tboxes: int, *,
     orbit_ctx: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
-    """Run tiled or untiled SVD project+reconstruct for one orbit or stream step."""
     if svd_tb > 1 and step.tiled_tbox_idx is not None:
-        tb_s = step.tiled_tbox_idx.reshape(-1, svd_tb)
-        sb_s = step.tiled_sbox_idx.reshape(-1, svd_tb)
-        sc_s, u_use = step.tiled_scale.reshape(-1, svd_tb), u_acc
+        tb_s, sb_s, sc_s, u_use = (
+            step.tiled_tbox_idx.reshape(-1, svd_tb),
+            step.tiled_sbox_idx.reshape(-1, svd_tb),
+            step.tiled_scale.reshape(-1, svd_tb), u_acc,
+        )
     else:
-        tb_s, sb_s = step.tbox_idx.reshape(-1, 1), step.sbox_idx.reshape(-1, 1)
-        sc_s, u_use = step.scale.reshape(-1, 1), u_acc[:n_tboxes]
+        tb_s, sb_s, sc_s, u_use = (
+            step.tbox_idx.reshape(-1, 1), step.sbox_idx.reshape(-1, 1),
+            step.scale.reshape(-1, 1), u_acc[:n_tboxes],
+        )
     if np.dtype(sc_s.dtype) != val_dt:
         sc_s = np.ascontiguousarray(sc_s, dtype=val_dt)
     tmp_v = svd_tmp[: sb_s.shape[0] * svd_tb * rk].reshape(sb_s.shape[0], svd_tb, rk)
@@ -1039,11 +994,11 @@ def _exec_svd_step(
         "tbox_idx": tb_s, "u_H": u_use,
     }
     if orbit_ctx is not None:
-        s_perm, src_par, tgt_par = orbit_ctx
         p_kw.update(
-            b_code=step.b_code, U_orb=u_fac, src_perm=s_perm, src_par=src_par
+            b_code=step.b_code, U_orb=u_fac, src_perm=orbit_ctx[0],
+            src_par=orbit_ctx[1],
         )
-        r_kw.update(b_code=step.b_code, V_orb=v_fac, tgt_par=tgt_par)
+        r_kw.update(b_code=step.b_code, V_orb=v_fac, tgt_par=orbit_ctx[2])
     else:
         p_kw["U_case"], r_kw["V_case"] = u_fac, v_fac
     proj_knl(**p_kw)
@@ -1055,13 +1010,10 @@ def _make_fp16_unpacker(
     bits_map: Mapping[int, np.ndarray] | None,
     scales_map: Mapping[int, np.ndarray] | None,
 ) -> Callable[[int], np.ndarray] | None:
-    """Return stateful FP16 matrix unpacker caching the last unpacked key."""
     if bits_map is None or scales_map is None:
         return None
     state: list[Any] = [None, None]
-
     def _get(key: int) -> np.ndarray:
-        """Unpack FP16 matrix *key* into scratch buffer if not already resident."""
         if state[0] is None:
             state[0] = pool.get(name, shape, np.float32)
         if state[1] != key:
@@ -1070,7 +1022,6 @@ def _make_fp16_unpacker(
             )
             state[1] = key
         return state[0]
-
     return _get
 
 
@@ -1105,8 +1056,7 @@ def run_orbit_resident_list1_native_c(
         _prepare_svd_workspace(
             svd_steps, tables.svd_ranks, plan, int(u_h.shape[0]), val_dt, pool,
             kind="orbit",
-        )
-        if (svd_steps and tables.svd_orbs) else (1, None, None, None)
+        ) if (svd_steps and tables.svd_orbs) else (1, None, None, None)
     )
     u_pi = (
         pool.get("u_pi", u_h.shape, val_dt)
@@ -1115,7 +1065,6 @@ def run_orbit_resident_list1_native_c(
     fp16_get = _make_fp16_unpacker(
         pool, "fp16_orb", (n_src, n_tgt), tables.fp16_bits, tables.fp16_scales
     )
-
     for tf_id, steps in plan.steps_by_tgt_tf:
         if tf_id == 0:
             u_acc = u_h
@@ -1213,11 +1162,10 @@ def run_stream_plan_list1_native_c(
             pool, "fp16_case", (n_src, n_tgt), fp16_bits_host, fp16_scales_host
         )
         for step in dense_steps:
-            if fp16_get is not None:
-                t_case = fp16_get(step.case_id)
-            else:
-                assert t_cases_host is not None
-                t_case = np.ascontiguousarray(t_cases_host[step.case_id], val_dt)
+            t_case = (
+                fp16_get(step.case_id) if fp16_get is not None
+                else np.ascontiguousarray(t_cases_host[step.case_id], val_dt)  # type: ignore[index]
+            )
             sc = (
                 step.scale if np.dtype(step.scale.dtype) == val_dt
                 else np.ascontiguousarray(step.scale, dtype=val_dt)

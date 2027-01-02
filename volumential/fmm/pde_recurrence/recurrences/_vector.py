@@ -30,7 +30,6 @@ def _eval_stokes_nd(
     radius: float | None = None, return_stress: bool = False,
     normals: _Arr | None = None,
 ) -> StokesBasisEvaluation:
-    """Unified 2D Goursat / 3D Lamb Stokes velocity, pressure, and traction."""
     p, mu = int(order), float(viscosity)
     if p < 0 or mu <= 0.0:
         raise ValueError(f"Invalid order={order!r} or viscosity={viscosity!r}")
@@ -170,7 +169,6 @@ def eval_pde_recurrence_basis(
             pts, order, 1.0 if sym.k is None else sym.k, radius=radius)
 
     def _iso(x_i: _Arr, r_i: float | None, eq: bool = False) -> Any:
-        """Evaluate isotropic scalar basis for *sym*."""
         kw = {"radius": r_i, "return_grad": return_grad, "equilibrate": eq}
         if sym.family == "polyharmonic":
             return _sc.eval_polyharmonic(
@@ -239,7 +237,6 @@ class ConditioningReport:
     cond_cube_equilibrated: float
 
 def _sample_unit_ball_quadrature(dim: int, order: int) -> tuple[_Arr, _Arr]:
-    """Generate a deterministic high-order quadrature rule on the unit ball."""
     p = int(order)
     tr, wr = leggauss(max(p + 6, 12))
     r, w_rad = 0.5 * (tr + 1.0), 0.5 * wr * (0.5 * (tr + 1.0)) ** (dim - 1)
@@ -265,7 +262,6 @@ def _sample_unit_ball_quadrature(dim: int, order: int) -> tuple[_Arr, _Arr]:
     return pts, wts
 
 def _weighted_cond_pair(mat: _Arr, weights: _Arr) -> tuple[float, float]:
-    """Return ``(raw_cond, equilibrated_cond)`` for weighted basis matrix *mat*."""
     wm = mat * np.sqrt(np.maximum(weights, 0.0))[:, None]
     sv = np.linalg.svd(wm, compute_uv=False)
     se = np.linalg.svd(_sc._column_equilibrate(wm)[0], compute_uv=False)

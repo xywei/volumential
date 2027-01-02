@@ -10,14 +10,13 @@ from typing import Any
 import numpy as np
 
 from volumential.fmm import pde_recurrence as _pr
-from volumential.fmm.taylor_m2l.basis import walsh_hadamard
+from volumential.fmm.taylor_m2l.basis._polynomial import walsh_hadamard
 from volumential.fmm.taylor_m2l.rsr_m2m._wigner import _build_so3_axis_swaps_cached
 
 
 def _sh_mode_parities(order: int) -> np.ndarray:
-    """Return 3-bit ``(x, y, z)`` octant parity codes ``0..7`` for harmonics."""
     p = int(order)
-    pars = np.empty((p + 1) ** 2, dtype=np.int32)
+    pars = np.empty((p + 1) ** 2, np.int32)
     for n in range(p + 1):
         b = n * n
         pars[b] = (n & 1) << 2
@@ -30,52 +29,53 @@ def _sh_mode_parities(order: int) -> np.ndarray:
 
 
 def _walsh_hadamard_8() -> np.ndarray:
-    """Return the exact ``8 x 8`` 3D Walsh--Hadamard octant sign matrix."""
     return walsh_hadamard(3).copy()
 
+
 def _cs_phase_vec(order: int) -> np.ndarray:
-    """Return Condon--Shortley ``(-1)^m`` phase vector for degree ``0..order``."""
     p = int(order)
-    s = np.ones((p + 1) ** 2, dtype=np.float64)
+    s = np.ones((p + 1) ** 2, np.float64)
     for n in range(1, p + 1):
         for m in range(1, n + 1, 2):
             s[n * n + 2 * m - 1] = s[n * n + 2 * m] = -1.0
     return s
 
+
 def _bcast_pts(
     x: np.ndarray, y: np.ndarray, z: np.ndarray
 ) -> tuple[np.ndarray, tuple[int, ...]]:
-    """Broadcast ``(x, y, z)`` to ``(N, 3)`` float64 points and return shape."""
     xa, ya, za = np.broadcast_arrays(
-        np.asarray(x, np.float64), np.asarray(y, np.float64),
-        np.asarray(z, np.float64))
+        *(np.asarray(a, np.float64) for a in (x, y, z))
+    )
     return np.column_stack((xa.ravel(), ya.ravel(), za.ravel())), xa.shape
+
 
 def eval_real_spherical_harmonics(
     order: int, x: np.ndarray, y: np.ndarray, z: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate Schmidt-normalized real spherical harmonics and radii."""
     p, (pts, orig) = int(order), _bcast_pts(x, y, z)
-    n_modes, r_flat = (p + 1) ** 2, np.sqrt(np.sum(pts * pts, axis=1))
-    r = r_flat.reshape(orig)
+    nm, rf = (p + 1) ** 2, np.sqrt(np.sum(pts * pts, axis=1))
+    r = rf.reshape(orig)
     if pts.shape[0] == 0:
-        return np.empty((*orig, n_modes), dtype=np.float64), r
-    nz, unit = r_flat > 0.0, np.zeros_like(pts)
-    unit[nz], unit[~nz, 2] = pts[nz] / r_flat[nz, None], 1.0
-    s_flat = _pr.eval_laplace_3d(unit, p, radius=1.0, normalization="schmidt")
-    assert isinstance(s_flat, np.ndarray)
-    return np.ascontiguousarray(s_flat.reshape((*orig, n_modes)), np.float64), r
+        return np.empty((*orig, nm), np.float64), r
+    nz, unit = rf > 0.0, np.zeros_like(pts)
+    unit[nz], unit[~nz, 2] = pts[nz] / rf[nz, None], 1.0
+    sf = _pr.eval_laplace_3d(unit, p, radius=1.0, normalization="schmidt")
+    assert isinstance(sf, np.ndarray)
+    return np.ascontiguousarray(sf.reshape((*orig, nm)), np.float64), r
+
 
 def _scaled_spherical_in_ratio(n: int, gr: np.ndarray) -> np.ndarray:
-    """Compute :math:`(2n+1)!!\\, i_n(x) / x^n` stably for all :math:`x \\ge 0`."""
-    x = np.asarray(gr, dtype=np.float64)
+    x = np.asarray(gr, np.float64)
     return np.ascontiguousarray(
         _pr.reduced_spherical_bessel_i(n, x.ravel())[:, n].reshape(x.shape),
-        dtype=np.float64)
+        np.float64,
+    )
+
 
 def _scaled_spherical_kn_ratio(n: int, gr: np.ndarray) -> np.ndarray:
-    """Compute :math:`\\frac{2}{\\pi}\\frac{x^{n+1}}{(2n-1)!!} k_n(x)` stably."""
-    x = np.asarray(gr, dtype=np.float64)
+    x = np.asarray(gr, np.float64)
     poly = term = np.ones_like(x)
     for k in range(1, n + 1):
         term = term * x * (float(2 * (n - k + 1)) / float(k * (2 * n - k + 1)))
@@ -89,20 +89,20 @@ def eval_regular_solid_harmonics(
 ) -> np.ndarray:
     """Evaluate normalized regular solid harmonics :math:`R_{n,m}`."""
     p, gamma, (pts, orig) = int(order), float(kappa_b), _bcast_pts(x, y, z)
-    n_modes = (p + 1) ** 2
+    nm = (p + 1) ** 2
     if pts.shape[0] == 0:
-        return np.empty((*orig, n_modes), dtype=np.float64)
+        return np.empty((*orig, nm), np.float64)
     vals = _pr.eval_laplace_3d(pts, p, radius=1.0, normalization="schmidt")
     assert isinstance(vals, np.ndarray)
     if gamma == 0.0:
-        return np.ascontiguousarray(vals.reshape((*orig, n_modes)), np.float64)
-    out = np.array(vals, dtype=np.float64, copy=True)
+        return np.ascontiguousarray(vals.reshape((*orig, nm)), np.float64)
+    out = np.array(vals, np.float64, copy=True)
     fn = _pr.reduced_spherical_bessel_i(
         p, abs(gamma) * np.sqrt(np.sum(pts * pts, axis=1))
     )
     for n in range(p + 1):
         out[:, n * n : (n + 1) ** 2] *= fn[:, n : n + 1]
-    return np.ascontiguousarray(out.reshape((*orig, n_modes)), np.float64)
+    return np.ascontiguousarray(out.reshape((*orig, nm)), np.float64)
 
 
 def _dispatch_particles_exp(
@@ -112,19 +112,17 @@ def _dispatch_particles_exp(
     order: int, kappa: float, backend: _pr.KernelBackend,
     chunks: _pr.ScatteredBoxChunks | None,
 ) -> np.ndarray:
-    """Shared Laplace/Yukawa scattered-particle P2M/L2P dispatcher."""
     p, kap = int(order), float(kappa)
-    radii = np.broadcast_to(
+    if kap < 0.0:
+        raise ValueError(f"kappa must be >= 0, got {kappa!r}")
+    rad = np.broadcast_to(
         np.asarray(box_extents, np.float64), (int(np.asarray(box_starts).shape[0]),)
     )
     kw: dict[str, Any] = {
         "normalization": "schmidt", "backend": backend, "chunks": chunks,
     }
-    if kap == 0.0:
-        return lap_fn(box_starts, box_ends, centers, radii, pts, vals, p, **kw)
-    if kap < 0.0:
-        raise ValueError(f"kappa must be >= 0, got {kappa!r}")
-    return yuk_fn(box_starts, box_ends, centers, radii, pts, vals, p, kap, **kw)
+    args = (box_starts, box_ends, centers, rad, pts, vals, p)
+    return lap_fn(*args, **kw) if kap == 0.0 else yuk_fn(*args, kap, **kw)
 
 
 def p2m_particles_exp(
@@ -176,23 +174,22 @@ def build_wigner_axis_rotations(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build exact block-diagonal Wigner axis-rotation matrices for ``z -> y/x``."""
     p = int(order)
-    w_z2y_so3, w_z2x_so3, _, _ = _build_so3_axis_swaps_cached(p, 2)
+    w_zy0, w_zx0, _, _ = _build_so3_axis_swaps_cached(p, 2)
     s = _cs_phase_vec(p)
-    w_z2y = np.ascontiguousarray(s[:, None] * w_z2y_so3 * s[None, :], np.float64)
-    w_z2x = np.ascontiguousarray(s[:, None] * w_z2x_so3 * s[None, :], np.float64)
-    return w_z2y, w_z2x, np.ascontiguousarray(w_z2y.T), np.ascontiguousarray(w_z2x.T)
+    w_zy = np.ascontiguousarray(s[:, None] * w_zy0 * s[None, :], np.float64)
+    w_zx = np.ascontiguousarray(s[:, None] * w_zx0 * s[None, :], np.float64)
+    return w_zy, w_zx, np.ascontiguousarray(w_zy.T), np.ascontiguousarray(w_zx.T)
 
 
 def _pack_wigner_block_diag(
     order: int, w_mat: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Pack block-diagonal Wigner rotation into ``(2*p+1, n_sh)`` arrays."""
     p = int(order)
     n_sh, n_bw = (p + 1) ** 2, 2 * p + 1
-    w_val, w_col = np.zeros((n_bw, n_sh)), np.zeros((n_bw, n_sh), np.int32)
+    wv, wc = np.zeros((n_bw, n_sh)), np.zeros((n_bw, n_sh), np.int32)
     for n in range(p + 1):
         s0, w = n * n, 2 * n + 1
-        w_val[:w, s0 : s0 + w] = w_mat[s0 : s0 + w, s0 : s0 + w].T
-        w_col[:w, s0 : s0 + w] = np.arange(s0, s0 + w, dtype=np.int32)[:, None]
-        w_col[w:, s0 : s0 + w] = s0
-    return np.ascontiguousarray(w_val), np.ascontiguousarray(w_col)
+        wv[:w, s0 : s0 + w] = w_mat[s0 : s0 + w, s0 : s0 + w].T
+        wc[:w, s0 : s0 + w] = np.arange(s0, s0 + w, dtype=np.int32)[:, None]
+        wc[w:, s0 : s0 + w] = s0
+    return np.ascontiguousarray(wv), np.ascontiguousarray(wc)

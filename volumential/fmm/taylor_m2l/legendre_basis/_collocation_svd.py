@@ -1,469 +1,263 @@
 # SPDX-License-Identifier: MIT
-"""Two-shell collocation M2L/M2P/P2L, Legendre SVD operators, and basis policy."""
+"""Two-shell collocation M2L/M2P/P2L, Legendre SVD ops, and basis policy."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss
 
-from volumential.fmm.taylor_m2l.basis import (
-    ParsedTaylorKernel,
-    _check_taylor_dim,
-    _quantize_sigma,
+from volumential.fmm.taylor_m2l import basis as _tb, operators as _op
+from volumential.fmm.taylor_m2l.legendre_basis import (
+    _ops_1d as _o1,
+    _pde_basis as _pb,
+    _transforms as _tr,
 )
-from volumential.fmm.taylor_m2l.legendre_basis._ops_1d import (
-    LegendreBasisSpec,
-    _quantize_pde_terms,
-    _rotate_pde_terms,
-    adjoint_pde_terms,
-    is_self_adjoint_pde,
-    normalize_pde_terms,
-)
-from volumential.fmm.taylor_m2l.legendre_basis._pde_basis import (
-    _build_legendre_basis_cached,
-    _build_legendre_basis_general_cached,
-    build_legendre_basis,
-    eval_legendre_basis,
-)
-from volumential.fmm.taylor_m2l.legendre_basis._transforms import (
-    _build_legendre_axis_swaps_general_cached,
-    build_legendre_axis_swaps,
-)
-from volumential.fmm.taylor_m2l.operators import (
-    SVDOperators,
-    select_taylor_m2l_order,
-    symbolic_kernel_axis_refl_signs,
-)
-from volumential.fmm.taylor_m2l.operators._svd import (
-    _assemble_svd_operators,
-    _collocation_m2l_matrices,
-    _collocation_m2p_mat,
-    _collocation_p2l_mat,
-    _pack_svd_axis_swaps,
-    _two_shell_face_nodes,
-)
+from volumential.fmm.taylor_m2l.operators import _svd as _sv
 
+
+AUTO_LEGENDRE_ORDER_THRESHOLD: int = 18
+AUTO_LEGENDRE_KB_THRESHOLD: float = 3.0
+_LEG_SVD_CACHE: dict[tuple[Any, ...], Any] = {}
 
 def _volume_gl_pinv_legendre(
-    basis: LegendreBasisSpec, q: int
+    basis: _o1.LegendreBasisSpec, q: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build exact orthonormal tensor Gauss--Legendre volume ``(pts, V^+)``."""
-    d = basis.dim
-    dt = np.complex128 if basis.is_complex else np.float64
-    t_gl, w_gl = leggauss(q)
-    u_1d, w_1d = 0.5 * t_gl, 0.5 * w_gl
-    if d == 1:
-        pts, w_all = u_1d[:, None], w_1d
-    else:
-        grids = np.meshgrid(*([u_1d] * d), indexing="ij")
-        w_grids = np.meshgrid(*([w_1d] * d), indexing="ij")
-        pts = np.column_stack([g.ravel() for g in grids])
-        w_all = np.prod(w_grids, axis=0).ravel()
-    v_raw = eval_legendre_basis(basis, pts)
-    v_pinv = np.ascontiguousarray(v_raw.conj().T * w_all[None, :], dtype=dt)
-    pts = np.ascontiguousarray(pts, dtype=np.float64)
-    pts.setflags(write=False)
-    v_pinv.setflags(write=False)
-    return pts, v_pinv
-
+    dt = np.complex128 if basis.is_complex else float
+    pts, wall = _sv._gl_volume_grid(basis.dim, q)
+    vp = np.ascontiguousarray(
+        _pb.eval_legendre_basis(basis, pts).conj().T * wall[None], dt
+    )
+    _tb._freeze(pts, vp)
+    return pts, vp
 
 @lru_cache(maxsize=128)
 def _collocation_nodes_and_pinv(
-    order: int, pde_order: int, sigma_key: float, dim: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build symmetric collocation ``(pts, V_pinv)`` for built-in Legendre."""
-    basis = _build_legendre_basis_cached(order, pde_order, sigma_key, None, dim)
-    p, d = int(order), int(dim)
-    if d == 1:
-        return _volume_gl_pinv_legendre(basis, max(p + 2, 4))
-    if pde_order == 0:
-        return _volume_gl_pinv_legendre(basis, p + 1)
-    if d == 2:
-        m_out = max(p + 2, 6)
-        m_in = max(p // 2 + 3, 5) if (sigma_key != 0.0 or pde_order == 4) else 0
-    else:
-        m_out = max((2 * p) // 3 + 3, 6)
-        m_in = (
-            max(p // 2 + 3, 5)
-            if pde_order == 4
-            else (max(p // 3 + 3, 4) if sigma_key != 0.0 else 0)
-        )
-    pts = _two_shell_face_nodes(d, m_out, m_in)
-    v_pinv = np.ascontiguousarray(
-        np.linalg.pinv(eval_legendre_basis(basis, pts)), dtype=np.float64
-    )
-    pts.setflags(write=False)
-    v_pinv.setflags(write=False)
-    return pts, v_pinv
-
-
-@lru_cache(maxsize=128)
-def _collocation_nodes_and_pinv_general(
-    order: int,
-    pde_order: int,
-    sigma_key: float,
+    order: int, pde_order: int, sigma_key: float,
     shift_key: tuple[complex, ...] | None,
-    pde_terms_key: tuple[tuple[tuple[int, ...], complex], ...] | None,
-    dim: int,
+    pde_terms_key: tuple[tuple[tuple[int, ...], complex], ...] | None, dim: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build symmetric collocation ``(pts, V_pinv)`` for any Legendre basis."""
-    if pde_terms_key is None and shift_key is None:
-        return _collocation_nodes_and_pinv(order, pde_order, sigma_key, dim)
-    basis = (
-        _build_legendre_basis_general_cached(order, pde_terms_key, dim)
-        if pde_terms_key is not None
-        else _build_legendre_basis_cached(
-            order, pde_order, sigma_key, shift_key, dim
-        )
-    )
     p, d = int(order), int(dim)
-    if d == 1 or basis.pde_order not in (2, 4):
-        return _volume_gl_pinv_legendre(basis, max(p + 1, 2))
-    m_out = max(p + 2, 6) if d == 2 else max((2 * p) // 3 + 3, 6)
-    m_in = (
-        max(p // 2 + 3, 5)
-        if (d == 2 or basis.pde_order == 4)
-        else max(p // 3 + 3, 4)
+    bas = _pb._build_legendre_basis_key(
+        p, d, pde_order, sigma_key, shift_key, pde_terms_key
     )
-    pts = _two_shell_face_nodes(d, m_out, m_in)
-    if pts.shape[0] < basis.n_modes:
-        return _volume_gl_pinv_legendre(basis, max(p + 1, 2))
-    u_svd, s_svd, vh_svd = np.linalg.svd(
-        eval_legendre_basis(basis, pts), full_matrices=False
+    if pde_terms_key is None and shift_key is None:
+        if d == 1 or pde_order == 0:
+            return _volume_gl_pinv_legendre(bas, max(p + 2, 4) if d == 1 else p + 1)
+        mo = max(p + 2, 6) if d == 2 else max((2 * p) // 3 + 3, 6)
+        mi = (
+            max(p // 2 + 3, 5)
+            if (pde_order == 4 or (d == 2 and sigma_key != 0.0))
+            else (max(p // 3 + 3, 4) if (d == 3 and sigma_key != 0.0) else 0)
+        )
+        pts = _sv._two_shell_face_nodes(d, mo, mi)
+        vp = np.ascontiguousarray(np.linalg.pinv(_pb.eval_legendre_basis(bas, pts)))
+        _tb._freeze(pts, vp)
+        return pts, vp
+    return _sv._two_shell_collocation_pinv(
+        d, p, bas.pde_order, bas.n_modes,
+        lambda pts: _pb.eval_legendre_basis(bas, pts),
+        lambda: _volume_gl_pinv_legendre(bas, max(p + 1, 2)),
+        m_out_2d=max(p + 2, 6), svd_tol=1e-6, is_complex=bas.is_complex,
     )
-    if s_svd.size < basis.n_modes or float(s_svd[-1]) < 1e-6 * max(
-        float(s_svd[0]), 1e-300
-    ):
-        return _volume_gl_pinv_legendre(basis, max(p + 1, 2))
-    dt = np.complex128 if basis.is_complex else np.float64
-    v_pinv = np.ascontiguousarray(
-        (vh_svd.conj().T / s_svd[None, :]) @ u_svd.conj().T, dtype=dt
-    )
-    pts.setflags(write=False)
-    v_pinv.setflags(write=False)
-    return pts, v_pinv
-
 
 def _collocation_for_basis(
-    basis: LegendreBasisSpec,
+    bas: _o1.LegendreBasisSpec,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return cached ``(pts, V_pinv)`` for *basis*."""
-    return _collocation_nodes_and_pinv_general(
-        basis.order,
-        basis.pde_order,
-        _quantize_sigma(basis.sigma_b),
-        basis.shift_vec,
-        basis.pde_terms,
-        basis.dim,
+    return _collocation_nodes_and_pinv(
+        bas.order, bas.pde_order, _tb._quantize_sigma(bas.sigma_b),
+        bas.shift_vec, bas.pde_terms, bas.dim,
     )
 
-
-def _resolve_source_basis(basis: LegendreBasisSpec) -> LegendreBasisSpec:
-    """Return the formal-adjoint source basis matching target *basis*."""
-    if basis.pde_terms is not None:
-        terms_d = dict(basis.pde_terms)
-        if not is_self_adjoint_pde(terms_d):
-            adj_key = _quantize_pde_terms(adjoint_pde_terms(terms_d), basis.dim)
-            return _build_legendre_basis_general_cached(
-                basis.order, adj_key, basis.dim
-            )
-    elif basis.shift_vec is not None:
-        return _build_legendre_basis_cached(
-            basis.order,
-            basis.pde_order,
-            _quantize_sigma(basis.sigma_b),
-            tuple(-c for c in basis.shift_vec),
-            basis.dim,
+def _resolve_source_basis(bas: _o1.LegendreBasisSpec) -> _o1.LegendreBasisSpec:
+    if bas.pde_terms is not None and not _o1.is_self_adjoint_pde(
+        td := dict(bas.pde_terms)
+    ):
+        adj = _o1._quantize_pde_terms(_o1.adjoint_pde_terms(td), bas.dim)
+        return _pb._build_legendre_basis_key(bas.order, bas.dim, 0, 0.0, None, adj)
+    if bas.shift_vec is not None:
+        return _pb._build_legendre_basis_key(
+            bas.order, bas.dim, bas.pde_order, _tb._quantize_sigma(bas.sigma_b),
+            tuple(-c for c in bas.shift_vec), None,
         )
-    return basis
-
+    return bas
 
 def build_legendre_m2l_matrices(
-    parsed: ParsedTaylorKernel,
-    basis: LegendreBasisSpec,
-    d_arr: np.ndarray,
-    *,
-    source_basis: LegendreBasisSpec | None = None,
-    box_extent: float = 1.0,
+    parsed: Any, basis: _o1.LegendreBasisSpec, d_arr: np.ndarray, *,
+    source_basis: _o1.LegendreBasisSpec | None = None, box_extent: float = 1.0,
 ) -> np.ndarray:
     """Build exact M2L matrices ``T_all (M, n_tgt, n_src)`` in Legendre basis."""
-    if parsed.dim != basis.dim:
-        raise ValueError(
-            f"parsed.dim={parsed.dim} does not match basis.dim={basis.dim}"
-        )
     src = _resolve_source_basis(basis) if source_basis is None else source_basis
-    if src.dim != basis.dim:
-        raise ValueError(
-            f"source_basis.dim={src.dim} does not match basis.dim={basis.dim}"
-        )
-    pts_t, vp_t = _collocation_for_basis(basis)
-    pts_s, vp_s = (pts_t, vp_t) if src is basis else _collocation_for_basis(src)
-    return _collocation_m2l_matrices(
-        parsed,
-        pts_t,
-        vp_t,
-        pts_s,
-        vp_s,
-        d_arr,
-        box_extent,
+    if parsed.dim != basis.dim or src.dim != basis.dim:
+        raise ValueError(f"dim mismatch: {parsed.dim}, {basis.dim}, {src.dim}")
+    pt, vpt = _collocation_for_basis(basis)
+    ps, vps = (pt, vpt) if src is basis else _collocation_for_basis(src)
+    return _sv._collocation_m2l_matrices(
+        parsed, pt, vpt, ps, vps, d_arr, box_extent,
         is_complex=(parsed.is_complex or basis.is_complex or src.is_complex),
     )
 
-
 def eval_legendre_m2p_kernel_mat(
-    parsed: ParsedTaylorKernel,
-    basis: LegendreBasisSpec,
-    w_pts: np.ndarray,
-    box_extent: float,
+    parsed: Any, basis: _o1.LegendreBasisSpec, w_pts: np.ndarray, box_extent: float,
 ) -> np.ndarray:
     """Build derivative-free M2P matrix ``(N_pts, n_modes)`` in Legendre basis."""
-    pts, v_pinv = _collocation_for_basis(basis)
-    return _collocation_m2p_mat(
-        parsed,
-        pts,
-        v_pinv,
-        w_pts,
-        box_extent,
-        is_complex=(parsed.is_complex or basis.is_complex),
+    return _sv._collocation_pt_mat(
+        parsed, *_collocation_for_basis(basis), w_pts, box_extent,
+        is_complex=(parsed.is_complex or basis.is_complex), is_m2p=True,
     )
-
 
 def eval_legendre_p2l_kernel_mat(
-    parsed: ParsedTaylorKernel,
-    basis: LegendreBasisSpec,
-    w_pts: np.ndarray,
-    box_extent: float,
+    parsed: Any, basis: _o1.LegendreBasisSpec, w_pts: np.ndarray, box_extent: float,
 ) -> np.ndarray:
     """Build derivative-free P2L matrix ``(n_modes, N_pts)`` in Legendre basis."""
-    pts, v_pinv = _collocation_for_basis(basis)
-    return _collocation_p2l_mat(
-        parsed,
-        pts,
-        v_pinv,
-        w_pts,
-        box_extent,
-        is_complex=(parsed.is_complex or basis.is_complex),
+    return _sv._collocation_pt_mat(
+        parsed, *_collocation_for_basis(basis), w_pts, box_extent,
+        is_complex=(parsed.is_complex or basis.is_complex), is_m2p=False,
     )
 
-
-def _kernel_has_axis_refl_symmetry(parsed: ParsedTaylorKernel) -> bool:
-    """Return whether *parsed* has definite even/odd symmetry along every axis."""
+def _kernel_has_axis_refl_symmetry(parsed: Any) -> bool:
     if parsed.is_isotropic or parsed.kind in ("stokeslet", "elasticity"):
         return True
     if parsed.dim == 1:
         return parsed.is_isotropic
     try:
-        symbolic_kernel_axis_refl_signs(parsed)
+        _op.symbolic_kernel_axis_refl_signs(parsed)
     except ValueError:
         return False
     return True
 
-
-@lru_cache(maxsize=64)
-def _build_legendre_svd_ops_cached(
-    order: int,
-    parsed: ParsedTaylorKernel,
-    tol_key: float,
-    box_extent_key: float,
-    pde_terms_phys_key: tuple[tuple[tuple[int, ...], complex], ...] | None = None,
-) -> SVDOperators:
-    """Build and cache ``SVDOperators`` in the orthonormal Legendre basis."""
-    d, p = parsed.dim, int(order)
-    sigma_b = parsed.sigma_at_extent(box_extent_key)
-    if pde_terms_phys_key is not None:
-        scaled_0 = normalize_pde_terms(
-            dict(pde_terms_phys_key), dim=d, box_extent=box_extent_key
+def _build_pde_svd_ops_shared(
+    cache: dict[tuple[Any, ...], Any], tag: str, order: int, parsed: Any,
+    tol: float, box_extent: float,
+    pde_terms_phys: Mapping[tuple[int, ...], float | complex] | None, *,
+    build_general: Callable[[Any, float], Any],
+    build_default: Callable[[float], Any],
+    pack_swaps: Callable[[Any, Any, Any, float], tuple[np.ndarray, ...]],
+    m2l_builder: Callable[..., np.ndarray],
+) -> _op.SVDOperators:
+    d, p, tk = parsed.dim, int(order), float(f"{float(tol):.6g}")
+    pk = None if pde_terms_phys is None else _o1._quantize_pde_terms(
+        pde_terms_phys, d
+    )
+    eff = 1.0 if (parsed.is_homogeneous and pk is None) else float(
+        f"{float(box_extent):.12g}"
+    )
+    if (hit := cache.get(key := (tag, p, parsed, tk, eff, pk))) is not None:
+        return hit
+    if pk is not None:
+        s0 = _o1.normalize_pde_terms(dict(pk), dim=d, box_extent=eff)
+        sk0: Any = _o1._quantize_pde_terms(s0, d)
+        bas = build_general(sk0, eff)
+        ak0: Any = (
+            sk0 if _o1.is_self_adjoint_pde(s0)
+            else _o1._quantize_pde_terms(_o1.adjoint_pde_terms(s0), d)
         )
-        scaled_k0: tuple[tuple[tuple[int, ...], complex], ...] | None = (
-            _quantize_pde_terms(scaled_0, d)
-        )
-        basis = _build_legendre_basis_general_cached(p, scaled_k0, d)
-        adj_k0 = (
-            scaled_k0
-            if is_self_adjoint_pde(scaled_0)
-            else _quantize_pde_terms(adjoint_pde_terms(scaled_0), d)
-        )
-    else:
-        scaled_k0 = adj_k0 = None
-        basis = build_legendre_basis(
-            p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=d
-        )
-
-    use_full = False
-    if pde_terms_phys_key is not None:
-        use_full = (
-            (not basis.has_full_orthant_parity)
-            or (adj_k0 != scaled_k0)
+        use_f = (
+            (not bas.has_full_orthant_parity) or (ak0 != sk0)
             or (not _kernel_has_axis_refl_symmetry(parsed))
         )
-    elif (
-        d in (2, 3)
-        and not parsed.is_isotropic
-        and parsed.kind == "symbolic"
-        and not _kernel_has_axis_refl_symmetry(parsed)
-    ):
-        use_full = True
-
-    def _axis_bases(ax: int) -> tuple[LegendreBasisSpec, LegendreBasisSpec]:
-        if scaled_k0 is None:
-            return basis, basis
-        bt = _build_legendre_basis_general_cached(
-            p, _rotate_pde_terms(scaled_k0, ax, d), d
+    else:
+        sk0 = ak0 = None
+        bas = build_default(eff)
+        use_f = (
+            d in (2, 3) and not parsed.is_isotropic and parsed.kind == "symbolic"
+            and not _kernel_has_axis_refl_symmetry(parsed)
         )
-        assert adj_k0 is not None
-        bs = (
-            bt
-            if adj_k0 == scaled_k0
-            else _build_legendre_basis_general_cached(
-                p, _rotate_pde_terms(adj_k0, ax, d), d
-            )
+
+    def _ab(ax: int) -> tuple[Any, Any]:
+        if sk0 is None:
+            return bas, bas
+        bt = build_general(_o1._rotate_pde_terms(sk0, ax, d), eff)
+        bs = bt if ak0 == sk0 else build_general(
+            _o1._rotate_pde_terms(ak0, ax, d), eff
         )
         return bt, bs
 
-    if d in (2, 3):
-        if scaled_k0 is not None:
-            assert adj_k0 is not None
-            wt = _build_legendre_axis_swaps_general_cached(p, scaled_k0, d)
-            ws = (
-                wt
-                if adj_k0 == scaled_k0
-                else _build_legendre_axis_swaps_general_cached(p, adj_k0, d)
-            )
-        else:
-            wt = build_legendre_axis_swaps(
-                p, pde_order=parsed.pde_order, sigma_b=sigma_b, dim=d
-            )
-            ws = wt
-        swaps = (
-            _pack_svd_axis_swaps(3, ws[0], ws[1], wt[0].T, wt[1].T, prefix="leg_svd")
-            if d == 3
-            else _pack_svd_axis_swaps(
-                2, ws[0], None, wt[0].T, None, prefix="leg_svd"
-            )
-        )
-    else:
-        swaps = _pack_svd_axis_swaps(1, None, None, None, None, prefix="leg_svd")
-
-    return _assemble_svd_operators(
-        basis=basis,
-        parsed=parsed,
-        tol_key=tol_key,
-        box_extent_key=box_extent_key,
-        m2l_builder=build_legendre_m2l_matrices,
-        swaps_packed=swaps,
-        use_full_signed=use_full,
-        axis_bases_fn=_axis_bases,
-        has_custom_pde=(scaled_k0 is not None),
+    res = _sv._assemble_svd_operators(
+        basis=bas, parsed=parsed, tol_key=tk, box_extent_key=eff,
+        m2l_builder=m2l_builder, swaps_packed=pack_swaps(bas, sk0, ak0, eff),
+        use_full_signed=use_f, axis_bases_fn=_ab, has_custom_pde=(sk0 is not None),
     )
-
+    return _tb._cache_put(cache, key, res, maxsize=64)
 
 def build_legendre_svd_operators(
-    order: int,
-    parsed: ParsedTaylorKernel,
-    *,
-    tol: float = 1e-9,
-    box_extent: float = 1.0,
+    order: int, parsed: Any, *, tol: float = 1e-9, box_extent: float = 1.0,
     pde_terms_phys: Mapping[tuple[int, ...], float | complex] | None = None,
-) -> SVDOperators:
+) -> _op.SVDOperators:
     """Return cached ``SVDOperators`` in :class:`LegendreBasisSpec`."""
-    terms_key = (
-        _quantize_pde_terms(pde_terms_phys, parsed.dim)
-        if pde_terms_phys is not None
-        else None
-    )
-    eff_ext = (
-        1.0
-        if (parsed.is_homogeneous and terms_key is None)
-        else float(f"{float(box_extent):.12g}")
-    )
-    return _build_legendre_svd_ops_cached(
-        int(order), parsed, float(f"{float(tol):.6g}"), eff_ext, terms_key
-    )
+    d, p = parsed.dim, int(order)
 
+    def _sw(_b: Any, sk0: Any, ak0: Any, eff: float) -> tuple[np.ndarray, ...]:
+        if sk0 is not None:
+            wt = _tr._axis_swaps_for_key(p, d, 0, 0.0, sk0)
+            ws = wt if ak0 == sk0 else _tr._axis_swaps_for_key(p, d, 0, 0.0, ak0)
+        else:
+            sig = _tb._quantize_sigma(parsed.sigma_at_extent(eff))
+            wt = ws = _tr._axis_swaps_for_key(p, d, parsed.pde_order, sig, None)
+        return _sv._pack_axis_swaps_for_dim(
+            d, ws, wt, prefix="leg_svd", transpose_tgt=True
+        )
+
+    return _build_pde_svd_ops_shared(
+        _LEG_SVD_CACHE, "leg", p, parsed, tol, box_extent, pde_terms_phys,
+        build_general=lambda k, _: _pb._build_legendre_basis_key(
+            p, d, 0, 0.0, None, k
+        ),
+        build_default=lambda eff: _pb.build_legendre_basis(
+            p, pde_order=parsed.pde_order,
+            sigma_b=parsed.sigma_at_extent(eff), dim=d,
+        ),
+        pack_swaps=_sw, m2l_builder=build_legendre_m2l_matrices,
+    )
 
 def select_adaptive_orders_by_level(
-    nlevels: int,
-    root_extent: float,
-    *,
-    tol: float,
-    kind: str = "laplace",
-    param: float = 0.0,
-    dim: int = 3,
-    min_order: int = 4,
-    max_order: int = 48,
+    nlevels: int, root_extent: float, *, tol: float, kind: str = "laplace",
+    param: float = 0.0, dim: int = 3, min_order: int = 4, max_order: int = 48,
 ) -> tuple[int, ...]:
     """Select per-level expansion orders :math:`p(L)` for ``L = 0..nlevels-1``."""
-    nlev = int(nlevels)
-    if nlev < 1:
+    if (nl := int(nlevels)) < 1:
         raise ValueError(f"nlevels must be >= 1, got {nlevels!r}")
-    d = _check_taylor_dim(dim)
-    tol_f = max(float(tol), 1e-13)
-    log_eps = max(2.0, -math.log10(tol_f))
-    p_lap = select_taylor_m2l_order(tol_f, kind="laplace", param_b=0.0, dim=d)
-    orders: list[int] = []
-    for lev in range(nlev):
-        eff_lev = max(lev, min(2, nlev - 1))
-        kb = abs(float(param)) * float(root_extent) * (0.5**eff_lev)
+    d, tf = _tb._check_taylor_dim(dim), max(float(tol), 1e-13)
+    le = max(2.0, -math.log10(tf))
+    p0 = _op.select_taylor_m2l_order(tf, kind="laplace", param_b=0.0, dim=d)
+    ap = abs(float(param)) * float(root_extent)
+    out = []
+    for lev in range(nl):
+        kb = ap * (0.5 ** max(lev, min(2, nl - 1)))
         if kind == "helmholtz" and kb > 0.0:
             kr = 0.5 * math.sqrt(float(d)) * kb
-            p_l = p_lap + math.ceil(1.15 * kr + 0.35 * (kr ** (1.0 / 3.0)) * log_eps)
+            pl = p0 + math.ceil(1.15 * kr + 0.35 * (kr ** (1.0 / 3.0)) * le)
         elif kind == "yukawa" and kb > 0.5:
-            p_l = p_lap + min(8, math.ceil(0.35 * kb))
+            pl = p0 + min(8, math.ceil(0.35 * kb))
         else:
-            p_l = p_lap
-        orders.append(max(int(min_order), min(int(max_order), int(p_l))))
-    return tuple(orders)
-
-
-#: Default switch order above which ``basis="auto"`` selects ``"legendre"``.
-AUTO_LEGENDRE_ORDER_THRESHOLD: int = 18
-
-#: Default wavenumber threshold above which ``basis="auto"`` selects ``"legendre"``.
-AUTO_LEGENDRE_KB_THRESHOLD: float = 3.0
-
+            pl = p0
+        out.append(max(int(min_order), min(int(max_order), int(pl))))
+    return tuple(out)
 
 def resolve_basis_kind(
-    basis: str,
-    *,
-    max_order: int,
-    max_param_b: float = 0.0,
-    tol: float = 1e-9,
-    has_adaptive_orders: bool = False,
-    has_custom_pde: bool = False,
-    pde: Any = None,
-    dim: int = 3,
-    pde_kwargs: dict[str, Any] | None = None,
+    basis: str, *, max_order: int, max_param_b: float = 0.0, tol: float = 1e-9,
+    has_adaptive_orders: bool = False, has_custom_pde: bool = False,
+    pde: Any = None, dim: int = 3, pde_kwargs: dict[str, Any] | None = None,
 ) -> str:
     """Resolve ``basis in ('monomial', 'legendre', 'recurrence', 'auto')``."""
-    b = str(basis).strip().lower()
-    if b in ("monomial", "legendre", "recurrence"):
+    if (b := str(basis).strip().lower()) in ("monomial", "legendre", "recurrence"):
         return b
     if b != "auto":
         raise ValueError(
-            f"unknown basis={basis!r}; expected 'monomial', 'legendre', "
-            "'recurrence', or 'auto'"
+            f"unknown basis={basis!r}; expected monomial/legendre/recurrence/auto"
         )
     if pde is not None and int(dim) in (2, 3):
         from volumential.fmm.pde_recurrence.symmetry import select_pde_basis
 
         return select_pde_basis(
-            pde,
-            order=int(max_order),
-            dim=int(dim),
-            domain="cube",
+            pde, order=int(max_order), dim=int(dim), domain="cube",
             **(pde_kwargs or {}),
         )
-    if (
-        has_custom_pde
-        or has_adaptive_orders
+    return "legendre" if (
+        has_custom_pde or has_adaptive_orders
         or int(max_order) >= AUTO_LEGENDRE_ORDER_THRESHOLD
-        or float(max_param_b) >= AUTO_LEGENDRE_KB_THRESHOLD
-        or float(tol) < 1e-10
-    ):
-        return "legendre"
-    return "monomial"
+        or float(max_param_b) >= AUTO_LEGENDRE_KB_THRESHOLD or float(tol) < 1e-10
+    ) else "monomial"

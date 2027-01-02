@@ -54,17 +54,57 @@ if TYPE_CHECKING:
     import pyopencl.array
 
 _TailEntry = tuple[
-    "pyopencl.array.Array",
-    _ParitySparseMatrixDev,
-    "pyopencl.array.Array",
-    "pyopencl.array.Array | None",
+    "pyopencl.array.Array", _ParitySparseMatrixDev,
+    "pyopencl.array.Array", "pyopencl.array.Array | None",
 ]
+
+
+def _build_decode_slices(
+    self: Any, extra_tail_by_lev: dict[int, Any] | None, *, host: bool = False
+) -> list[tuple[str, int, Any, Any, Any, list[Any]]]:
+    if self.is_homogeneous:
+        tails = list(extra_tail_by_lev.values()) if extra_tail_by_lev else []
+        gidx = self._tgt_gidx_c_host if host else None
+        return [("y_oct_h", self.plan.n_tboxes, self._V_H_oct_unit_dev,
+                 None, gidx, tails)]
+    pos_map = self._nc_tgt_pos_by_lev_host if host else self._tgt_pos_by_lev_dev
+    gidx_map = self._nc_tgt_gidx_by_lev_host if host else self._tgt_gidx_by_lev_dev
+    out = []
+    for lv in self._active_tgt_levels:
+        if extra_tail_by_lev and lv in extra_tail_by_lev:
+            ti, tp, pos, tg = extra_tail_by_lev[lv]
+            tlv = [(ti, tp, None, tg)]
+        else:
+            pos, tg, tlv = pos_map[lv], gidx_map[lv], []
+        out.append((
+            f"y_oct_lv_{lv}", int(pos.size), self._V_H_oct_by_lev_dev[lv],
+            pos, tg, tlv,
+        ))
+    return out
+
+
+def _build_up_slices(
+    self: Any, st: _TargetKernelState, *, host: bool = False,
+    tbox_up_scale: Any = None,
+) -> list[tuple[str, int, Any, Any, Any, Any, list[Any]]]:
+    if self.is_homogeneous:
+        s_idx = self._nc_tbox_active_host if host else self._tbox_active_dev
+        bsc = tbox_up_scale if host else st.tbox_up_scale_dev
+        gidx = self._tgt_gidx_c_host if host else None
+        return [("y_oct_up", st.plan.n_tboxes, st.S_up_oct_unit,
+                 s_idx, bsc, gidx, [])]
+    act_map = self._nc_tgt_act_by_lev_host if host else self._tgt_act_by_lev_dev
+    gidx_map = self._nc_tgt_gidx_by_lev_host if host else self._tgt_gidx_by_lev_dev
+    return [
+        (f"y_oct_up_{lv}", int(act_map[lv].size), st.S_up_oct_by_lev[lv],
+         act_map[lv], None, gidx_map[lv], [])
+        for lv in self._active_tgt_levels
+    ]
 
 
 def _fp16_round_dev(
     q: Any, arr: Any, tf: Any, alloc: Any, wait_for: list[Any] | None = None
 ) -> tuple[Any, Any]:
-    """Round-trip *arr* through per-box FP16 scaling on device."""
     bits, sc, evt = per_box_rescale_device(
         q, arr, transform=tf, wait_for=wait_for, allocator=alloc
     )
@@ -78,10 +118,8 @@ def _fp16_round_dev(
 def _round_leaf_f_flat(
     self: Any, f_flat: pyopencl.array.Array, n_rows: int, evt: cl.Event
 ) -> tuple[pyopencl.array.Array, cl.Event]:
-    """Apply optional FP16 leaf round-trip or dtype cast to gathered leaf data."""
     cl, cla = _require_pyopencl()
     q, tf, alloc = self.wrangler.queue, self.config.transform, self._mem_pool
-
     if self._use_fp16_storage and n_rows > 0:
         self._last_precision_fallback_reason = None
         if np.dtype(f_flat.dtype) == np.dtype(np.float32):
@@ -100,14 +138,13 @@ def _round_leaf_f_flat(
                 cl.enqueue_marker(q),
             )
         tiny = float(np.finfo(np.float32).tiny)
-        f32_h = np.where(np.abs(fh) >= tiny, fh, 0.0).astype(np.float32)
-        f32 = cla.to_device(q, np.ascontiguousarray(f32_h))
+        f32 = cla.to_device(
+            q, np.ascontiguousarray(np.where(np.abs(fh) >= tiny, fh, 0.0), np.float32)
+        )
         return _fp16_round_dev(q, f32.reshape(n_rows, self.n_q), tf, alloc)
-
     if self._use_fp16_complex_leaf and n_rows > 0:
         evt.wait()
-        fh = f_flat.get(queue=q).reshape(n_rows, self.n_q)
-        recs = []
+        fh, recs = f_flat.get(queue=q).reshape(n_rows, self.n_q), []
         for part in (np.real(fh), np.imag(fh)):
             rp, ep = _fp16_round_dev(
                 q, np.ascontiguousarray(part, dtype=np.float32), tf, alloc
@@ -116,7 +153,6 @@ def _round_leaf_f_flat(
             recs.append(rp.get(queue=q))
         c_h = np.ascontiguousarray(recs[0] + 1j * recs[1], dtype=np.complex64)
         return cla.to_device(q, c_h), cl.enqueue_marker(q)
-
     if np.dtype(f_flat.dtype) != self.dtype:
         evt.wait()
         f_flat = f_flat.with_queue(q).astype(self.dtype, queue=q)
@@ -128,7 +164,6 @@ def _encode_src_modes_impl(
     self: Any, values_dev: pyopencl.array.Array, *,
     is_weighted: bool, batched: bool = False,
 ) -> tuple[pyopencl.array.Array, pyopencl.array.Array, cl.Event]:
-    """Unified single-RHS and multi-RHS separable Chebyshev source encoder."""
     _, cla = _require_pyopencl()
     q, tf, alloc = self.wrangler.queue, self.config.transform, self._mem_pool
     vals_kn = values_dev if batched else values_dev.reshape(1, int(values_dev.size))
@@ -145,20 +180,17 @@ def _encode_src_modes_impl(
         transform=tf, wait_for=[evt], allocator=alloc,
     )
     del f_flat
-    raw_sh = (n_act, n_rhs, self.n_src_raw) if batched else (n_act, self.n_src_raw)
-    src_raw = cla.empty(q, raw_sh, dtype=self.dtype, allocator=alloc)
-    ex_fn = run_extract_modes_batch if batched else run_extract_modes
-    cheb_sh = (n_act, n_rhs, self.n_q) if batched else (n_act, self.n_q)
-    evt = ex_fn(
-        q, cheb_nd.reshape(cheb_sh), self._mode_flat_idx_dev, src_raw,
+    sh = lambda m: (n_act, n_rhs, m) if batched else (n_act, m)  # noqa: E731
+    src_raw = cla.empty(q, sh(self.n_src_raw), dtype=self.dtype, allocator=alloc)
+    evt = (run_extract_modes_batch if batched else run_extract_modes)(
+        q, cheb_nd.reshape(sh(self.n_q)), self._mode_flat_idx_dev, src_raw,
         box_scale_dev=self._act_inv_vol_dev if is_weighted else None,
         transform=tf, wait_for=[evt],
     )
     del cheb_nd
     if self._p_act_parity is None:
         return src_raw, src_raw, evt
-    act_sh = (n_act, n_rhs, self.n_src) if batched else (n_act, self.n_src)
-    src_act = cla.empty(q, act_sh, dtype=self.dtype, allocator=alloc)
+    src_act = cla.empty(q, sh(self.n_src), dtype=self.dtype, allocator=alloc)
     evt = self._run_parity_matvec(
         src_raw.reshape(n_tot, self.n_src_raw) if batched else src_raw,
         self._p_act_parity,
@@ -177,7 +209,6 @@ def _run_parity_matvec_impl(
     out_scale_dev: pyopencl.array.Array | None = None,
     accumulate: bool = False, wait_for: list[cl.Event] | None = None,
 ) -> cl.Event:
-    """Execute a parity-blocked CSR matvec via Loopty ``pde_parity_matvec*``."""
     br = (
         self._get_box_range(n_boxes)
         if (src_idx_dev is None or dst_idx_dev is None) else None
@@ -199,7 +230,6 @@ def _run_octant_butterfly_scatter_impl(
     oct_meta: _OctantButterflyMeta | None = None,
     wait_for: list[cl.Event] | None = None,
 ) -> cl.Event:
-    """Reconstruct ``q^d`` GL nodes from positive-octant parity sectors."""
     return run_octant_butterfly_scatter(
         self.wrangler.queue, y_oct_dev,
         self._oct_meta if oct_meta is None else oct_meta,
@@ -216,7 +246,6 @@ def _octant_matvec_scatter(
     oct_meta: _OctantButterflyMeta | None = None,
     dtype: np.dtype[Any] | None = None,
 ) -> cl.Event:
-    """Run parity matvec(s) + optional tails + octant butterfly scatter."""
     _, cla = _require_pyopencl()
     q, alloc = self.wrangler.queue, self._mem_pool
     om = self._oct_meta if oct_meta is None else oct_meta
@@ -227,9 +256,8 @@ def _octant_matvec_scatter(
     for n_b, pmat, s_idx, bsc, gidx, tails in slices:
         n_bk = n_b * k_rhs
         y_sh = (n_b, k_rhs, n_oct) if batched else (n_b, n_oct)
-        y_oct = (
-            cla.empty(q, y_sh, dtype=dt, allocator=alloc)
-            if pmat is not None else cla.zeros(q, y_sh, dtype=dt, allocator=alloc)
+        y_oct = (cla.empty if pmat is not None else cla.zeros)(
+            q, y_sh, dtype=dt, allocator=alloc
         )
         y_flat = y_oct.reshape(n_bk, n_oct) if batched else y_oct
         if pmat is not None:
@@ -249,11 +277,10 @@ def _octant_matvec_scatter(
         for ti, tp, tgt_p, _ in tails:
             n_t = int(tgt_p.size) * k_rhs if tgt_p is not None else n_bk
             dst = (
-                (
+                self._get_box_range(n_t) if tgt_p is None else (
                     self._get_batch_box_indices(tgt_p, int(tgt_p.size), k_rhs)
                     if batched else tgt_p
                 )
-                if tgt_p is not None else self._get_box_range(n_t)
             )
             evt = self._run_parity_matvec(
                 ti.reshape(n_t, tp.n_in) if batched else ti, tp, y_flat,
@@ -280,30 +307,15 @@ def _decode_u_H_to_pot_impl(
     accumulate: bool, extra_tail_by_lev: dict[int, _TailEntry] | None,
     wait_for: list[cl.Event], batched: bool = False,
 ) -> cl.Event:
-    """Unified single-RHS and multi-RHS ``u_H`` + optional tail decoder."""
     n_rhs = int(u_H.shape[1]) if batched else None
-    k_rhs = 1 if n_rhs is None else n_rhs
     u_flat = (
-        u_H.reshape(self.plan.n_tboxes * k_rhs, self.n_tgt_H) if batched else u_H
+        u_H.reshape(self.plan.n_tboxes * (n_rhs or 1), self.n_tgt_H)
+        if batched else u_H
     )
-    if self.is_homogeneous:
-        tails = list(extra_tail_by_lev.values()) if extra_tail_by_lev else []
-        slices = [
-            (self.plan.n_tboxes, self._V_H_oct_unit_dev, None, None, None, tails)
-        ]
-    else:
-        slices = []
-        for lv in self._active_tgt_levels:
-            if extra_tail_by_lev and lv in extra_tail_by_lev:
-                ti, tp, tgt_p, tg = extra_tail_by_lev[lv]
-                tlv = [(ti, tp, None, tg)]
-            else:
-                tgt_p, tg, tlv = (
-                    self._tgt_pos_by_lev_dev[lv], self._tgt_gidx_by_lev_dev[lv], []
-                )
-            slices.append(
-                (int(tgt_p.size), self._V_H_oct_by_lev_dev[lv], tgt_p, None, tg, tlv)
-            )
+    slices = [
+        (nb, pm, s_idx, None, tg, tl)
+        for _, nb, pm, s_idx, tg, tl in _build_decode_slices(self, extra_tail_by_lev)
+    ]
     evt = _merge_events(self.wrangler.queue, extra=wait_for)
     return _octant_matvec_scatter(
         self, u_flat, pot_dev, slices, accumulate=accumulate, n_rhs=n_rhs, evt=evt
@@ -315,7 +327,6 @@ def _decode_extra_tail_impl(
     pot_dev: pyopencl.array.Array, oct_meta: _OctantButterflyMeta, *,
     dtype: np.dtype[Any], wait_for: list[cl.Event],
 ) -> cl.Event:
-    """Decode standalone per-level octant tail contributions into *pot_dev*."""
     evt = _merge_events(self.wrangler.queue, extra=wait_for)
     slices = (
         [(self.plan.n_tboxes, None, None, None, None,
@@ -335,7 +346,6 @@ def _dispatch_single_list1(
     self: Any, st: _TargetKernelState, src_act_dev: pyopencl.array.Array,
     box_disp_mass: pyopencl.array.Array | None, wait_for: list[cl.Event] | None,
 ) -> tuple[pyopencl.array.Array, cl.Event]:
-    """Dispatch single-RHS compressed List 1 across orbit/stream/SVD/CSR modes."""
     _, cla = _require_pyopencl()
     q, alloc, plan, tf = (
         self.wrangler.queue, self._mem_pool, st.plan, self.config.transform
@@ -345,7 +355,7 @@ def _dispatch_single_list1(
         "pair_sbox_dev": plan.pair_sbox_dev, "n_pairs": plan.n_pairs,
         "wait_for": wait_for,
     }
-    g_thresh = self.config.list1_stream_gemm_threshold_bytes
+    g_th = self.config.list1_stream_gemm_threshold_bytes
     if st.orbit_tables is not None and st.orbit_plan is not None:
         u_f = cla.empty(
             q, (plan.n_tboxes + st.orbit_plan.pad_rows, self.n_tgt_H),
@@ -374,13 +384,13 @@ def _dispatch_single_list1(
             evt = run_streamed_list1(
                 q, src_act_dev, st.T_cases_T_host, st.stream_plan, u_f,
                 svd_factors=st.svd_factors, transform=tf,
-                gemm_threshold_bytes=g_thresh, allocator=alloc, **dkw,
+                gemm_threshold_bytes=g_th, allocator=alloc, **dkw,
             )
         elif st.svd_factors is not None:
             evt = run_resident_hybrid_list1(
                 q, src_act_dev, st.T_cases_T_dev, st.stream_plan, u_f,
                 svd_factors=st.svd_factors, transform=tf,
-                gemm_threshold_bytes=g_thresh, allocator=alloc, **dkw,
+                gemm_threshold_bytes=g_th, allocator=alloc, **dkw,
             )
         else:
             assert (
@@ -394,12 +404,10 @@ def _dispatch_single_list1(
 
     assert (
         st.T_cases_T_dev is not None and not isinstance(st.T_cases_T_dev, dict)
+        and plan.csr_starts_dev is not None and plan.pair_sbox_dev is not None
+        and st.pair_cid_dev is not None and st.pair_scale_dev is not None
     )
-    assert plan.csr_starts_dev is not None and plan.pair_sbox_dev is not None
-    assert st.pair_cid_dev is not None and st.pair_scale_dev is not None
-    u_H = cla.empty(
-        q, (plan.n_tboxes, self.n_tgt_H), dtype=self.dtype, allocator=alloc
-    )
+    u_H = cla.empty(q, (plan.n_tboxes, self.n_tgt_H), self.dtype, allocator=alloc)
     evt = run_compressed_list1_csr(
         q, src_act_dev, st.T_cases_T_dev, plan.csr_starts_dev, plan.pair_sbox_dev,
         st.pair_cid_dev, st.pair_scale_dev, u_H, n_pairs=plan.n_pairs,
@@ -414,7 +422,6 @@ def _eval_direct_target_impl(
     src_act: pyopencl.array.Array, pot_dev: pyopencl.array.Array, *,
     defer_decode: bool, evt: cl.Event, batched: bool = False,
 ) -> tuple[pyopencl.array.Array | None, cl.Event]:
-    """Unified single-RHS and multi-RHS online ``u_p`` + List 1 evaluation."""
     cl, cla = _require_pyopencl()
     q, alloc, plan, tf = (
         self.wrangler.queue, self._mem_pool, st.plan, self.config.transform
@@ -425,29 +432,19 @@ def _eval_direct_target_impl(
         src_raw.reshape(plan.n_active_boxes * k_rhs, self.n_src_raw)
         if batched else src_raw
     )
-    up_slices = (
-        [(plan.n_tboxes, st.S_up_oct_unit, self._tbox_active_dev,
-          st.tbox_up_scale_dev, None, [])]
-        if self.is_homogeneous else [
-            (int(self._tgt_act_by_lev_dev[lv].size), st.S_up_oct_by_lev[lv],
-             self._tgt_act_by_lev_dev[lv], None, self._tgt_gidx_by_lev_dev[lv], [])
-            for lv in self._active_tgt_levels
-        ]
-    )
+    up_slices = [s[1:] for s in _build_up_slices(self, st)]
     evt = _octant_matvec_scatter(
         self, src_flat, pot_dev, up_slices, accumulate=False, n_rhs=n_rhs, evt=evt
     )
-
     dm: pyopencl.array.Array | None = None
     if st.disp_w_src_dev is not None:
         assert st.disp_source_factor_dev is not None
         dm_sh = (plan.n_active_boxes, k_rhs) if batched else (plan.n_active_boxes,)
-        dm_arr = cla.empty(q, dm_sh, dtype=self.dtype, allocator=alloc)
+        dm = cla.empty(q, dm_sh, dtype=self.dtype, allocator=alloc)
         evt = (run_box_disp_mass_batch if batched else run_box_disp_mass)(
             q, src_act, st.disp_w_src_dev, st.disp_source_factor_dev,
-            dm_arr, transform=tf, wait_for=[evt],
+            dm, transform=tf, wait_for=[evt],
         )
-        dm = dm_arr
 
     if not batched:
         u_H, evt = _dispatch_single_list1(self, st, src_act, dm, [evt])
@@ -458,8 +455,7 @@ def _eval_direct_target_impl(
             "wait_for": [evt],
         }
         u_H = cla.empty(
-            q, (plan.n_tboxes, k_rhs, self.n_tgt_H), dtype=self.dtype,
-            allocator=alloc,
+            q, (plan.n_tboxes, k_rhs, self.n_tgt_H), self.dtype, allocator=alloc
         )
         if st.orbit_tables is not None and st.orbit_plan is not None:
             evt = run_orbit_resident_list1_batch(
@@ -469,8 +465,7 @@ def _eval_direct_target_impl(
             )
         elif (
             st.stream_plan is not None
-            and st.T_cases_fp16_bits is None
-            and st.svd_factors is None
+            and st.T_cases_fp16_bits is None and st.svd_factors is None
         ):
             evt = run_case_list1_batch(
                 q, src_act, st.T_cases_T_dev, st.T_cases_T_host, st.stream_plan,
@@ -479,9 +474,7 @@ def _eval_direct_target_impl(
         else:
             evt.wait()
             src_h = src_act.get(queue=q)
-            u_H_h = np.empty(
-                (plan.n_tboxes, k_rhs, self.n_tgt_H), dtype=self.dtype
-            )
+            u_H_h = np.empty((plan.n_tboxes, k_rhs, self.n_tgt_H), self.dtype)
             disp_h = dm.get(queue=q) if dm is not None else None
             for k_i in range(k_rhs):
                 s_k = cla.to_device(
@@ -515,7 +508,6 @@ def _eval_direct_target_impl(
 def _get_batch_box_indices_impl(
     self: Any, base_idx_dev: pyopencl.array.Array | None, n_boxes: int, n_rhs: int
 ) -> pyopencl.array.Array:
-    """Expand ``base_idx`` to interleaved ``(b, k) -> base_idx[b]*K + k``."""
     if base_idx_dev is None:
         return self._get_box_range(n_boxes * n_rhs)
     key = (_array_layout_cache_token(base_idx_dev), int(n_boxes), int(n_rhs))
@@ -524,10 +516,8 @@ def _get_batch_box_indices_impl(
         return cached
     _, cla = _require_pyopencl()
     q = self.wrangler.queue
-    base_h = base_idx_dev.get(queue=q).astype(np.int64, copy=False)
-    exp = (
-        base_h[:, None] * np.int64(n_rhs) + np.arange(n_rhs, dtype=np.int64)[None, :]
-    ).ravel()
+    bh = base_idx_dev.get(queue=q).astype(np.int64, copy=False)
+    exp = (bh[:, None] * np.int64(n_rhs) + np.arange(n_rhs, dtype=np.int64)).ravel()
     arr_dev = cla.to_device(q, _compact_index_array(exp))
     _weak_cache_put(self._batch_idx_cache, key, arr_dev, (base_idx_dev,))
     return arr_dev
@@ -536,7 +526,6 @@ def _get_batch_box_indices_impl(
 def _get_batch_box_scales_impl(
     self: Any, base_scale_dev: pyopencl.array.Array, n_rhs: int
 ) -> pyopencl.array.Array:
-    """Repeat per-box scale vector across ``n_rhs`` contiguous RHS slots."""
     key = (_array_layout_cache_token(base_scale_dev), int(n_rhs))
     hit, cached = _weak_cache_get(self._batch_scale_cache, key)
     if hit:
@@ -553,7 +542,6 @@ def _get_batch_box_scales_impl(
 def _normalize_batch_rhs_input_impl(
     self: Any, arr: Any, *, rhs_axis: int
 ) -> tuple[pyopencl.array.Array, bool, bool]:
-    """Normalize a 2D multi-RHS density array to contiguous ``(K, n_pts)``."""
     if rhs_axis not in (0, 1, -1):
         raise ValueError(f"rhs_axis must be 0 or -1 (or 1), got {rhs_axis!r}")
     _, cla = _require_pyopencl()
@@ -561,8 +549,7 @@ def _normalize_batch_rhs_input_impl(
     a_use: Any = arr.with_queue(q) if is_dev else np.asarray(arr)
     if a_use.ndim != 2:
         raise ValueError(
-            f"multi-RHS input must be 2D of shape (K, N) or (N, K), "
-            f"got {a_use.shape}"
+            f"multi-RHS input must be 2D of shape (K, N) or (N, K), got {a_use.shape}"
         )
     if is_dev and not is_tr and a_use.flags.c_contiguous:
         return a_use, True, False

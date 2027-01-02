@@ -56,22 +56,16 @@ from volumential.fmm.taylor_m2l.rsr_m2m import (
 def _eval_monomial_m2p_or_p2l(
     pk: Any, bas: TaylorBasisSpec, w_pts: np.ndarray, ext: float, *, is_m2p: bool
 ) -> np.ndarray:
-    """Evaluate monomial M2P ``(N, n_modes)`` or P2L ``(n_modes, N)`` matrix."""
-    d = bas.dim
     f_arr = eval_kernel_taylor_derivatives(
         pk, w_pts if is_m2p else -w_pts, bas.order, box_extent=ext
     )
-    ci, degs = np.asarray(bas.comp_ids, dtype=np.int32), bas.degrees
-    facts = np.array(
-        [math.factorial(k) for k in range(bas.order + 1)], dtype=np.float64
+    ci, degs = np.asarray(bas.comp_ids, np.int32), bas.degrees
+    facts = np.array([math.factorial(k) for k in range(bas.order + 1)], np.float64)
+    mult = (
+        (bas.rho**degs) * np.prod(facts[ci], axis=1) * bas.b_norms
+        * (((-1.0) ** degs) if is_m2p else 1.0)
     )
-    fp = facts[ci[:, 0]]
-    for ax in range(1, d):
-        fp = fp * facts[ci[:, ax]]
-    mult = (bas.rho**degs) * fp * bas.b_norms
-    if is_m2p:
-        mult = ((-1.0) ** degs) * mult
-    sl = f_arr[(*(ci[:, ax] for ax in range(d)), slice(None))]
+    sl = f_arr[(*(ci[:, ax] for ax in range(bas.dim)), slice(None))]
     out = sl.T * mult[None, :] if is_m2p else sl * mult[:, None]
     return np.ascontiguousarray(out)
 
@@ -92,7 +86,6 @@ _L34_DISPATCH: tuple[
 def _eval_l34_kernel_mat(
     self: Any, basis: Any, w_pts: np.ndarray, box_extent: float, *, is_m2p: bool
 ) -> np.ndarray:
-    """Dispatch M2P or P2L kernel matrix construction across basis types."""
     for cls, fn_m2p, fn_p2l in _L34_DISPATCH:
         if isinstance(basis, cls):
             return (fn_m2p if is_m2p else fn_p2l)(
@@ -106,47 +99,42 @@ def _eval_l34_kernel_mat(
 def _eval_taylor_m2p_kernel_mat_impl(
     self: Any, basis: Any, w_pts: np.ndarray, box_extent: float
 ) -> np.ndarray:
-    """Build exact M2P matrix ``(N_pts, n_modes)`` from *basis* to *w_pts*."""
     return _eval_l34_kernel_mat(self, basis, w_pts, box_extent, is_m2p=True)
 
 
 def _eval_taylor_p2l_kernel_mat_impl(
     self: Any, basis: Any, w_pts: np.ndarray, box_extent: float
 ) -> np.ndarray:
-    """Build exact P2L matrix ``(n_modes, N_pts)`` from *w_pts* to *basis*."""
     return _eval_l34_kernel_mat(self, basis, w_pts, box_extent, is_m2p=False)
 
 
 def _unequal_rel_offset(
     c_hi: np.ndarray, c_lo: np.ndarray, delta: int, d: int
 ) -> tuple[float, tuple[int, ...], np.ndarray]:
-    """Compute canonical ``(scale_rel, off_num, center_rel)`` for unequal pair."""
     if delta >= 0:
         sr = float(1 << delta)
         off = tuple(
             int((2 * int(c_hi[a]) + 1) * (1 << delta) - (2 * int(c_lo[a]) + 1))
             for a in range(d)
         )
-        return sr, off, np.array(off, dtype=np.float64) * 0.5
+        return sr, off, np.array(off, np.float64) * 0.5
     sr = 0.5 ** (-delta)
     off = tuple(
         int(2 * int(c_hi[a]) + 1 - (1 << (-delta)) * (2 * int(c_lo[a]) + 1))
         for a in range(d)
     )
-    return sr, off, np.array(off, dtype=np.float64) * (0.5 * sr)
+    return sr, off, np.array(off, np.float64) * (0.5 * sr)
 
 
 def _build_canonical_box_gidx_impl(
     self: Any, box_ids_host: np.ndarray, *, is_source: bool
 ) -> np.ndarray:
-    """Build canonical ``(n_boxes, q^d)`` GL gather/scatter index table."""
     return _gl_box_gidx_host(self, box_ids_host, dim=self.dim, is_source=is_source)
 
 
 def _ensure_nc_l3_inputs_impl(
     self: Any,
 ) -> tuple[list[np.ndarray], list[Any]] | None:
-    """Build and cache host List-3 inputs for Native-C solves."""
     if not self._nc_l3_inputs_built:
         from volumential.fmm.native_driver import _build_list3_by_level_host
 
@@ -164,7 +152,6 @@ def _ensure_nc_l3_inputs_impl(
 
 
 def _ensure_nc_l4_inputs_impl(self: Any) -> tuple[np.ndarray, np.ndarray] | None:
-    """Build and cache host List-4 CSR inputs for Native-C solves."""
     if not self._nc_l4_inputs_built:
         from volumential._runtime.traversal import _pairs_to_csr
 
@@ -180,7 +167,6 @@ def _ensure_nc_l4_inputs_impl(self: Any) -> tuple[np.ndarray, np.ndarray] | None
 def _upload_case_mats(
     queue: Any, mats: list[np.ndarray], dt: np.dtype[Any], is_complex: bool
 ) -> tuple[Any, Any]:
-    """Stack and upload real (and optional imag) case-matrix arrays to device."""
     _, cla = _require_pyopencl()
     sk = np.stack(mats, axis=0)
     re_d = cla.to_device(queue, np.ascontiguousarray(np.real(sk), dtype=dt))
@@ -196,19 +182,15 @@ def _upload_list34_level(
     p_sbox: list[int], p_case: list[int], p_scale: list[float],
     dst_arr: np.ndarray, c_re_d: Any, c_im_d: Any, gidx_d: Any = None,
 ) -> List34LevelPlan:
-    """Upload one List-3/4 CSR level plan to OpenCL device."""
     _, cla = _require_pyopencl()
     st_d = cla.to_device(queue, st_arr)
-
-    def _r(vals: list[Any], vdt: Any) -> Rows:
-        return Rows(
-            cla.to_device(queue, np.ascontiguousarray(vals, dtype=vdt)), offsets=st_d
-        )
-
+    rows = lambda v, t: Rows(  # noqa: E731
+        cla.to_device(queue, np.ascontiguousarray(v, dtype=t)), offsets=st_d
+    )
     return List34LevelPlan(
         n_tgt_boxes=n_tgt, n_pairs=len(p_sbox), case_mats_t_re_dev=c_re_d,
-        case_mats_t_im_dev=c_im_d, pair_sbox_rows=_r(p_sbox, np.int32),
-        pair_case_rows=_r(p_case, np.int32), pair_scale_rows=_r(p_scale, dt),
+        case_mats_t_im_dev=c_im_d, pair_sbox_rows=rows(p_sbox, np.int32),
+        pair_case_rows=rows(p_case, np.int32), pair_scale_rows=rows(p_scale, dt),
         dst_idx_dev=cla.to_device(queue, dst_arr), box_gidx_dev=gidx_d,
     )
 
@@ -218,7 +200,6 @@ def _launch_list34_opencl(
     x_re: Any, x_im: Any, y_re: Any, y_im: Any, n_out: int, *,
     is_complex: bool, accumulate_real: bool, evt: Any,
 ) -> Any:
-    """Launch real or split-complex List-3/4 CSR matvec on OpenCL."""
     cl, cla = _require_pyopencl()
     sp3 = _spec3(dt)
     base = {
@@ -233,8 +214,10 @@ def _launch_list34_opencl(
         )
 
     if not is_complex:
-        sc = _list34_acc_sched if accumulate_real else _list34_ow_sched
-        return _run(sc, x_re, plv.case_mats_t_re_dev, y_re, evt)
+        return _run(
+            _list34_acc_sched if accumulate_real else _list34_ow_sched,
+            x_re, plv.case_mats_t_re_dev, y_re, evt,
+        )
     assert (
         x_im is not None and y_im is not None and plv.case_mats_t_im_dev is not None
     )
@@ -253,28 +236,26 @@ def _launch_list34_opencl(
 def _build_list3_level_plan_impl(
     self: Any, src_lev: int, tboxes_lv: np.ndarray, info_lv: Any
 ) -> List34LevelPlan | None:
-    """Build cached 2:1 adaptive List-3 M2P canonical-offset CSR plan."""
     if src_lev in self._list3_plan_cache:
         return self._list3_plan_cache[src_lev]
     if int(info_lv.count) == 0 or tboxes_lv.size == 0:
         return None
     _, cla = _require_pyopencl()
     d, q = self.dim, self.quad_order
-    st_h = np.asarray(to_host(self.queue, info_lv.starts), dtype=np.int64)
-    ls_h = np.asarray(to_host(self.queue, info_lv.lists), dtype=np.int32)
+    st_h = np.asarray(to_host(self.queue, info_lv.starts), np.int64)
+    ls_h = np.asarray(to_host(self.queue, info_lv.lists), np.int32)
     coords, levels = self.geometry.box_coords, self.geometry.box_levels
     s_start = int(self._level_start_box_nrs[src_lev])
-    b_s, bas_s = self._root_extent * (0.5**src_lev), self.source_basis_for_level(
-        src_lev
+    b_s, bas_s = (
+        self._root_extent * (0.5**src_lev), self.source_basis_for_level(src_lev)
     )
     xi_u = 0.5 * leggauss(q)[0]
     gt = np.stack(
         [g.ravel() for g in np.meshgrid(*([xi_u] * d), indexing="ij")], axis=-1
     )
-
     cmap: dict[tuple[int, ...], int] = {}
     cmats: list[np.ndarray] = []
-    pst = np.zeros(int(tboxes_lv.size) + 1, dtype=np.int32)
+    pst = np.zeros(int(tboxes_lv.size) + 1, np.int32)
     psb, pcas, psc = [], [], []
     for it, tb in enumerate(tboxes_lv.tolist()):
         lt, ct = int(levels[tb]), coords[tb]
@@ -282,10 +263,8 @@ def _build_list3_level_plan_impl(
             sb = int(ls_h[j])
             dl = int(levels[sb]) - lt
             sr, off, cr = _unequal_rel_offset(ct, coords[sb], dl, d)
-            ck = (dl, *off)
-            if (cid := cmap.get(ck)) is None:
-                cid = len(cmats)
-                cmap[ck] = cid
+            if (cid := cmap.get((dl, *off))) is None:
+                cid = cmap[(dl, *off)] = len(cmats)
                 cmats.append(
                     self._eval_taylor_m2p_kernel_mat(
                         bas_s, cr[None, :] + sr * gt, b_s
@@ -303,63 +282,63 @@ def _build_list3_level_plan_impl(
     g_h = np.ascontiguousarray(
         self._build_canonical_box_gidx(tboxes_lv, is_source=False)
     )
-    plan = _upload_list34_level(
+    plan = self._list3_plan_cache[src_lev] = _upload_list34_level(
         self.queue, self.work_dtype, int(tboxes_lv.size), pst, psb, pcas, psc,
         np.arange(int(tboxes_lv.size), dtype=np.int32), re_d, im_d,
         cla.to_device(self.queue, g_h),
     )
-    self._list3_plan_cache[src_lev] = plan
     return plan
 
 
 def _unwrap_sep_list(sep: Any) -> Any:
-    """Unwrap nested criterion list for List-3 traversal inputs."""
     if isinstance(sep, (list, tuple)) and sep and isinstance(sep[0], (list, tuple)):
         return sep[0]
     return sep
 
 
 def _get_l3_plan(self: Any, slev: int, tboxes_by_lev: Any, ilv: Any) -> Any:
-    """Fetch or build cached List-3 level plan for *slev*."""
     if (pl := self._list3_plan_cache.get(slev)) is not None:
         return pl
-    tb = np.asarray(to_host(self.queue, tboxes_by_lev[slev]), dtype=np.int32)
+    tb = np.asarray(to_host(self.queue, tboxes_by_lev[slev]), np.int32)
     return self._build_list3_level_plan(slev, tb, ilv)
+
+
+def _alloc_pair(
+    self: Any, sh: tuple[int, ...], *, zeros: bool, lbl: str = ""
+) -> tuple[Any, Any]:
+    if self._use_native_c:
+        return (
+            self._pot_zeros(f"{lbl} re"),
+            self._pot_zeros(f"{lbl} im") if self.is_complex else None,
+        )
+    fn = _require_pyopencl()[1].zeros if zeros else _require_pyopencl()[1].empty
+    dt = self.work_dtype
+    return (
+        fn(self.queue, sh, dtype=dt, allocator=self._mem_pool),
+        fn(self.queue, sh, dtype=dt, allocator=self._mem_pool)
+        if self.is_complex else None,
+    )
 
 
 def _eval_multipoles_impl(
     self: Any, target_boxes_by_source_level: Any, from_sep_smaller_by_crit: Any,
     mpole_exps: Any,
 ) -> StageResult:
-    """List 3 M2P: evaluate coarse multipoles at fine target leaves."""
     nc, cplx, nq, dt = (
         self._use_native_c, self.is_complex, self.quad_order**self.dim,
         self.work_dtype,
     )
     sep = _unwrap_sep_list(from_sep_smaller_by_crit)
-    evt: Any
-    if nc:
-        t_s, t0, evt = time.perf_counter(), None, None
-        pr = self._pot_zeros("list3 re")
-        pi = self._pot_zeros("list3 im") if cplx else None
-    else:
-        cl, cla = _require_pyopencl()
-        t_s, t0 = 0.0, cl.enqueue_marker(self.queue)
-        evt = t0
-        nt = (int(self.tree.ntargets),)
-        pr = cla.zeros(self.queue, nt, dtype=dt, allocator=self._mem_pool)
-        pi = (
-            cla.zeros(self.queue, nt, dtype=dt, allocator=self._mem_pool)
-            if cplx else None
-        )
+    t_s = time.perf_counter() if nc else 0.0
+    t0 = evt = None if nc else _require_pyopencl()[0].enqueue_marker(self.queue)
+    pr, pi = _alloc_pair(self, (int(self.tree.ntargets),), zeros=True, lbl="list3")
 
     any_w = False
     if self._unequal_lists.active and _any_pairs(sep):
         any_w = True
-        kw_u = {} if nc else {"wait_for": [t0]}
         res_ev = self._unequal_lists.list3(
             target_boxes_by_source_level, sep, _real_levels(mpole_exps, cplx),
-            [pr] if pi is None else [pr, pi], **kw_u,
+            [pr] if pi is None else [pr, pi], **({} if nc else {"wait_for": [t0]}),
         )
         if not nc:
             evt = res_ev
@@ -382,14 +361,8 @@ def _eval_multipoles_impl(
                 is_complex=cplx, scratch_pool=self._nc_scratch,
             )
             continue
-        _, cla = _require_pyopencl()
         assert p3.box_gidx_dev is not None
-        sh = (p3.n_tgt_boxes, nq)
-        yr = cla.empty(self.queue, sh, dtype=dt, allocator=self._mem_pool)
-        yi = (
-            cla.empty(self.queue, sh, dtype=dt, allocator=self._mem_pool)
-            if cplx else None
-        )
+        yr, yi = _alloc_pair(self, (p3.n_tgt_boxes, nq), zeros=False)
         mlv = mpole_exps[slv]
         xr, xi = (mlv.re, mlv.im) if cplx else (mlv, None)
         evt = _launch_list34_opencl(
@@ -436,27 +409,23 @@ def _build_list4_device_plan_impl(
     target_or_target_parent_boxes: BoxIndexArray,
     starts: BoxIndexArray, lists: BoxIndexArray,
 ) -> List4DevicePlan | None:
-    """Build cached device-CSR plan for 2:1 adaptive List-4 P2L."""
-    st_h = np.asarray(to_host(self.queue, starts), dtype=np.int64)
-    if st_h.size == 0 or int(st_h[-1]) == 0:
-        return None
-    ls_h = np.asarray(to_host(self.queue, lists), dtype=np.int32)
-    if ls_h.size == 0:
+    st_h = np.asarray(to_host(self.queue, starts), np.int64)
+    ls_h = np.asarray(to_host(self.queue, lists), np.int32)
+    if st_h.size == 0 or int(st_h[-1]) == 0 or ls_h.size == 0:
         return None
     _, cla = _require_pyopencl()
     totp_h = np.asarray(
-        to_host(self.queue, target_or_target_parent_boxes), dtype=np.int32
+        to_host(self.queue, target_or_target_parent_boxes), np.int32
     )
     lst_h = np.asarray(
-        to_host(self.queue, level_start_target_or_target_parent_box_nrs),
-        dtype=np.int64,
+        to_host(self.queue, level_start_target_or_target_parent_box_nrs), np.int64
     )
-    coords, levels = self.geometry.box_coords, self.geometry.box_levels
-    d, q = self.dim, self.quad_order
+    coords, levels, d, q = (
+        self.geometry.box_coords, self.geometry.box_levels, self.dim, self.quad_order
+    )
     up_f = float(self.list4_upsampling) if self.list4_upsampling is not None else 1.0
     ref_up, u_nd = list4_upsampling_matrix(q, list4_upsampled_q_order(q, up_f), d)
-    g_up = np.ascontiguousarray(0.5 * ref_up.T, dtype=np.float64)
-
+    g_up = np.ascontiguousarray(0.5 * ref_up.T, np.float64)
     usb, inv_s = np.unique(ls_h, return_inverse=True)
     sg_d = cla.to_device(
         self.queue,
@@ -479,7 +448,6 @@ def _build_list4_device_plan_impl(
         lk, l_st = (0 if hom else lev), int(self._level_start_box_nrs[lev])
         cmap = {} if self._has_varying_orders else cm_sh
         cmats: list[np.ndarray] = [] if self._has_varying_orders else ml_sh
-
         dsts, psts, psb, pcas, psc = [], [0], [], [], []
         for it in range(t0_i, t1_i):
             p0, p1 = int(st_h[it]), int(st_h[it + 1])
@@ -492,10 +460,8 @@ def _build_list4_device_plan_impl(
                 sb = int(ls_h[j])
                 dl = lev - int(levels[sb])
                 sr, off, cr = _unequal_rel_offset(coords[sb], ct, dl, d)
-                ck = (dl, *off, lk)
-                if (cid := cmap.get(ck)) is None:
-                    cid = len(cmats)
-                    cmap[ck] = cid
+                if (cid := cmap.get((dl, *off, lk))) is None:
+                    cid = cmap[(dl, *off, lk)] = len(cmats)
                     p2l = self._eval_taylor_p2l_kernel_mat(
                         beff, cr[None, :] + sr * g_up, ext
                     )
@@ -506,9 +472,8 @@ def _build_list4_device_plan_impl(
             psts.append(len(psb))
         if psb:
             raw_lvs.append((
-                lev, np.asarray(dsts, dtype=np.int32),
-                np.asarray(psts, dtype=np.int32), psb, pcas, psc,
-                cmats if self._has_varying_orders else None,
+                lev, np.asarray(dsts, np.int32), np.asarray(psts, np.int32),
+                psb, pcas, psc, cmats if self._has_varying_orders else None,
             ))
 
     if not raw_lvs:
@@ -518,8 +483,7 @@ def _build_list4_device_plan_impl(
         (None, None) if self._has_varying_orders
         else _upload_case_mats(self.queue, ml_sh, dt, self.is_complex)
     )
-    tot_c = 0 if self._has_varying_orders else len(ml_sh)
-    f_r, f_i = sh_r, sh_i
+    tot_c, f_r, f_i = (0 if self._has_varying_orders else len(ml_sh)), sh_r, sh_i
     lplans: list[tuple[int, List34LevelPlan]] = []
     for lev, da, sa, sbl, cidl, scl, lm in raw_lvs:
         if lm is not None:
@@ -542,7 +506,6 @@ def _build_list4_device_plan_impl(
 
 
 def _get_l4_plan(self: Any, lstarts: Any, totp: Any, starts: Any, lists: Any) -> Any:
-    """Fetch or build cached List-4 device plan."""
     ck = (int(lists.size), int(starts.size), int(totp.size))
     if ck not in self._list4_plan_cache:
         self._list4_plan_cache[ck] = self._build_list4_device_plan(
@@ -556,7 +519,6 @@ def _form_locals_impl(
     target_or_target_parent_boxes: BoxIndexArray,
     starts: BoxIndexArray, lists: BoxIndexArray, src_weights: FMMArray,
 ) -> StageResult:
-    """List 4 P2L: form coarse local expansions via cached device-CSR plan."""
     nc, cplx = self._use_native_c, self.is_complex
     t_s = time.perf_counter() if nc else 0.0
     t0 = None if nc else _require_pyopencl()[0].enqueue_marker(self.queue)
@@ -570,10 +532,10 @@ def _form_locals_impl(
         else self._split_real_imag_dev(src_weights[0].with_queue(self.queue))
     )
     if self._unequal_lists.active:
-        kw_u = {} if nc else {"wait_for": [t0, *sw_r.events]}
         evt = self._unequal_lists.list4(
             target_or_target_parent_boxes, starts, lists,
-            [sw_r, sw_i] if cplx else [sw_r], _real_levels(locs, cplx), **kw_u,
+            [sw_r, sw_i] if cplx else [sw_r], _real_levels(locs, cplx),
+            **({} if nc else {"wait_for": [t0, *sw_r.events]}),
         )
         self._last_stage_zero = False
         return locs, (
@@ -581,11 +543,12 @@ def _form_locals_impl(
             else _opencl_timing(self.queue, t0, evt)
         )
 
-    p4 = _get_l4_plan(
-        self, level_start_target_or_target_parent_box_nrs,
-        target_or_target_parent_boxes, starts, lists,
-    )
-    if p4 is None:
+    if (
+        p4 := _get_l4_plan(
+            self, level_start_target_or_target_parent_box_nrs,
+            target_or_target_parent_boxes, starts, lists,
+        )
+    ) is None:
         self._last_stage_zero = True
         return locs, None
 
@@ -600,15 +563,9 @@ def _form_locals_impl(
         self._last_stage_zero = False
         return locs, _HostTimingFuture(time.perf_counter() - t_s)
 
-    _, cla = _require_pyopencl()
-    dt, sh = self.work_dtype, (p4.n_src_boxes, nq)
-    evt: Any = t0
+    dt, evt = self.work_dtype, t0
     sp2 = (("T_val", dt), ("T_out", dt))
-    xr = cla.empty(self.queue, sh, dtype=dt, allocator=self._mem_pool)
-    xi = (
-        cla.empty(self.queue, sh, dtype=dt, allocator=self._mem_pool)
-        if cplx else None
-    )
+    xr, xi = _alloc_pair(self, (p4.n_src_boxes, nq), zeros=False)
     for sw_p, xs_p in ((sw_r, xr), *([(sw_i, xi)] if cplx else [])):
         evt = _tk.launch_2d(
             _tk.taylor_gather_box_weights_schedule, self.queue,

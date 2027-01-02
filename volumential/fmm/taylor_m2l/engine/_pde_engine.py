@@ -46,11 +46,12 @@ if TYPE_CHECKING:
 
 
 def _within_reuse_tol(diff_max: float, ref_max: float, dt: Any) -> bool:
-    """Return ``True`` if canonical weight discrepancy is within reuse tol."""
-    rt, at = (
-        (1e-5, 1e-6) if np.dtype(dt) == np.dtype(np.float32) else (1e-12, 1e-13)
-    )
+    rt, at = (1e-5, 1e-6) if np.dtype(dt) == np.dtype(np.float32) else (1e-12, 1e-13)
     return diff_max <= rt * max(ref_max, 1.0) + at
+
+
+def _unwrap_pot(pot: Any) -> Any:
+    return pot[0] if isinstance(pot, np.ndarray) and pot.dtype == object else pot
 
 
 class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
@@ -67,17 +68,14 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
     def __init__(
         self, wrangler: TaylorM2LFarFieldEngine, config: PDEConformingConfig
     ) -> None:
+        """Initialize PDE-conforming leaf bridge for *wrangler*."""
         super().__init__(wrangler, config)
         self._cached_src_w0_dev: Any = None
         self._p2m_by_lev: dict[int, Any] = {}
-        self._p2m_box_cache: dict[int, tuple[Any, Any, Any]] = {}
-        self._p2m_box_host_cache: dict[
-            int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
-        ] = {}
-        self._l2p_box_cache: dict[int, tuple[Any, Any, Any]] = {}
-        self._l2p_box_host_cache: dict[
-            int, tuple[np.ndarray, np.ndarray, np.ndarray | None]
-        ] = {}
+        self._p2m_box_cache: dict[int, Any] = {}
+        self._p2m_box_host_cache: dict[int, Any] = {}
+        self._l2p_box_cache: dict[int, Any] = {}
+        self._l2p_box_host_cache: dict[int, Any] = {}
 
     def clear_transient_state(self) -> None:
         """Drop per-pass cached arrays and release pool VRAM."""
@@ -89,9 +87,8 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Return ``(is_compatible, reason)`` for TaylorM2L PDE-conforming."""
         tree, dim = wrangler.tree, int(wrangler.tree.dimensions)
         if dim not in (2, 3):
-            return (
-                False,
-                f"TaylorM2LPDEConformingEngine requires dim in (2, 3), got {dim}",
+            return False, (
+                f"TaylorM2LPDEConformingEngine requires dim in (2, 3), got {dim}"
             )
         if not getattr(wrangler, "near_field_table", None):
             return False, "no near_field_table supplied"
@@ -108,18 +105,16 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         counts = np.asarray(to_host(wrangler.queue, tree.box_target_counts_nonchild))
         blevs = np.asarray(to_host(wrangler.queue, tree.box_levels))
         ok, reason, _ = BasePDEConformingEngine._check_common_compatibility(
-            wrangler, device_tree=tree, root_extent=float(tree.root_extent), dim=dim,
-            counts=counts, box_levels=blevs, target_filter=_flt,
+            wrangler, device_tree=tree, root_extent=float(tree.root_extent),
+            dim=dim, counts=counts, box_levels=blevs, target_filter=_flt,
         )
         return ok, reason
 
     @staticmethod
     def _engine_name() -> str:
-        """Return display name for PDE-conforming setup logs."""
         return "TaylorM2LPDEConformingEngine"
 
     def _reuse_unit_basis(self) -> bool:
-        """Return ``True`` when all active levels share one unit-box basis."""
         return self.is_homogeneous and not getattr(
             self.wrangler, "_has_varying_orders", False
         )
@@ -127,21 +122,34 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
     def _eval_far_basis_and_parities(
         self, lv: int, pts_c_unit: np.ndarray, dim: int
     ) -> tuple[np.ndarray, list[int]]:
-        """Evaluate the far-field basis matrix and parity vector at level *lv*."""
         bas = self.wrangler.basis_for_level(lv)
         return (
             eval_taylor_basis(bas, *(pts_c_unit[ax] for ax in range(dim))),
             bas.parities.tolist(),
         )
 
+    def _resolve_lvl_boxes(
+        self, lstarts: Any, boxes: Any, *, is_src: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        w, tr = self.wrangler, self.wrangler.traversal
+        st = tr._structural_host
+        kl = (
+            "level_start_source_box_nrs" if is_src
+            else "level_start_target_box_nrs"
+        )
+        kb = "source_boxes" if is_src else "target_boxes"
+        return (
+            _resolve_host_idx(w.queue, lstarts, getattr(tr, kl), st[kl], np.int64),
+            _resolve_host_idx(w.queue, boxes, getattr(tr, kb), st[kb], np.int32),
+        )
+
     def _ensure_setup(self) -> None:
-        """Build shared List-1 orbit tables, Chebyshev P2M, and fused L2P."""
         if self._setup_done:
             return
         w: TaylorM2LFarFieldEngine = self.wrangler
         cfg, q, tree, trav = self.config, w.queue, w.tree, w.traversal
-        dt, fdt, kkw = np.dtype(w.dtype), np.dtype(w.work_dtype), (
-            w.kernel_extra_kwargs or {}
+        dt, fdt, kkw = (
+            np.dtype(w.dtype), np.dtype(w.work_dtype), w.kernel_extra_kwargs or {}
         )
         tb_h, ns_h, nl_h, nl_d = _resolve_list1_traversal_arrays(
             trav, tree, q, cfg.traversal_mode
@@ -220,8 +228,9 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             tail = None
             if not cfg.truncate_l2p:
                 mrem = v_loc - vh @ dm
-                thresh = 1e-13 * max(float(np.max(np.abs(v_loc))), 1.0)
-                if float(np.max(np.abs(mrem))) > thresh:
+                if float(np.max(np.abs(mrem))) > 1e-13 * max(
+                    float(np.max(np.abs(v_loc))), 1.0
+                ):
                     tail = self._fold_and_pack_octant(
                         mrem, t_pars, self.dtype,
                         verify_tol=_residual_fold_tol(mrem, v_loc, vh, dm),
@@ -236,14 +245,12 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
     def _p2m_level_box_host(
         self, lev: int, lev_boxes: np.ndarray, far_dt: np.dtype[Any]
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Return cached host ``(act_ids, dst_ids, box_scale)`` for P2M *lev*."""
         if lev not in self._p2m_box_host_cache:
-            act = np.ascontiguousarray(
-                self._box_to_active[lev_boxes], dtype=np.int32
+            act = np.ascontiguousarray(self._box_to_active[lev_boxes], np.int32)
+            dst = np.ascontiguousarray(
+                lev_boxes - int(self.wrangler._level_start_box_nrs[lev]), np.int32
             )
-            l_st = int(self.wrangler._level_start_box_nrs[lev])
-            dst = np.ascontiguousarray(lev_boxes - l_st, dtype=np.int32)
-            _, vsc = self._p2m_by_lev[lev]
+            vsc = self._p2m_by_lev[lev][1]
             bsc = np.full(int(dst.size), vsc, dtype=far_dt) if vsc != 1.0 else None
             self._p2m_box_host_cache[lev] = (act, dst, bsc)
         return self._p2m_box_host_cache[lev]
@@ -251,22 +258,37 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
     def _l2p_level_box_host(
         self, lev: int, tboxes_lv: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """Return cached host ``(tgt_pos, loc_ids, tgt_gidx)`` for L2P *lev*."""
         if lev not in self._l2p_box_host_cache:
             tb = tboxes_lv.astype(np.int32)
             tp = self._box_to_tgt_pos[tb].astype(np.int32)
             ok = tp >= 0
             tb, tp = tb[ok], tp[ok]
-            l_st = int(self.wrangler._level_start_box_nrs[lev])
-            li = np.ascontiguousarray(tb - l_st, dtype=np.int32)
+            li = np.ascontiguousarray(
+                tb - int(self.wrangler._level_start_box_nrs[lev]), np.int32
+            )
             tg = (
                 None if self.is_homogeneous
-                else np.ascontiguousarray(self._tgt_gidx_c_host[tp], dtype=np.int32)
+                else np.ascontiguousarray(self._tgt_gidx_c_host[tp], np.int32)
             )
             self._l2p_box_host_cache[lev] = (
-                np.ascontiguousarray(tp, dtype=np.int32), li, tg
+                np.ascontiguousarray(tp, np.int32), li, tg
             )
         return self._l2p_box_host_cache[lev]
+
+    def _stage_clock(self) -> tuple[bool, float, Any]:
+        nc = self.wrangler._use_native_c
+        return (
+            nc, time.perf_counter() if nc else 0.0,
+            None if nc else _require_pyopencl()[0].enqueue_marker(
+                self.wrangler.queue
+            ),
+        )
+
+    def _stage_future(self, nc: bool, t_s: float, t0: Any, evt: Any) -> Any:
+        return (
+            _HostTimingFuture(time.perf_counter() - t_s) if nc
+            else _opencl_timing(self.wrangler.queue, t0, evt)
+        )
 
     def form_multipoles(
         self, level_start_source_box_nrs: Any, source_boxes: Any, src_weights: Any
@@ -274,24 +296,16 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Form Cartesian Taylor multipoles from Chebyshev-encoded sources."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        nc, q, fdt = w._use_native_c, w.queue, np.dtype(w.work_dtype)
+        q, fdt = w.queue, np.dtype(w.work_dtype)
+        nc, t_s, t0 = self._stage_clock()
+        evt: Any = t0
         reuse = self.config.reuse_encoded_src and getattr(
             w, "_pde_driver_pass_active", False
         )
-        t_s = time.perf_counter() if nc else 0.0
-        t0 = None if nc else _require_pyopencl()[0].enqueue_marker(q)
-        evt: Any = t0
-        saf: Any
         mps = w._stage_level_zeros("mpole") if nc else w.multipole_expansion_zeros()
-        st = w.traversal._structural_host
-        ls = _resolve_host_idx(
-            q, level_start_source_box_nrs, w.traversal.level_start_source_box_nrs,
-            st["level_start_source_box_nrs"], np.int64,
+        ls, sb = self._resolve_lvl_boxes(
+            level_start_source_box_nrs, source_boxes, is_src=True
         )
-        sb = _resolve_host_idx(
-            q, source_boxes, w.traversal.source_boxes, st["source_boxes"], np.int32
-        )
-
         if nc:
             from volumential.fmm.pde_conforming._native_c import (
                 run_parity_matvec_native_c,
@@ -299,7 +313,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
 
             sw0 = w._solver_calls.hold("leaf weights", to_host(q, src_weights[0]))
             sr, sa = self._encode_src_modes_native_c(sw0, is_weighted=True)
-            saf = (
+            saf: Any = (
                 sa if np.dtype(sa.dtype) == fdt
                 else w._solver_calls.hold("leaf modes far", sa, fdt)
             )
@@ -330,7 +344,6 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                     dst_idx=dst, box_scale=bsc, accumulate=False, queue=q,
                 )
             else:
-                _, cla = _require_pyopencl()
                 if lev not in self._p2m_box_cache:
                     ah, dh, bh = self._p2m_level_box_host(lev, sb[s0:s1], fdt)
                     self._p2m_box_cache[lev] = (
@@ -344,10 +357,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                     accumulate=False, wait_for=[evt],
                 )
                 mps[lev].add_event(evt)
-        return mps, (
-            _HostTimingFuture(time.perf_counter() - t_s) if nc
-            else _opencl_timing(q, t0, evt)
-        )
+        return mps, self._stage_future(nc, t_s, t0, evt)
 
     def eval_direct(
         self, mode_coefs: Any, *, defer_decode: bool = False
@@ -355,7 +365,8 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Evaluate near-field List 1 via Wave-9d :math:`B_3` orbit engine."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        nc, q = w._use_native_c, w.queue
+        q = w.queue
+        nc, t_s, t0 = self._stage_clock()
         can = (
             self.config.reuse_encoded_src
             and getattr(w, "_pde_driver_pass_active", False)
@@ -367,8 +378,10 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             can and self.config.verify_reuse_encoded_src
             and not getattr(w, "_pde_canonical_src_weights", False)
         )
-        t_s = time.perf_counter() if nc else 0.0
-        t0 = None if nc else _require_pyopencl()[0].enqueue_marker(q)
+        cr, ca, cw0 = (
+            self._cached_src_raw, self._cached_src_act, self._cached_src_w0_dev
+        )
+        self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
 
         if nc:
             from volumential.fmm.pde_conforming._native_c import (
@@ -381,63 +394,59 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             )
             if vfy:
                 dm, rm = run_verify_canonical_weights_native_c(
-                    np.asarray(self._cached_src_w0_dev), fh, self._box_gidx_c_host,
+                    np.asarray(cw0), fh, self._box_gidx_c_host,
                     self._nc_inv_w_unit_f64_host, self._act_inv_vol_host,
                 )
                 can = _within_reuse_tol(dm, rm, fh.dtype)
-            cr, ca = self._cached_src_raw, self._cached_src_act
-            self._cached_src_raw = self._cached_src_act = None
-            self._cached_src_w0_dev = None
             sr, sa = (
                 (cr, ca) if can
                 else self._encode_src_modes_native_c(fh, is_weighted=False)
             )
             assert sr is not None and sa is not None
-            pot_arr: Any = w._solver_calls.zeros(
+            pa: Any = w._solver_calls.zeros(
                 "pot list1", (int(w.tree.ntargets),), self.dtype
             )
             uh = self._eval_direct_target_native_c(
-                0, sr, sa, pot_arr, defer_decode=defer_decode
+                0, sr, sa, pa, defer_decode=defer_decode
             )
-            self._pending_h_accum = (
-                [uh] if (defer_decode and uh is not None) else None
-            )
-            return obj_array_1d([pot_arr]), _HostTimingFuture(
-                time.perf_counter() - t_s
-            )
-
-        cl, cla = _require_pyopencl()
-        fd = (
-            mode_coefs.with_queue(q) if _is_cl_array(mode_coefs)
-            else cla.to_device(q, np.ascontiguousarray(mode_coefs, dtype=w.dtype))
-        )
-        if vfy:
-            assert self._cached_src_w0_dev is not None
-            dm, rm = run_verify_canonical_weights(
-                q, self._cached_src_w0_dev, fd, self._box_gidx_c_dev,
-                self._inv_w_unit_f64_dev, self._act_inv_vol_f64_dev,
-                transform=self.config.transform, allocator=self._mem_pool,
-            )
-            can = _within_reuse_tol(dm, rm, fd.dtype)
-        cr, ca = self._cached_src_raw, self._cached_src_act
-        self._cached_src_raw = self._cached_src_act = self._cached_src_w0_dev = None
-        if can:
-            assert cr is not None and ca is not None
-            sr, sa = cr, ca
-            evt = cl.enqueue_marker(q, wait_for=collect_events(None, sr, sa) or None)
+            evt: Any = None
         else:
-            sr, sa, evt = self._encode_src_modes(fd, is_weighted=False)
-        pa: Any = cla.zeros(
-            q, (int(w.tree.ntargets),), dtype=self.dtype, allocator=self._mem_pool
-        )
-        uh, evt = self._eval_direct_target(
-            self._target_states[0], sr, sa, pa, defer_decode=defer_decode, evt=evt
-        )
-        pa.add_event(evt)
+            cl, cla = _require_pyopencl()
+            fd = (
+                mode_coefs.with_queue(q) if _is_cl_array(mode_coefs)
+                else cla.to_device(
+                    q, np.ascontiguousarray(mode_coefs, dtype=w.dtype)
+                )
+            )
+            if vfy:
+                assert cw0 is not None
+                dm, rm = run_verify_canonical_weights(
+                    q, cw0, fd, self._box_gidx_c_dev, self._inv_w_unit_f64_dev,
+                    self._act_inv_vol_f64_dev, transform=self.config.transform,
+                    allocator=self._mem_pool,
+                )
+                can = _within_reuse_tol(dm, rm, fd.dtype)
+            if can:
+                assert cr is not None and ca is not None
+                sr, sa = cr, ca
+                evt = cl.enqueue_marker(
+                    q, wait_for=collect_events(None, sr, sa) or None
+                )
+            else:
+                sr, sa, evt = self._encode_src_modes(fd, is_weighted=False)
+            pa = cla.zeros(
+                q, (int(w.tree.ntargets),), dtype=self.dtype,
+                allocator=self._mem_pool,
+            )
+            uh, evt = self._eval_direct_target(
+                self._target_states[0], sr, sa, pa,
+                defer_decode=defer_decode, evt=evt,
+            )
+            pa.add_event(evt)
+            del sr, sa
+            self._mem_pool.free_held()
         self._pending_h_accum = [uh] if (defer_decode and uh is not None) else None
-        del sr, sa
-        self._mem_pool.free_held()
-        return obj_array_1d([pa]), _opencl_timing(q, t0, evt)
+        return obj_array_1d([pa]), self._stage_future(nc, t_s, t0, evt)
 
     def eval_direct_batch(
         self, mode_coefs_batch: Any, *, defer_decode: bool = False
@@ -454,9 +463,9 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                 pk, _ = self.eval_direct(
                     np.ascontiguousarray(ai[:, k]), defer_decode=False
                 )
-                is_o = isinstance(pk, np.ndarray) and pk.dtype == object
-                pv = pk[0] if is_o else pk
-                po[:, k] = np.asarray(to_host(w.queue, pv), dtype=self.dtype)
+                po[:, k] = np.asarray(
+                    to_host(w.queue, _unwrap_pot(pk)), dtype=self.dtype
+                )
             return po, None
         from volumential.fmm.taylor_m2l._batch_native_c import (
             encode_pde_src_modes_batch_native_c,
@@ -476,51 +485,34 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         """Fuse Cartesian Taylor local expansions into :math:`\\mathcal{H}_p`."""
         self._ensure_setup()
         w: TaylorM2LFarFieldEngine = self.wrangler
-        nc, q = w._use_native_c, w.queue
+        q = w.queue
+        nc, t_s, t0 = self._stage_clock()
         pend, self._pending_h_accum = self._pending_h_accum, None
         acc, st0 = out_pot is not None, self._target_states[0]
-        t_s = time.perf_counter() if nc else 0.0
-        t0 = None if nc else _require_pyopencl()[0].enqueue_marker(q)
-
-        st = w.traversal._structural_host
-        ls = _resolve_host_idx(
-            q, level_start_target_box_nrs, w.traversal.level_start_target_box_nrs,
-            st["level_start_target_box_nrs"], np.int64,
-        )
-        tb = _resolve_host_idx(
-            q, target_boxes, w.traversal.target_boxes, st["target_boxes"], np.int32
+        ls, tb = self._resolve_lvl_boxes(
+            level_start_target_box_nrs, target_boxes, is_src=False
         )
         if nc:
             self._ensure_native_c_host_state()
 
-        pa: Any
+        def _zeros(lbl: str, sh: tuple[int, ...]) -> Any:
+            return (
+                w._solver_calls.zeros(lbl, sh, self.dtype) if nc
+                else _require_pyopencl()[1].zeros(
+                    q, sh, dtype=self.dtype, allocator=self._mem_pool
+                )
+            )
+
         if acc:
-            pot = out_pot
-            is_o = isinstance(pot, np.ndarray) and pot.dtype == object
-            pa = pot[0] if is_o else pot
-        elif nc:
-            pa = w._solver_calls.zeros(
-                "pot leaf far", (int(w.tree.ntargets),), self.dtype
-            )
-            pot = obj_array_1d([pa])
+            pot, pa = out_pot, _unwrap_pot(out_pot)
         else:
-            _, cla = _require_pyopencl()
-            pa = cla.zeros(
-                q, (int(w.tree.ntargets),), dtype=self.dtype,
-                allocator=self._mem_pool,
-            )
+            pa = _zeros("pot leaf far", (int(w.tree.ntargets),))
             pot = obj_array_1d([pa])
-
-        uh_sh = (self.plan.n_tboxes, self.n_tgt_H)
-        if pend is not None:
-            uh = pend[0]
-        elif nc:
-            uh = w._solver_calls.zeros("leaf far modes", uh_sh, self.dtype)
-        else:
-            _, cla = _require_pyopencl()
-            uh = cla.zeros(q, uh_sh, dtype=self.dtype, allocator=self._mem_pool)
-
-        evt = (
+        uh = (
+            pend[0] if pend is not None
+            else _zeros("leaf far modes", (self.plan.n_tboxes, self.n_tgt_H))
+        )
+        evt: Any = (
             None if nc else _require_pyopencl()[0].enqueue_marker(
                 q, wait_for=collect_events(None, uh) or None
             )
@@ -528,8 +520,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         xt: dict[int, Any] = {}
         keep: list[Any] = []
         for lev, s0, s1 in _iter_nonempty_levels(ls, w.nlevels):
-            info = st0.l2p_by_lev[lev]
-            lv = local_exps[lev]
+            info, lv = st0.l2p_by_lev[lev], local_exps[lev]
             if nc:
                 from volumential.fmm.pde_conforming._native_c import (
                     run_parity_matvec_native_c,
@@ -552,7 +543,6 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
                         info["tail_oct_pmat"], tp, tg,
                     )
                 continue
-
             _, cla = _require_pyopencl()
             if lev not in self._l2p_box_cache:
                 self._l2p_box_cache[lev] = self._build_l2p_level_box_cache(
@@ -584,7 +574,7 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
             self._decode_u_H_to_pot_native_c(
                 uh, pa, accumulate=acc, extra_tail_by_lev=xt or None
             )
-            return pot, _HostTimingFuture(time.perf_counter() - t_s)
+            return pot, self._stage_future(True, t_s, None, None)
         evt = self._decode_u_H_to_pot(
             uh, pa, accumulate=acc, extra_tail_by_lev=xt or None,
             wait_for=collect_events([evt], *([pa] if acc else ())),
@@ -592,4 +582,4 @@ class TaylorM2LPDEConformingEngine(BasePDEConformingEngine):
         del uh, xt, keep
         pa.add_event(evt)
         self._mem_pool.free_held()
-        return pot, _opencl_timing(q, t0, evt)
+        return pot, self._stage_future(False, t_s, t0, evt)

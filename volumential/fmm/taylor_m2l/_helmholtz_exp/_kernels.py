@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from loopty import (
     Arr,
@@ -19,6 +21,8 @@ from loopty import (
 )
 from loopty.math import where
 
+from volumential.fmm.taylor_m2l.kernels._exp_kernels import _lam_bit_pow
+
 
 (
     _n_boxes, _n_src_boxes, _n_tgt_boxes, _n_rad, _n_lam, _n_m, _n_ch_p,
@@ -31,6 +35,21 @@ _pairs, _ring_modes = Ragged("pairs"), Ragged("ring_modes")
 T_val = DType("T_val", default=Real, kind="floating")
 T_mat = DType("T_mat", default=Real, kind="floating")
 T_out = DType("T_out", default=Real, kind="floating")
+
+
+def _reinsch_upd(
+    buf: Any, idx: tuple[Any, ...], prev: tuple[Any, ...],
+    vals: tuple[Any, ...], f: Any, g: Any, is_first: Any,
+) -> None:
+    """Emit Reinsch recurrence update for pairs of slots in *buf*."""
+    if is_first:
+        for i, v in enumerate(vals):
+            buf[*idx, 2 * i], buf[*idx, 2 * i + 1] = v, v
+    else:
+        for i, v in enumerate(vals):
+            d, u = 2 * i, 2 * i + 1
+            buf[*idx, d] = v + f * buf[*prev, u] + g * buf[*prev, d]
+            buf[*idx, u] = buf[*idx, d] + g * buf[*prev, u]
 
 
 @kernel
@@ -55,27 +74,17 @@ def helmholtz_prop_t2e_radial_kernel(
         for j in c_pos_re.dom[b]:
             for r in f_re.dom[b, 0]:
                 for c in c_pos_re.dom[b, j]:
+                    vs = (f_re[b, 0, r, c], f_re[b, 1, r, c],
+                          f_im[b, 0, r, c], f_im[b, 1, r, c])
                     if r == 0:
-                        acc[b, j, r, c, 0] = f_re[b, 0, r, c]
-                        acc[b, j, r, c, 1] = f_re[b, 1, r, c]
-                        acc[b, j, r, c, 2] = f_im[b, 0, r, c]
-                        acc[b, j, r, c, 3] = f_im[b, 1, r, c]
+                        for q in range(4):
+                            acc[b, j, r, c, q] = vs[q]
                     else:
                         x2, p = xi_pows[1, j], r - 1
-                        r0, r1 = f_re[b, 0, r, c], f_re[b, 1, r, c]
-                        i0, i1 = f_im[b, 0, r, c], f_im[b, 1, r, c]
-                        acc[b, j, r, c, 0] = acc[b, j, p, c, 0] * x2 + r0
-                        acc[b, j, r, c, 1] = acc[b, j, p, c, 1] * x2 + r1
-                        acc[b, j, r, c, 2] = acc[b, j, p, c, 2] * x2 + i0
-                        acc[b, j, r, c, 3] = acc[b, j, p, c, 3] * x2 + i1
+                        for q in range(4):
+                            acc[b, j, r, c, q] = acc[b, j, p, c, q] * x2 + vs[q]
                     if r == nr - 1:
-                        lm = (
-                            where(ch_bits_lsb[0, c] != 0, xi_pows[0, j], 1.0)
-                            * where(ch_bits_lsb[1, c] != 0, xi_pows[1, j], 1.0)
-                            * where(ch_bits_lsb[2, c] != 0, xi_pows[2, j], 1.0)
-                            * where(ch_bits_lsb[3, c] != 0, xi_pows[3, j], 1.0)
-                            * where(ch_bits_lsb[4, c] != 0, xi_pows[4, j], 1.0)
-                        )
+                        lm = _lam_bit_pow(ch_bits_lsb, xi_pows, j, c)
                         kr = lm * kz_rho[j]
                         er, or_ = lm * acc[b, j, r, c, 0], kr * acc[b, j, r, c, 1]
                         ei, oi = lm * acc[b, j, r, c, 2], kr * acc[b, j, r, c, 3]
@@ -88,12 +97,9 @@ def helmholtz_prop_t2e_azimuthal_rec_kernel(
     c_re: Arr[Fin[_n_boxes], Fin[_n_lam], Fin[2], Fin[_n_m], T_val],
     c_im: Arr[Fin[_n_boxes], Fin[_n_lam], Fin[2], Fin[_n_m], T_val],
     ring_of_mode: Arr[Fin[_n_exp], Fin[_n_lam]],
-    cos_phi: Arr[Fin[_n_exp], T_mat],
-    sin_phi: Arr[Fin[_n_exp], T_mat],
-    c2_mode: Arr[Fin[_n_exp], T_mat],
-    s2_mode: Arr[Fin[_n_exp], T_mat],
-    sgn2_mode: Arr[Fin[_n_exp], T_mat],
-    coef2_mode: Arr[Fin[_n_exp], T_mat],
+    cos_phi: Arr[Fin[_n_exp], T_mat], sin_phi: Arr[Fin[_n_exp], T_mat],
+    c2_mode: Arr[Fin[_n_exp], T_mat], s2_mode: Arr[Fin[_n_exp], T_mat],
+    sgn2_mode: Arr[Fin[_n_exp], T_mat], coef2_mode: Arr[Fin[_n_exp], T_mat],
     even_m_rev: Arr[Fin[_n_p_even], Fin[_n_m]],
     odd_m_rev: Arr[Fin[_n_p_odd], Fin[_n_m]],
     zero_m: Arr[Fin[1], Fin[_n_m]],
@@ -113,61 +119,31 @@ def helmholtz_prop_t2e_azimuthal_rec_kernel(
             ev = scratch(Fin[2], dtype=T_out)
             ev[0], ev[1] = 0.0, 0.0
             for e in even_m_rev.dom:
-                me, p = even_m_rev[e], e - 1
-                r0, r1 = c_re[b, j, 0, me], c_re[b, j, 1, me]
-                i0, i1 = c_im[b, j, 0, me], c_im[b, j, 1, me]
-                if e == 0:
-                    se[b, mu, e, 0], se[b, mu, e, 1] = r0, r0
-                    se[b, mu, e, 2], se[b, mu, e, 3] = r1, r1
-                    se[b, mu, e, 4], se[b, mu, e, 5] = i0, i0
-                    se[b, mu, e, 6], se[b, mu, e, 7] = i1, i1
-                else:
-                    se[b, mu, e, 0] = r0 + f * se[b, mu, p, 1] + g * se[b, mu, p, 0]
-                    se[b, mu, e, 1] = se[b, mu, e, 0] + g * se[b, mu, p, 1]
-                    se[b, mu, e, 2] = r1 + f * se[b, mu, p, 3] + g * se[b, mu, p, 2]
-                    se[b, mu, e, 3] = se[b, mu, e, 2] + g * se[b, mu, p, 3]
-                    se[b, mu, e, 4] = i0 + f * se[b, mu, p, 5] + g * se[b, mu, p, 4]
-                    se[b, mu, e, 5] = se[b, mu, e, 4] + g * se[b, mu, p, 5]
-                    se[b, mu, e, 6] = i1 + f * se[b, mu, p, 7] + g * se[b, mu, p, 6]
-                    se[b, mu, e, 7] = se[b, mu, e, 6] + g * se[b, mu, p, 7]
+                me = even_m_rev[e]
+                vs = (c_re[b, j, 0, me], c_re[b, j, 1, me],
+                      c_im[b, j, 0, me], c_im[b, j, 1, me])
+                _reinsch_upd(se, (b, mu, e), (b, mu, e - 1), vs, f, g, e == 0)
                 if e == n_pe - 1:
-                    ev[0] = (
-                        c_re[b, j, 0, m0] + g * se[b, mu, e, 0]
-                        + (c2 - g) * se[b, mu, e, 1] + s2 * se[b, mu, e, 3]
-                    )
-                    ev[1] = (
-                        c_im[b, j, 0, m0] + g * se[b, mu, e, 4]
-                        + (c2 - g) * se[b, mu, e, 5] + s2 * se[b, mu, e, 7]
-                    )
+                    for qi, src in ((0, c_re), (1, c_im)):
+                        o = 4 * qi
+                        ev[qi] = (
+                            src[b, j, 0, m0] + g * se[b, mu, e, o]
+                            + (c2 - g) * se[b, mu, e, o + 1]
+                            + s2 * se[b, mu, e, o + 3]
+                        )
             for o in odd_m_rev.dom:
-                mo, p = odd_m_rev[o], o - 1
-                r0, r1 = c_re[b, j, 0, mo], c_re[b, j, 1, mo]
-                i0, i1 = c_im[b, j, 0, mo], c_im[b, j, 1, mo]
-                if o == 0:
-                    so[b, mu, o, 0], so[b, mu, o, 1] = r0, r0
-                    so[b, mu, o, 2], so[b, mu, o, 3] = r1, r1
-                    so[b, mu, o, 4], so[b, mu, o, 5] = i0, i0
-                    so[b, mu, o, 6], so[b, mu, o, 7] = i1, i1
-                else:
-                    so[b, mu, o, 0] = r0 + f * so[b, mu, p, 1] + g * so[b, mu, p, 0]
-                    so[b, mu, o, 1] = so[b, mu, o, 0] + g * so[b, mu, p, 1]
-                    so[b, mu, o, 2] = r1 + f * so[b, mu, p, 3] + g * so[b, mu, p, 2]
-                    so[b, mu, o, 3] = so[b, mu, o, 2] + g * so[b, mu, p, 3]
-                    so[b, mu, o, 4] = i0 + f * so[b, mu, p, 5] + g * so[b, mu, p, 4]
-                    so[b, mu, o, 5] = so[b, mu, o, 4] + g * so[b, mu, p, 5]
-                    so[b, mu, o, 6] = i1 + f * so[b, mu, p, 7] + g * so[b, mu, p, 6]
-                    so[b, mu, o, 7] = so[b, mu, o, 6] + g * so[b, mu, p, 7]
+                mo = odd_m_rev[o]
+                vs = (c_re[b, j, 0, mo], c_re[b, j, 1, mo],
+                      c_im[b, j, 0, mo], c_im[b, j, 1, mo])
+                _reinsch_upd(so, (b, mu, o), (b, mu, o - 1), vs, f, g, o == 0)
                 if o == n_po - 1:
-                    q0, q1 = so[b, mu, o, 0], so[b, mu, o, 1]
-                    q2, q3 = so[b, mu, o, 2], so[b, mu, o, 3]
-                    q4, q5 = so[b, mu, o, 4], so[b, mu, o, 5]
-                    q6, q7 = so[b, mu, o, 6], so[b, mu, o, 7]
-                    oc_r = where(g > 0.0, q0, 2.0 * q1 - q0)
-                    os_r = where(g > 0.0, 2.0 * q3 - q2, q2)
-                    oc_i = where(g > 0.0, q4, 2.0 * q5 - q4)
-                    os_i = where(g > 0.0, 2.0 * q7 - q6, q6)
-                    w_re[b, mu] = ev[0] - (oc_i * c1 + os_i * s1)
-                    w_im[b, mu] = ev[1] + (oc_r * c1 + os_r * s1)
+                    q = tuple(so[b, mu, o, i] for i in range(8))
+                    ocr = where(g > 0.0, q[0], 2.0 * q[1] - q[0])
+                    osr = where(g > 0.0, 2.0 * q[3] - q[2], q[2])
+                    oci = where(g > 0.0, q[4], 2.0 * q[5] - q[4])
+                    osi = where(g > 0.0, 2.0 * q[7] - q[6], q[6])
+                    w_re[b, mu] = ev[0] - (oci * c1 + osi * s1)
+                    w_im[b, mu] = ev[1] + (ocr * c1 + osr * s1)
 
 
 @kernel
@@ -180,10 +156,8 @@ def helmholtz_prop_e2e_sep_csr_kernel(
     u_im_pow: Arr[Fin[4], Fin[_n_exp], T_mat],
     v_re_pow: Arr[Fin[4], Fin[_n_exp], T_mat],
     v_im_pow: Arr[Fin[4], Fin[_n_exp], T_mat],
-    cid_du_abs: Arr[Fin[_n_cids], Fin[4]],
-    cid_du_sgn: Arr[Fin[_n_cids], T_mat],
-    cid_dv_abs: Arr[Fin[_n_cids], Fin[4]],
-    cid_dv_sgn: Arr[Fin[_n_cids], T_mat],
+    cid_du_abs: Arr[Fin[_n_cids], Fin[4]], cid_du_sgn: Arr[Fin[_n_cids], T_mat],
+    cid_dv_abs: Arr[Fin[_n_cids], Fin[4]], cid_dv_sgn: Arr[Fin[_n_cids], T_mat],
     cid_dd_idx: Arr[Fin[_n_cids], Fin[2]],
     pair_sbox: Arr[Fin[_n_tgt_boxes], _pairs, Fin[_n_src_boxes]],
     pair_cid: Arr[Fin[_n_tgt_boxes], _pairs, Fin[_n_cids]],
@@ -218,12 +192,9 @@ def helmholtz_prop_e2t_azimuthal_rec_kernel(
     v_im: Arr[Fin[_n_boxes], Fin[_n_exp], T_val],
     ring_mode_rev_idx: Arr[Fin[_n_lam], Fin[_n_rmax], Fin[_n_exp]],
     ring_valid: Arr[Fin[_n_lam], Fin[_n_rmax], T_mat],
-    jm_ring: Arr[Fin[_n_jm], Fin[_n_lam]],
-    jm_is_odd: Arr[Fin[_n_jm], np.int32],
-    reinsch_coeff: Arr[Fin[_n_jm], T_mat],
-    reinsch_sgn: Arr[Fin[_n_jm], T_mat],
-    half_c: Arr[Fin[_n_jm], T_mat],
-    sin_c: Arr[Fin[_n_jm], T_mat],
+    jm_ring: Arr[Fin[_n_jm], Fin[_n_lam]], jm_is_odd: Arr[Fin[_n_jm], np.int32],
+    reinsch_coeff: Arr[Fin[_n_jm], T_mat], reinsch_sgn: Arr[Fin[_n_jm], T_mat],
+    half_c: Arr[Fin[_n_jm], T_mat], sin_c: Arr[Fin[_n_jm], T_mat],
     w_scale: Arr[Fin[_n_jm], T_mat],
     d_re: Arr[Fin[_n_boxes], Fin[2], Fin[_n_jm], T_out],
     d_im: Arr[Fin[_n_boxes], Fin[2], Fin[_n_jm], T_out],
@@ -234,28 +205,25 @@ def helmholtz_prop_e2t_azimuthal_rec_kernel(
     for b in d_re.dom:
         for r in ring_mode_rev_idx.dom[0]:
             for k in jm_ring.dom:
-                jl, rp = jm_ring[k], r - 1
+                jl = jm_ring[k]
                 mu, rv = ring_mode_rev_idx[jl, r], ring_valid[jl, r]
                 vr, vi = v_re[b, mu], v_im[b, mu]
                 xr = rv * where(jm_is_odd[k] != 0, vi, vr)
                 xi = rv * where(jm_is_odd[k] != 0, -vr, vi)
-                cf, sg = reinsch_coeff[k], reinsch_sgn[k]
-                if r == 0:
-                    st[b, r, k, 0], st[b, r, k, 1] = xr, xr
-                    st[b, r, k, 2], st[b, r, k, 3] = xi, xi
-                else:
-                    st[b, r, k, 0] = xr + cf * st[b, rp, k, 1] + sg * st[b, rp, k, 0]
-                    st[b, r, k, 1] = st[b, r, k, 0] + sg * st[b, rp, k, 1]
-                    st[b, r, k, 2] = xi + cf * st[b, rp, k, 3] + sg * st[b, rp, k, 2]
-                    st[b, r, k, 3] = st[b, r, k, 2] + sg * st[b, rp, k, 3]
+                _reinsch_upd(
+                    st, (b, r, k), (b, r - 1, k), (xr, xi),
+                    reinsch_coeff[k], reinsch_sgn[k], r == 0,
+                )
                 if r == n_rm - 1:
                     dr, ur = st[b, r, k, 0], st[b, r, k, 1]
                     di, ui = st[b, r, k, 2], st[b, r, k, 3]
                     hc, sc, ws = half_c[k], sin_c[k], w_scale[k]
-                    d_re[b, 0, k] = ws * (dr + hc * (ur - dr))
-                    d_re[b, 1, k] = ws * sc * (ur - dr)
-                    d_im[b, 0, k] = ws * (di + hc * (ui - di))
-                    d_im[b, 1, k] = ws * sc * (ui - di)
+                    d_re[b, 0, k], d_re[b, 1, k] = (
+                        ws * (dr + hc * (ur - dr)), ws * sc * (ur - dr)
+                    )
+                    d_im[b, 0, k], d_im[b, 1, k] = (
+                        ws * (di + hc * (ui - di)), ws * sc * (ui - di)
+                    )
 
 
 @kernel
@@ -264,8 +232,7 @@ def helmholtz_prop_e2t_radial_kernel(
     d_pos_im: Arr[Fin[_n_boxes], Fin[2], Fin[_n_lam], Fin[_n_m], T_val],
     d_neg_re: Arr[Fin[_n_boxes], Fin[2], Fin[_n_lam], Fin[_n_m], T_val],
     d_neg_im: Arr[Fin[_n_boxes], Fin[2], Fin[_n_lam], Fin[_n_m], T_val],
-    xi_pows: Arr[Fin[5], Fin[_n_lam], T_mat],
-    kz_rho: Arr[Fin[_n_lam], T_mat],
+    xi_pows: Arr[Fin[5], Fin[_n_lam], T_mat], kz_rho: Arr[Fin[_n_lam], T_mat],
     m_bits_lsb: Arr[Fin[5], Fin[_n_m], np.int32],
     r_valid_m: Arr[Fin[_n_rad], Fin[_n_m], T_mat],
     f_loc_re: Arr[Fin[_n_boxes], Fin[2], Fin[_n_rad], Fin[2], Fin[_n_m], T_out],
@@ -281,46 +248,33 @@ def helmholtz_prop_e2t_radial_kernel(
         for j in d_pos_re.dom[b, 0]:
             for r in f_loc_re.dom[b, 0]:
                 for mi in d_pos_re.dom[b, 0, j]:
-                    if r == 0:
-                        lp[b, j, r, mi] = (
-                            where(m_bits_lsb[0, mi] != 0, xi_pows[0, j], 1.0)
-                            * where(m_bits_lsb[1, mi] != 0, xi_pows[1, j], 1.0)
-                            * where(m_bits_lsb[2, mi] != 0, xi_pows[2, j], 1.0)
-                            * where(m_bits_lsb[3, mi] != 0, xi_pows[3, j], 1.0)
-                            * where(m_bits_lsb[4, mi] != 0, xi_pows[4, j], 1.0)
-                        )
-                    else:
-                        lp[b, j, r, mi] = (
-                            lp[b, j, r - 1, mi] * xi_pows[1, j] * r_valid_m[r, mi]
-                        )
-                    lpv = lp[b, j, r, mi]
-                    lpk, rr = lpv * kz_rho[j], nr - 1 - r
-                    t0cr = lpv * (d_pos_re[b, 0, j, mi] + d_neg_re[b, 0, j, mi])
-                    t0ci = lpv * (d_pos_im[b, 0, j, mi] + d_neg_im[b, 0, j, mi])
-                    t1cr = lpk * (d_neg_im[b, 0, j, mi] - d_pos_im[b, 0, j, mi])
-                    t1ci = lpk * (d_pos_re[b, 0, j, mi] - d_neg_re[b, 0, j, mi])
-                    t0sr = lpv * (d_pos_re[b, 1, j, mi] + d_neg_re[b, 1, j, mi])
-                    t0si = lpv * (d_pos_im[b, 1, j, mi] + d_neg_im[b, 1, j, mi])
-                    t1sr = lpk * (d_neg_im[b, 1, j, mi] - d_pos_im[b, 1, j, mi])
-                    t1si = lpk * (d_pos_re[b, 1, j, mi] - d_neg_re[b, 1, j, mi])
+                    lp[b, j, r, mi] = (
+                        _lam_bit_pow(m_bits_lsb, xi_pows, j, mi)
+                        if r == 0 else
+                        lp[b, j, r - 1, mi] * xi_pows[1, j] * r_valid_m[r, mi]
+                    )
+                    lpv, rr = lp[b, j, r, mi], nr - 1 - r
+                    lpk = lpv * kz_rho[j]
+                    terms = []
+                    for cs in range(2):
+                        dpr, dpi = d_pos_re[b, cs, j, mi], d_pos_im[b, cs, j, mi]
+                        dnr, dni = d_neg_re[b, cs, j, mi], d_neg_im[b, cs, j, mi]
+                        terms.append((
+                            lpv * (dpr + dnr), lpv * (dpi + dni),
+                            lpk * (dni - dpi), lpk * (dpr - dnr),
+                        ))
                     if j == 0:
-                        f_loc_re[b, 0, rr, 0, mi] = t0cr
-                        f_loc_im[b, 0, rr, 0, mi] = t0ci
-                        f_loc_re[b, 1, rr, 0, mi] = t1cr
-                        f_loc_im[b, 1, rr, 0, mi] = t1ci
-                        f_loc_re[b, 0, rr, 1, mi] = t0sr
-                        f_loc_im[b, 0, rr, 1, mi] = t0si
-                        f_loc_re[b, 1, rr, 1, mi] = t1sr
-                        f_loc_im[b, 1, rr, 1, mi] = t1si
+                        for cs, (r0, i0, r1, i1) in enumerate(terms):
+                            f_loc_re[b, 0, rr, cs, mi] = r0
+                            f_loc_im[b, 0, rr, cs, mi] = i0
+                            f_loc_re[b, 1, rr, cs, mi] = r1
+                            f_loc_im[b, 1, rr, cs, mi] = i1
                     else:
-                        f_loc_re[b, 0, rr, 0, mi] += t0cr
-                        f_loc_im[b, 0, rr, 0, mi] += t0ci
-                        f_loc_re[b, 1, rr, 0, mi] += t1cr
-                        f_loc_im[b, 1, rr, 0, mi] += t1ci
-                        f_loc_re[b, 0, rr, 1, mi] += t0sr
-                        f_loc_im[b, 0, rr, 1, mi] += t0si
-                        f_loc_re[b, 1, rr, 1, mi] += t1sr
-                        f_loc_im[b, 1, rr, 1, mi] += t1si
+                        for cs, (r0, i0, r1, i1) in enumerate(terms):
+                            f_loc_re[b, 0, rr, cs, mi] += r0
+                            f_loc_im[b, 0, rr, cs, mi] += i0
+                            f_loc_re[b, 1, rr, cs, mi] += r1
+                            f_loc_im[b, 1, rr, cs, mi] += i1
 
 
 @kernel
@@ -363,15 +317,13 @@ def helmholtz_prop_e2t_azimuthal_cpu_kernel(
     for b in d_re.dom:
         for j in ring_mode_idx.dom:
             for m0 in d_re.dom[b, 0, j]:
-                d_re[b, 0, j, m0], d_re[b, 1, j, m0] = 0.0, 0.0
-                d_im[b, 0, j, m0], d_im[b, 1, j, m0] = 0.0, 0.0
+                for cs in range(2):
+                    d_re[b, cs, j, m0], d_im[b, cs, j, m0] = 0.0, 0.0
             for r in ring_mode_idx.dom[j]:
                 mu = ring_mode_idx[j, r]
                 vr, vi = let(v_re[b, mu]), let(v_im[b, mu])
                 for m in d_re.dom[b, 0, j]:
-                    cr, ci = az_cos_re[mu, m], az_cos_im[mu, m]
-                    sr, si = az_sin_re[mu, m], az_sin_im[mu, m]
-                    d_re[b, 0, j, m] += cr * vr + ci * vi
-                    d_im[b, 0, j, m] += cr * vi - ci * vr
-                    d_re[b, 1, j, m] += sr * vr + si * vi
-                    d_im[b, 1, j, m] += sr * vi - si * vr
+                    for cs, ar, ai in ((0, az_cos_re, az_cos_im),
+                                       (1, az_sin_re, az_sin_im)):
+                        d_re[b, cs, j, m] += ar[mu, m] * vr + ai[mu, m] * vi
+                        d_im[b, cs, j, m] += ar[mu, m] * vi - ai[mu, m] * vr

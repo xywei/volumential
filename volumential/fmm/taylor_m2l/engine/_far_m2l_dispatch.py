@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Universal SVD M2L stage and top-level M2L dispatch for TaylorM2LFarFieldEngine."""
+"""Universal SVD M2L stage and top-level M2L dispatch for TaylorM2L."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import numpy as np
 from volumential._runtime.device import collect_events
 from volumential.fmm.driver import BoxIndexArray, StageResult
 from volumential.fmm.taylor_m2l import kernels as _tk
+from volumential.fmm.taylor_m2l._native_c._executors import _run_svd_m2l_driver
 from volumential.fmm.taylor_m2l.engine._schedules import (
     _complex_pairs,
     _dense_acc_sched,
@@ -41,115 +42,71 @@ def _run_level_svd_m2l_impl(
     cl, cla = _require_pyopencl()
     assert plan_lv.svd_ops is not None
     sdev = plan_lv.svd_ops
-    q, alloc, tf = self.queue, self._mem_pool, self.config.transform
-    dt = self.work_dtype
+    q, alloc, tf, dt = self.queue, self._mem_pool, self.config.transform, (
+        self.work_dtype
+    )
     nb, cplx = plan_lv.n_src_lev, self.is_complex
     n_modes = int(mp_lev.re.shape[1]) if cplx else int(mp_lev.shape[1])
-    sp3, one, esc = _spec3(dt), dt.type(1.0), dt.type(sdev.extent_scale)
+    sp3, one = _spec3(dt), dt.type(1.0)
+    ev = [cl.enqueue_marker(q, wait_for=list(wait_for) or None)]
 
-    def _mk(sh: tuple[int, ...]) -> Any:
-        return cla.empty(q, sh, dtype=dt, allocator=alloc)
+    def _run(sc: Any, nc: int, args: dict[str, Any]) -> None:
+        ev[0] = _tk.launch_2d(sc, q, tf, nc, nb, sp3, args, wait_for=[ev[0]])
+
+    def _zero(arrs: list[Any]) -> None:
+        for a in arrs:
+            a.fill(0, queue=q)
+        ev[0] = cl.enqueue_marker(q, wait_for=collect_events([ev[0]], *arrs))
 
     def _dense(
         acc: bool, n_out: int, ir: Any, ii: Any, mr: Any, mi: Any,
-        sc: Any, or_: Any, oi: Any, ev: Any,
-    ) -> Any:
+        sc: Any, _s: float, or_: Any, oi: Any,
+    ) -> None:
+        sc_d = dt.type(sc)
         if not cplx:
-            return _tk.launch_2d(
-                _dense_acc_sched if acc else _dense_ow_sched,
-                q, tf, n_out, nb, sp3,
-                {"inp": ir, "mat_t": mr, "scale": sc, "out": or_}, wait_for=[ev],
+            _run(
+                _dense_acc_sched if acc else _dense_ow_sched, n_out,
+                {"inp": ir, "mat_t": mr, "scale": sc_d, "out": or_},
             )
-        return _tk.launch_2d(
-            _dense_cplx_acc_sched if acc else _dense_cplx_ow_sched,
-            q, tf, n_out, nb, sp3,
+            return
+        _run(
+            _dense_cplx_acc_sched if acc else _dense_cplx_ow_sched, n_out,
             {"inp_re": ir, "inp_im": ii, "mat_re_t": mr, "mat_im_t": mi,
-             "scale": sc, "out_re": or_, "out_im": oi},
-            wait_for=[ev],
+             "scale": sc_d, "out_re": or_, "out_im": oi},
         )
 
-    evt = cl.enqueue_marker(q, wait_for=list(wait_for) or None)
-    rot_r, lrot_r = _mk((nb, n_modes)), _mk((nb, n_modes))
-    rot_i = _mk((nb, n_modes)) if cplx else None
-    lrot_i = _mk((nb, n_modes)) if cplx else None
-    mp_r, mp_i = (mp_lev.re, mp_lev.im) if cplx else (mp_lev, None)
-    lo_r, lo_i = (loc_lev.re, loc_lev.im) if cplx else (loc_lev, None)
+    def _svd(
+        cpd: Any, cid: int, csr: Any, wr: Any, wi: Any, vr: Any, vi: Any, rk: int
+    ) -> None:
+        cmn = {
+            "u_sx": cpd.u_sx_dev, "u_sy": cpd.u_sy_dev, "v_sx": cpd.v_sx_dev,
+            "v_sy": cpd.v_sy_dev, "cid_qid": sdev.cid_qid_dev[cid],
+            "cid_fx": sdev.cid_fx_dev[cid], "cid_fy": sdev.cid_fy_dev[cid],
+            "pair_sbox": csr.pair_sbox_rows, "pair_cid": csr.pair_cid_rows,
+        }
+        if not cplx:
+            _run(_tk.taylor_svd_m2l_csr_schedule, rk,
+                 {"w_src": wr, "c_quad_t": cpd.c_quad_t_re, "v_out": vr, **cmn})
+            return
+        _run(_tk.taylor_svd_m2l_complex_csr_schedule, rk, {
+            "w_re": wr, "w_im": wi, "c_re_t": cpd.c_quad_t_re,
+            "c_im_t": cpd.c_quad_t_im, "v_re": vr, "v_im": vi, **cmn,
+        })
 
-    for ax in range(self.dim):
-        cp, cn = 2 * ax, 2 * ax + 1
-        hp = plan_lv.direct_cones[cp].n_pairs > 0
-        hn = plan_lv.direct_cones[cn].n_pairs > 0
-        if not hp and not hn:
-            continue
-        if ax == 0:
-            mf_r, mf_i, dst_r, dst_i = mp_r, mp_i, lo_r, lo_i
-        else:
-            sv = sdev.swap_z2y_val_dev if ax == 1 else sdev.swap_z2x_val_dev
-            sc = sdev.swap_z2y_col_dev if ax == 1 else sdev.swap_z2x_col_dev
-            for sa, da in ((mp_r, rot_r), *([(mp_i, rot_i)] if cplx else [])):
-                evt = _tk.launch_2d(
-                    _sparse_ow_sched, q, tf, n_modes, nb, sp3,
-                    {"inp": sa, "w_val": sv, "w_col": sc, "scale": one, "out": da},
-                    wait_for=[evt],
-                )
-            lrot_r.fill(0, queue=q)
-            if lrot_i is not None:
-                lrot_i.fill(0, queue=q)
-            wf = collect_events(
-                [evt], lrot_r, *([lrot_i] if lrot_i is not None else ())
-            )
-            evt = cl.enqueue_marker(q, wait_for=wf)
-            mf_r, mf_i, dst_r, dst_i = rot_r, rot_i, lrot_r, lrot_i
-
-        cpd = sdev.cone_pair_dev[ax]
-        rk = cpd.rank
-        w_r, v_r = _mk((nb, rk)), _mk((nb, rk))
-        w_i, v_i = (_mk((nb, rk)), _mk((nb, rk))) if cplx else (None, None)
-
-        for cid, pos, act in ((cp, True, hp), (cn, False, hn)):
-            if not act:
-                continue
-            csr = plan_lv.direct_cones[cid]
-            vhr = cpd.v_h_pos_re if pos else cpd.v_h_neg_re
-            vhi = (cpd.v_h_pos_im if pos else cpd.v_h_neg_im) if cplx else None
-            utr = cpd.u_t_pos_re if pos else cpd.u_t_neg_re
-            uti = (cpd.u_t_pos_im if pos else cpd.u_t_neg_im) if cplx else None
-            evt = _dense(False, rk, mf_r, mf_i, vhr, vhi, one, w_r, w_i, evt)
-            cmn = {
-                "u_sx": cpd.u_sx_dev, "u_sy": cpd.u_sy_dev,
-                "v_sx": cpd.v_sx_dev, "v_sy": cpd.v_sy_dev,
-                "cid_qid": sdev.cid_qid_dev[cid], "cid_fx": sdev.cid_fx_dev[cid],
-                "cid_fy": sdev.cid_fy_dev[cid], "pair_sbox": csr.pair_sbox_rows,
-                "pair_cid": csr.pair_cid_rows,
-            }
-            if not cplx:
-                m2l_sc, m2l_a = _tk.taylor_svd_m2l_csr_schedule, {
-                    "w_src": w_r, "c_quad_t": cpd.c_quad_t_re, "v_out": v_r, **cmn,
-                }
-            else:
-                m2l_sc, m2l_a = _tk.taylor_svd_m2l_complex_csr_schedule, {
-                    "w_re": w_r, "w_im": w_i, "c_re_t": cpd.c_quad_t_re,
-                    "c_im_t": cpd.c_quad_t_im, "v_re": v_r, "v_im": v_i, **cmn,
-                }
-            evt = _tk.launch_2d(m2l_sc, q, tf, rk, nb, sp3, m2l_a, wait_for=[evt])
-            evt = _dense(True, n_modes, v_r, v_i, utr, uti, esc, dst_r, dst_i, evt)
-
-        del w_r, v_r, w_i, v_i
-        if ax > 0:
-            stv = sdev.swap_y2z_t_val_dev if ax == 1 else sdev.swap_x2z_t_val_dev
-            stc = sdev.swap_y2z_t_col_dev if ax == 1 else sdev.swap_x2z_t_col_dev
-            for sa, da in ((lrot_r, lo_r), *([(lrot_i, lo_i)] if cplx else [])):
-                evt = _tk.launch_2d(
-                    _sparse_acc_sched, q, tf, n_modes, nb, sp3,
-                    {"inp": sa, "w_val": stv, "w_col": stc, "scale": one, "out": da},
-                    wait_for=[evt],
-                )
-
-    del rot_r, lrot_r, rot_i, lrot_i
-    lo_r.add_event(evt)
-    if lo_i is not None:
-        lo_i.add_event(evt)
-    return evt
+    _run_svd_m2l_driver(
+        self.dim, plan_lv.direct_cones, sdev, mp_lev, loc_lev, n_modes=n_modes,
+        is_complex=cplx, pair_attr="cone_pair_dev", suf="_dev",
+        alloc=lambda _nm, nc: cla.empty(q, (nb, nc), dtype=dt, allocator=alloc),
+        zero=_zero,
+        sparse=lambda acc, sa, wv, wc, da: _run(
+            _sparse_acc_sched if acc else _sparse_ow_sched, n_modes,
+            {"inp": sa, "w_val": wv, "w_col": wc, "scale": one, "out": da},
+        ),
+        dense=_dense, svd=_svd,
+    )
+    for lo_a in ((loc_lev.re, loc_lev.im) if cplx else (loc_lev,)):
+        lo_a.add_event(ev[0])
+    return ev[0]
 
 
 def _multipole_to_local_impl(

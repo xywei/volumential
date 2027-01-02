@@ -111,8 +111,9 @@ def apply_cone_lifting_opencl(
         lifting_ops, cone_id, "dev", v0_re, v0_im, out0_re, out0_im,
         v1_re, v1_im, out1_re, out1_im,
     )
-    sc = _lk.taylor_exp_lift_1ch_schedule if is_1 else (
-        _lk.taylor_exp_lift_2ch_schedule
+    sc = (
+        _lk.taylor_exp_lift_1ch_schedule if is_1
+        else _lk.taylor_exp_lift_2ch_schedule
     )
     return _tk.launch_2d(
         sc, queue, transform, int(v0_re.shape[1]), int(v0_re.shape[0]),
@@ -170,8 +171,10 @@ def apply_cone_monopole_native_c(
     """Apply per-cone analytic monopole constants on Native-C."""
     _ = dt_str
     for sbox_r, sc in _iter_mono(lifting_ops, plan_lv, mh):
-        monopole_knl(mpole=mp_lev, pair_sbox=sbox_r, zero_mode=mh.zero_mode,
-                     const_scale=sc, loc=loc_lev)
+        monopole_knl(
+            mpole=mp_lev, pair_sbox=sbox_r, zero_mode=mh.zero_mode,
+            const_scale=sc, loc=loc_lev,
+        )
 
 
 def _build_vector_lifting_tables(
@@ -217,26 +220,24 @@ def _run_vec_ms(
     ms: Any, is_z: bool, ne: int, suf: str, ax_pows: tuple[Any, ...],
     w0r: Any, w0i: Any, v0r: Any, v0i: Any, bk: dict[str, Any],
 ) -> None:
-    def _g(k: str) -> Any:
-        return getattr(ms, k + suf)
-
     al = bk["alloc"]
     ur, ui = al("ms_ur", (ms.n_src_slabs, ne)), al("ms_ui", (ms.n_src_slabs, ne))
     qr, qi = al("ms_qr", (ms.n_tgt_slabs, ne)), al("ms_qi", (ms.n_tgt_slabs, ne))
+    g = lambda k: getattr(ms, k + suf)  # noqa: E731
     bk["call"]("merge", ne, {
-        "w_re": w0r, "w_im": w0i, "slab_children": _g("src_children"),
-        "slab_valid": _g("src_valid"), "sh_re": _g("merge_re"),
-        "sh_im": _g("merge_im"), "u_re": ur, "u_im": ui,
+        "w_re": w0r, "w_im": w0i, "slab_children": g("src_children"),
+        "slab_valid": g("src_valid"), "sh_re": g("merge_re"),
+        "sh_im": g("merge_im"), "u_re": ur, "u_im": ui,
     }, n_rows=ms.n_src_slabs)
     bk["sep_e2e"](
-        ur, ui, *ax_pows, *(_g(k) for k in _SLAB_K),
+        ur, ui, *ax_pows, *(g(k) for k in _SLAB_K),
         ms.slab_sbox_rows, ms.slab_cid_rows, qr, qi,
     )
     sp = (
-        {**{k: _g(k) for k in _Z_K}, "xy_re": _g("split_xy_re"),
-         "xy_im": _g("split_xy_im")} if is_z else
-        {"tgt_slab": _g("tgt_slab"), "tgt_x_id": _g("tgt_x_id"),
-         "x_re": _g("split_x_re"), "x_im": _g("split_x_im")}
+        {**{k: g(k) for k in _Z_K}, "xy_re": g("split_xy_re"),
+         "xy_im": g("split_xy_im")} if is_z else
+        {"tgt_slab": g("tgt_slab"), "tgt_x_id": g("tgt_x_id"),
+         "x_re": g("split_x_re"), "x_im": g("split_x_im")}
     )
     bk["call"]("split_z" if is_z else "split_y", ne,
                {"q_re": qr, "q_im": qi, **sp, "v_re": v0r, "v_im": v0i})
@@ -247,17 +248,13 @@ def _run_vec_m2l_driver(
     vtbl: Any, mp_list: Sequence[Any], loc_list: Sequence[Any], *,
     one: Any, g_scale: Any, bk: dict[str, Any],
 ) -> None:
-    def _g(k: str) -> Any:
-        return getattr(m_ops, k + suf)
-
     ops, n_b, n_modes = m_ops.ops, plan_lv.n_src_lev, self.n_modes
     n_g, n_m, n_rad, n_lam = ops.n_gamma, ops.n_m, ops.n_rad_slots, ops.rule.n_lam
     n_ch, n_ch_p = self.n_channels, 2 * n_m
     is_bih, n_f = n_ch == 2, n_g * n_rad * n_ch_p
     al, call = bk["alloc"], bk["call"]
-
-    def al_n(t: str, n: int, sh: tuple[int, ...]) -> list[Any]:
-        return [al(f"{t}_{i}", sh) for i in range(n)]
+    g = lambda k: getattr(m_ops, k + suf)  # noqa: E731
+    al_n = lambda t, n, sh: [al(f"{t}_{i}", sh) for i in range(n)]  # noqa: E731
 
     rot_t, loc_r = al("rot_tmp", (n_b, n_modes)), al("loc_rot", (n_b, n_modes))
     f_buf, f_loc = al("f_buf", (n_b, n_f)), al("f_loc", (n_b, n_f))
@@ -265,7 +262,7 @@ def _run_vec_m2l_driver(
     fl_5d = f_loc.reshape((n_b, n_g, n_rad, 2, n_m))
     cp = [al_n(f"cp{c}", self.n_src, (n_b, n_lam, n_ch_p)) for c in range(n_ch)]
     cn = [al_n(f"cn{c}", self.n_src, (n_b, n_lam, n_ch_p)) for c in range(n_ch)]
-    lp, sr = _g("lam_pows"), _g("s_rho")
+    lp, sr = g("lam_pows"), g("s_rho")
 
     for ax in range(self.dim):
         c_pos, c_neg = 2 * ax, 2 * ax + 1
@@ -276,16 +273,22 @@ def _run_vec_m2l_driver(
             mp_f = mp_list[j] if ax == 0 else rot_t
             if ax != 0:
                 sw = "swap_z2y" if ax == 1 else "swap_z2x"
-                bk["sparse"](False, n_modes, mp_list[j], _g(f"{sw}_val"),
-                             _g(f"{sw}_col"), one, rot_t)
-            bk["sparse"](False, n_f, mp_f, _g("c2f_val"), _g("c2f_col"), one, f_buf)
-            r_io = ({"c_pos0": cp[0][j], "c_neg0": cn[0][j], "c_pos1": cp[1][j],
-                     "c_neg1": cn[1][j]} if is_bih
-                    else {"c_pos": cp[0][j], "c_neg": cn[0][j]})
-            call("t2e_rad", n_ch_p, {"f_buf": f_4d, "lam_pows": lp, "s_rho": sr,
-                                     "ch_bits_lsb": _g("ch_bits_lsb"), **r_io})
+                bk["sparse"](
+                    False, n_modes, mp_list[j], g(f"{sw}_val"),
+                    g(f"{sw}_col"), one, rot_t,
+                )
+            bk["sparse"](False, n_f, mp_f, g("c2f_val"), g("c2f_col"), one, f_buf)
+            r_io = (
+                {"c_pos0": cp[0][j], "c_neg0": cn[0][j],
+                 "c_pos1": cp[1][j], "c_neg1": cn[1][j]}
+                if is_bih else {"c_pos": cp[0][j], "c_neg": cn[0][j]}
+            )
+            call("t2e_rad", n_ch_p, {
+                "f_buf": f_4d, "lam_pows": lp, "s_rho": sr,
+                "ch_bits_lsb": g("ch_bits_lsb"), **r_io,
+            })
         ne = ops.rule.mode_counts_by_axis[ax]
-        ax_pows = tuple(_g(k)[ax] for k in _POW_K)
+        ax_pows = tuple(g(k)[ax] for k in _POW_K)
         w = [(al(f"w{c}r", (n_b, ne)), al(f"w{c}i", (n_b, ne))) for c in range(n_ch)]
         v = [bk["alloc_v"](f"v{c}", self.n_src, n_b, ne) for c in range(n_ch)]
         o = [bk["alloc_v"](f"o{c}", self.n_out, n_b, ne) for c in range(n_ch)]
@@ -304,10 +307,10 @@ def _run_vec_m2l_driver(
                     assert ps_r is not None and pc_r is not None
                     call("e2e_bih", ne, {
                         "w0_re": w[0][0], "w0_im": w[0][1], "w1_re": w[1][0],
-                        "w1_im": w[1][1], "f_dd_pow": _g("f_dd_pow")[ax],
+                        "w1_im": w[1][1], "f_dd_pow": g("f_dd_pow")[ax],
                         **dict(zip(_POW_K, ax_pows, strict=True)),
-                        **{k: _g(k)[cid] for k in _CID_K},
-                        "cid_dd_idx": _g("cid_dd3")[cid], "pair_sbox": ps_r,
+                        **{k: g(k)[cid] for k in _CID_K},
+                        "cid_dd_idx": g("cid_dd3")[cid], "pair_sbox": ps_r,
                         "pair_cid": pc_r, "v0_re": v[0][0][j], "v0_im": v[0][1][j],
                         "v1_re": v[1][0][j], "v1_im": v[1][1][j],
                     })
@@ -315,13 +318,15 @@ def _run_vec_m2l_driver(
                     ms_z = plan_lv.merge_z[cid] if cid < 2 else None
                     ms_y = plan_lv.merge_y[cid - 2] if 2 <= cid < 4 else None
                     if ms_z is not None or ms_y is not None:
-                        _run_vec_ms(ms_z or ms_y, ms_z is not None, ne, suf, ax_pows,
-                                    w[0][0], w[0][1], v[0][0][j], v[0][1][j], bk)
+                        _run_vec_ms(
+                            ms_z or ms_y, ms_z is not None, ne, suf, ax_pows,
+                            w[0][0], w[0][1], v[0][0][j], v[0][1][j], bk,
+                        )
                     else:
                         assert ps_r is not None and pc_r is not None
                         bk["sep_e2e"](
                             w[0][0], w[0][1], *ax_pows,
-                            *(_g(k)[cid] for k in (*_CID_K, "cid_dd3")),
+                            *(g(k)[cid] for k in (*_CID_K, "cid_dd3")),
                             ps_r, pc_r, v[0][0][j], v[0][1][j],
                         )
             bk["lift_vec"](cid, ne, v, o)
@@ -330,19 +335,25 @@ def _run_vec_m2l_driver(
                     bk["e2t_az"](ax, o[c][0][i], o[c][1][i], dl_s[c][i])
         del w, v, o
         for i in range(self.n_out):
-            e_io = ({"d_pos0": dp[0][i], "d_neg0": dn[0][i], "d_pos1": dp[1][i],
-                     "d_neg1": dn[1][i]} if is_bih
-                    else {"d_pos": dp[0][i], "d_neg": dn[0][i]})
+            e_io = (
+                {"d_pos0": dp[0][i], "d_neg0": dn[0][i],
+                 "d_pos1": dp[1][i], "d_neg1": dn[1][i]}
+                if is_bih else {"d_pos": dp[0][i], "d_neg": dn[0][i]}
+            )
             call("e2t_rad", n_m, {
-                "lam_pows": lp, "s_rho": sr, "m_bits_lsb": _g("m_bits_lsb"),
-                "r_valid_m": _g("r_valid_m"), "f_loc": fl_5d, **e_io,
+                "lam_pows": lp, "s_rho": sr, "m_bits_lsb": g("m_bits_lsb"),
+                "r_valid_m": g("r_valid_m"), "f_loc": fl_5d, **e_io,
             })
-            bk["sparse"](ax == 0, n_modes, f_loc, _g("f2c_val"), _g("f2c_col"),
-                         g_scale, loc_list[i] if ax == 0 else loc_r)
+            bk["sparse"](
+                ax == 0, n_modes, f_loc, g("f2c_val"), g("f2c_col"),
+                g_scale, loc_list[i] if ax == 0 else loc_r,
+            )
             if ax != 0:
                 sw = "swap_y2z_t" if ax == 1 else "swap_x2z_t"
-                bk["sparse"](True, n_modes, loc_r, _g(f"{sw}_val"),
-                             _g(f"{sw}_col"), one, loc_list[i])
+                bk["sparse"](
+                    True, n_modes, loc_r, g(f"{sw}_val"), g(f"{sw}_col"),
+                    one, loc_list[i],
+                )
         del dp, dn
     b_sq = float(ops.monopole_b_norm) ** 2
     for cid, m_mat in enumerate(vtbl.monopole_const_by_cone):
@@ -352,8 +363,10 @@ def _run_vec_m2l_driver(
         for i in range(self.n_out):
             for j in range(self.n_src):
                 if abs(mc := float(m_mat[i, j])) > 0.0:
-                    bk["monopole"](mp_list[j], csr.pair_sbox_rows, _g("zero_mode"),
-                                   vtbl.global_scale * mc * b_sq, loc_list[i])
+                    bk["monopole"](
+                        mp_list[j], csr.pair_sbox_rows, g("zero_mode"),
+                        vtbl.global_scale * mc * b_sq, loc_list[i],
+                    )
 
 
 def _run_level_vec_m2l_native_c(
@@ -419,8 +432,10 @@ def _run_level_vec_m2l_native_c(
             mpole=mp, pair_sbox=ps, zero_mode=zm, const_scale=float(sc), loc=loc
         ),
     }
-    _run_vec_m2l_driver(self, plan_lv, mh, "", vtbl, mp_list, loc_list,
-                        one=1.0, g_scale=float(vtbl.global_scale), bk=bk)
+    _run_vec_m2l_driver(
+        self, plan_lv, mh, "", vtbl, mp_list, loc_list,
+        one=1.0, g_scale=float(vtbl.global_scale), bk=bk,
+    )
 
 
 def _run_level_vec_m2l_opencl(
@@ -436,8 +451,9 @@ def _run_level_vec_m2l_opencl(
     mdev = plan_lv.monomial_ops
     assert mdev is not None
     ops, vtbl = mdev.ops, self._get_vec_tables(level)
-    q, alloc = self.queue, self._anchor._mem_pool
-    tf, dt = self.config.transform, self.work_dtype
+    q, alloc, tf, dt = (
+        self.queue, self._anchor._mem_pool, self.config.transform, self.work_dtype
+    )
     n_b, n_m, n_lam = plan_lv.n_src_lev, ops.n_m, ops.rule.n_lam
     n_jm, is_bih = n_lam * n_m, self.n_channels == 2
     spec_3 = (("T_val", dt), ("T_mat", dt), ("T_out", dt))
@@ -452,8 +468,10 @@ def _run_level_vec_m2l_opencl(
         "split_z": _tk.taylor_e2e_split_z_schedule,
         "split_y": _tk.taylor_e2e_split_y_schedule,
     }
-    l_sc = ((_lk.taylor_exp_lift_2ch_schedule, _lk._lift_2ch_acc_sched) if is_bih
-            else (_lk.taylor_exp_lift_1ch_schedule, _lk._lift_1ch_acc_sched))
+    l_sc = (
+        (_lk.taylor_exp_lift_2ch_schedule, _lk._lift_2ch_acc_sched) if is_bih
+        else (_lk.taylor_exp_lift_1ch_schedule, _lk._lift_1ch_acc_sched)
+    )
 
     def _run(sc: Any, nc: int, args: dict[str, Any], nr: int | None = None) -> None:
         ev[0] = _tk.launch_2d(
@@ -524,8 +542,10 @@ def _run_level_vec_m2l_opencl(
              "const_scale": dt.type(sc), "loc": loc}, wait_for=[ev[0]],
         )),
     }
-    _run_vec_m2l_driver(self, plan_lv, mdev, "_dev", vtbl, mp_list, loc_list,
-                        one=dt.type(1.0), g_scale=dt.type(vtbl.global_scale), bk=bk)
+    _run_vec_m2l_driver(
+        self, plan_lv, mdev, "_dev", vtbl, mp_list, loc_list,
+        one=dt.type(1.0), g_scale=dt.type(vtbl.global_scale), bk=bk,
+    )
     for arr in loc_list:
         arr.add_event(ev[0])
     return ev[0]
@@ -549,12 +569,15 @@ class VectorLiftedTaylorM2LEngine:
             TaylorM2LFarFieldEngine,
         )
 
-        sg = tuple(tuple(r) for r in specs_grid)
-        kg = tuple(tuple(r) for r in kernels_grid)
+        sg, kg = tuple(tuple(r) for r in specs_grid), tuple(
+            tuple(r) for r in kernels_grid
+        )
         self.n_out, self.n_src = len(sg), len(sg[0]) if sg else 0
         self.specs_grid, self.kernels_grid = sg, kg
-        if (self.n_out < 1 or self.n_src < 1 or len(kg) != self.n_out
-                or any(len(r) != self.n_src for r in (*sg, *kg))):
+        if (
+            self.n_out < 1 or self.n_src < 1 or len(kg) != self.n_out
+            or any(len(r) != self.n_src for r in (*sg, *kg))
+        ):
             raise ValueError("specs_grid and kernels_grid shape mismatch")
         s0 = sg[0][0]
         self.dim, self.n_channels = s0.dim, s0.n_channels
@@ -635,19 +658,13 @@ class VectorLiftedTaylorM2LEngine:
         if len(source_weights) != self.n_src:
             raise ValueError(f"expected {self.n_src} sources")
         w, tr, t0 = self._anchor, self._anchor.traversal, time.perf_counter()
-        ls_tp = tr.level_start_target_or_target_parent_box_nrs
-        tp_b = tr.target_or_target_parent_boxes
+        ls_tp, tp_b = (
+            tr.level_start_target_or_target_parent_box_nrs,
+            tr.target_or_target_parent_boxes,
+        )
         t_up, sw_tree, mpoles = time.perf_counter(), [], []
         for raw in source_weights:
-            if self._use_native_c:
-                sw: Any = np.ascontiguousarray(
-                    to_host(self.queue, raw) if isinstance(raw, cla_t) else raw,
-                    self.dtype,
-                )
-            else:
-                sw = raw if isinstance(raw, cla_t) else cla.to_device(
-                    self.queue, np.ascontiguousarray(raw, self.dtype)
-                )
+            sw = w._to_host_dt(raw) if self._use_native_c else w._to_dev_arr(raw)
             sw_ord = w.reorder_sources(sw)
             sw_tree.append(sw_ord)
             mp_j = w.form_multipoles(
@@ -664,13 +681,15 @@ class VectorLiftedTaylorM2LEngine:
         levs = [lv for lv in range(2, self.nlevels) if int(ls[lv + 1]) > int(ls[lv])]
         if self._use_native_c:
             for lv in levs:
-                _run_level_vec_m2l_native_c(self, lv, [m[lv] for m in mpoles],
-                                            [lo[lv] for lo in locs])
+                _run_level_vec_m2l_native_c(
+                    self, lv, [m[lv] for m in mpoles], [lo[lv] for lo in locs]
+                )
         else:
             evt = cl.enqueue_marker(self.queue)
             for lv in levs:
-                evt = _run_level_vec_m2l_opencl(self, lv, [m[lv] for m in mpoles],
-                                                [lo[lv] for lo in locs], [evt])
+                evt = _run_level_vec_m2l_opencl(
+                    self, lv, [m[lv] for m in mpoles], [lo[lv] for lo in locs], [evt]
+                )
             evt.wait()
             w._mem_pool.free_held()
         t_m2l_s, tplan = time.perf_counter() - t_m2l, w.native_plan.traversal_plan
@@ -685,8 +704,9 @@ class VectorLiftedTaylorM2LEngine:
         t_dn, results = time.perf_counter(), []
         for i in range(self.n_out):
             loc_i = w.refine_locals(ls_tp, tp_b, locs[i])[0]
-            pot = w.eval_locals(tr.level_start_target_box_nrs, tr.target_boxes,
-                                loc_i)[0][0]
+            pot = w.eval_locals(
+                tr.level_start_target_box_nrs, tr.target_boxes, loc_i
+            )[0][0]
             if has_l3:
                 for j in range(self.n_src):
                     pot = pot + self._get_comp_engine(i, j).eval_multipoles(
@@ -700,9 +720,11 @@ class VectorLiftedTaylorM2LEngine:
         if not self._use_native_c:
             self.queue.finish()
         if timing_out is not None:
-            timing_out.update(upward_s=t_up_s, m2l_s=t_m2l_s,
-                              downward_s=time.perf_counter() - t_dn,
-                              total_s=time.perf_counter() - t0)
+            timing_out.update(
+                upward_s=t_up_s, m2l_s=t_m2l_s,
+                downward_s=time.perf_counter() - t_dn,
+                total_s=time.perf_counter() - t0,
+            )
         return tuple(results)
 
 
@@ -714,11 +736,11 @@ def _tensor_solver(
     import sumpy.kernel as sk
 
     d, cls = int(dim), getattr(sk, k_attr, getattr(sk, k_fb))
-    kg = tuple(tuple(cls(d, i, j) for j in range(d)) for i in range(d))
     sg = tuple(tuple(spec_fn(d, i, j) for j in range(d)) for i in range(d))
     return VectorLiftedTaylorM2LEngine(
         queue, tree_or_plan, quad_order=quad_order, config=config, dtype=dtype,
-        kernels_grid=kg, specs_grid=sg, kernel_extra_kwargs=kw,
+        kernels_grid=tuple(tuple(cls(d, i, j) for j in range(d)) for i in range(d)),
+        specs_grid=sg, kernel_extra_kwargs=kw,
     )
 
 
@@ -777,8 +799,9 @@ def make_laplace_gradient_solver(
     config: Any | None = None, dtype: Any = np.float64,
 ) -> VectorLiftedTaylorM2LEngine:
     """Create a shared-``T2E``/``E2E`` 2D or 3D Laplace gradient solver."""
-    return _laplace_deriv_solver(queue, tree_or_plan, quad_order, dim, False,
-                                 config, dtype)
+    return _laplace_deriv_solver(
+        queue, tree_or_plan, quad_order, dim, False, config, dtype
+    )
 
 
 def make_laplace_hessian_solver(
@@ -786,16 +809,18 @@ def make_laplace_hessian_solver(
     config: Any | None = None, dtype: Any = np.float64,
 ) -> VectorLiftedTaylorM2LEngine:
     """Create a shared-``T2E``/``E2E`` 2D or 3D Laplace Hessian solver."""
-    return _laplace_deriv_solver(queue, tree_or_plan, quad_order, dim, True,
-                                 config, dtype)
+    return _laplace_deriv_solver(
+        queue, tree_or_plan, quad_order, dim, True, config, dtype
+    )
 
 
 def clear_lifting_compiled_cache() -> None:
     """Release all cached lifting schedules and Native-C binaries."""
     _lk.clear_lifting_native_c_cache()
-    for fn in (_lk.taylor_exp_lift_1ch_schedule, _lk.taylor_exp_lift_2ch_schedule,
-               _lk._lift_1ch_acc_sched, _lk._lift_2ch_acc_sched,
-               _lk.taylor_exp_lift_1ch_vec_schedule,
-               _lk.taylor_exp_lift_2ch_vec_schedule):
+    for fn in (
+        _lk.taylor_exp_lift_1ch_schedule, _lk.taylor_exp_lift_2ch_schedule,
+        _lk._lift_1ch_acc_sched, _lk._lift_2ch_acc_sched,
+        _lk.taylor_exp_lift_1ch_vec_schedule, _lk.taylor_exp_lift_2ch_vec_schedule,
+    ):
         with contextlib.suppress(Exception):
             fn.cache_clear()

@@ -28,33 +28,10 @@ from volumential.fmm.pde_conforming.basis import (
     _sparsify_projected_matrix,
 )
 from volumential.fmm.pde_conforming.config import PDEConformingConfig
-from volumential.fmm.pde_conforming.engine._base_eval import (
-    _decode_extra_tail_impl,
-    _decode_u_H_to_pot_impl,
-    _encode_src_modes_impl,
-    _eval_direct_target_impl,
-    _get_batch_box_indices_impl,
-    _get_batch_box_scales_impl,
-    _normalize_batch_rhs_input_impl,
-    _run_octant_butterfly_scatter_impl,
-    _run_parity_matvec_impl,
-)
-from volumential.fmm.pde_conforming.engine._base_native_c import (
-    _decode_u_H_to_pot_native_c_impl,
-    _encode_src_modes_native_c_impl,
-    _ensure_native_c_host_state_impl,
-    _eval_direct_target_native_c_impl,
-    _nc_calls_impl,
-)
-from volumential.fmm.pde_conforming.engine._base_setup import (
-    _build_per_kernel_raw_plans_impl,
-    _build_target_kernel_state_impl,
-    _check_common_compatibility_impl,
-    _check_node_projection_impl,
-    _fold_and_pack_octant_impl,
-    _probe_sumpy_e2p_basis_impl,
-    _resolve_precision_state_impl,
-    _setup_common_impl,
+from volumential.fmm.pde_conforming.engine import (
+    _base_eval as _be,
+    _base_native_c as _bnc,
+    _base_setup as _bs,
 )
 from volumential.fmm.pde_conforming.engine._helpers import (
     _PDEConformingFallbackError,
@@ -130,8 +107,7 @@ class BasePDEConformingEngine:
         self.precision_mode: str = "fp64"
         self._precision_policy: PrecisionPolicy = (
             DEFAULT_PRECISION_POLICY
-            if config.precision_policy is None
-            else config.precision_policy
+            if config.precision_policy is None else config.precision_policy
         )
         self._last_safety_margin: float | None = None
         self._last_precision_fallback_reason: str | None = None
@@ -164,8 +140,7 @@ class BasePDEConformingEngine:
         if self.precision_report is None:
             return None
         fp64_b = (
-            self.fp64_table_dense_bytes
-            if self.fp64_table_dense_bytes > 0
+            self.fp64_table_dense_bytes if self.fp64_table_dense_bytes > 0
             else getattr(self, "table_dense_bytes", None)
         )
         return PrecisionTrace(
@@ -208,8 +183,7 @@ class BasePDEConformingEngine:
             self.fallback_reason = str(exc)
             logger.warning(
                 "PDE-conforming near field falls back to the plain List 1 "
-                "tables: %s",
-                exc,
+                "tables: %s", exc,
             )
             return False
         self.setup_s = time.perf_counter() - start
@@ -217,7 +191,6 @@ class BasePDEConformingEngine:
 
     @property
     def _inv_w_tree_host(self) -> np.ndarray:
-        """Lazily materialized host inverse canonical GL weights."""
         if self._inv_w_tree_host_cache is None:
             inv_w = np.zeros(self._nsources, dtype=self.dtype)
             if self._act_inv_vol_host.size > 0:
@@ -228,59 +201,47 @@ class BasePDEConformingEngine:
             self._inv_w_tree_host_cache = inv_w
         return self._inv_w_tree_host_cache
 
+    def _box_range_cached(self, n: int, *, host: bool) -> Any:
+        ni = int(n)
+        sl_map = self._nc_box_range_slices if host else self._box_range_slices
+        if (sl := sl_map.get(ni)) is not None:
+            return sl
+        buf_attr = "_nc_box_range_host" if host else "_box_range_dev"
+        buf = getattr(self, buf_attr)
+        if buf is None or ni > int(buf.size):
+            arr = np.arange(max(ni, 1), dtype=np.int32)
+            buf = arr if host else _require_pyopencl()[1].to_device(
+                self.wrangler.queue, arr
+            )
+            setattr(self, buf_attr, buf)
+            sl_map.clear()
+        sl_map[ni] = buf[:ni]
+        return sl_map[ni]
+
     def _get_box_range(self, n: int) -> pyopencl.array.Array:
-        """Return cached ``arange(n, dtype=int32)`` slice on device."""
-        n_int = int(n)
-        sl = self._box_range_slices.get(n_int)
-        if sl is None:
-            if n_int > int(self._box_range_dev.size):
-                _, cla = _require_pyopencl()
-                self._box_range_dev = cla.to_device(
-                    self.wrangler.queue, np.arange(n_int, dtype=np.int32)
-                )
-                self._box_range_slices.clear()
-            sl = self._box_range_slices[n_int] = self._box_range_dev[:n_int]
-        return sl
+        return self._box_range_cached(n, host=False)
+
+    def _get_box_range_host(self, n: int) -> np.ndarray:
+        return self._box_range_cached(n, host=True)
 
     def _build_l2p_level_box_cache(
         self, lev_tboxes: np.ndarray, tgt_lev_start_ibox: int, *,
         loc_ids_on_device: bool,
     ) -> tuple[pyopencl.array.Array, Any, pyopencl.array.Array | None]:
-        """Build cached ``(tgt_pos_dev, loc_ids, tgt_gidx_lv_dev)`` for L2P."""
         _, cla = _require_pyopencl()
-        queue = self.wrangler.queue
-        tboxes = lev_tboxes.astype(np.int32)
-        tgt_pos = self._box_to_tgt_pos[tboxes].astype(np.int32)
-        valid = tgt_pos >= 0
-        tboxes, tgt_pos = tboxes[valid], tgt_pos[valid]
-        loc_ids = np.ascontiguousarray(
-            tboxes - int(tgt_lev_start_ibox), dtype=np.int32
-        )
-        tgt_gidx_lv = (
+        q, tb = self.wrangler.queue, lev_tboxes.astype(np.int32)
+        tp = self._box_to_tgt_pos[tb].astype(np.int32)
+        v = tp >= 0
+        tb, tp = tb[v], tp[v]
+        lids = np.ascontiguousarray(tb - int(tgt_lev_start_ibox), dtype=np.int32)
+        tg = (
             None if self.is_homogeneous
-            else cla.to_device(
-                queue, _compact_index_array(self._tgt_gidx_c_host[tgt_pos])
-            )
+            else cla.to_device(q, _compact_index_array(self._tgt_gidx_c_host[tp]))
         )
         return (
-            cla.to_device(queue, np.ascontiguousarray(tgt_pos)),
-            cla.to_device(queue, loc_ids) if loc_ids_on_device else loc_ids,
-            tgt_gidx_lv,
+            cla.to_device(q, np.ascontiguousarray(tp)),
+            cla.to_device(q, lids) if loc_ids_on_device else lids, tg,
         )
-
-    def _get_box_range_host(self, n: int) -> np.ndarray:
-        """Return cached host ``arange(n, dtype=int32)`` slice for Native-C."""
-        n_int = int(n)
-        sl = self._nc_box_range_slices.get(n_int)
-        if sl is None:
-            if (
-                self._nc_box_range_host is None
-                or n_int > int(self._nc_box_range_host.size)
-            ):
-                self._nc_box_range_host = np.arange(max(n_int, 1), dtype=np.int32)
-                self._nc_box_range_slices.clear()
-            sl = self._nc_box_range_slices[n_int] = self._nc_box_range_host[:n_int]
-        return sl
 
     def _project_l2p_and_tail(
         self, p_h: np.ndarray, v_h: np.ndarray, v_loc: np.ndarray,
@@ -289,16 +250,14 @@ class BasePDEConformingEngine:
         h_par: list[int] | None = None, copy_pars: list[int] | None = None,
         rem_pars: list[int] | None = None,
     ) -> tuple[_ParitySparseMatrixDev, _ParitySparseMatrixDev | None]:
-        """Project local basis *v_loc* into ``H_p`` and pack optional octant tail."""
-        queue = self.wrangler.queue
-        v_sub = v_loc if n_copy is None else v_loc[:, :n_copy]
-        raw_d = p_h @ v_sub
+        q = self.wrangler.queue
+        raw_d = p_h @ (v_loc if n_copy is None else v_loc[:, :n_copy])
         if h_par is not None and copy_pars is not None:
             raw_d = _mask_cross_parity(raw_d, h_par, copy_pars)
         d_k = _sparsify_projected_matrix(
             raw_d.astype(proj_dt, copy=False), v_h, w_c_unit, tol=1e-15
         )
-        d_pmat = _pack_parity_matrix(queue, d_k.astype(pack_dt, copy=False), tol=0.0)
+        d_pmat = _pack_parity_matrix(q, d_k.astype(pack_dt, copy=False), tol=0.0)
         tail_oct: _ParitySparseMatrixDev | None = None
         if not truncate and v_loc.size:
             m_rem = v_loc.copy()
@@ -306,8 +265,9 @@ class BasePDEConformingEngine:
                 m_rem -= v_h @ d_k
             else:
                 m_rem[:, :n_copy] -= v_h @ d_k
-            max_v = max(float(np.max(np.abs(v_loc))), 1.0)
-            if float(np.max(np.abs(m_rem))) > 1e-14 * max_v:
+            if float(np.max(np.abs(m_rem))) > 1e-14 * max(
+                float(np.max(np.abs(v_loc))), 1.0
+            ):
                 if rem_pars is not None:
                     tail_oct = self._fold_and_pack_octant(
                         m_rem, rem_pars, pack_dt,
@@ -316,7 +276,7 @@ class BasePDEConformingEngine:
                 else:
                     m_oct = _fold_general_to_octant_matrix(m_rem, self._oct_meta)
                     tail_oct = _pack_parity_matrix(
-                        queue, m_oct.astype(pack_dt), tol=0.0,
+                        q, m_oct.astype(pack_dt), tol=0.0,
                         n_par_blocks=self._oct_meta.n_par,
                     )
         return d_pmat, tail_oct
@@ -329,32 +289,32 @@ class BasePDEConformingEngine:
         if self._mem_pool is not None:
             self._mem_pool.free_held()
 
-    _check_common_compatibility = staticmethod(_check_common_compatibility_impl)
-    _check_node_projection = _check_node_projection_impl
-    _resolve_precision_state = _resolve_precision_state_impl
-    _build_per_kernel_raw_plans = _build_per_kernel_raw_plans_impl
-    _fold_and_pack_octant = _fold_and_pack_octant_impl
-    _probe_sumpy_e2p_basis = _probe_sumpy_e2p_basis_impl
-    _build_target_kernel_state = _build_target_kernel_state_impl
-    _setup_common = _setup_common_impl
-    _nc_calls = property(_nc_calls_impl)
-    _ensure_native_c_host_state = _ensure_native_c_host_state_impl
-    _encode_src_modes_native_c = _encode_src_modes_native_c_impl
-    _decode_u_H_to_pot_native_c = _decode_u_H_to_pot_native_c_impl  # noqa: N815
-    _eval_direct_target_native_c = _eval_direct_target_native_c_impl
-    _encode_src_modes = _encode_src_modes_impl
-    _encode_src_modes_batch = partialmethod(_encode_src_modes_impl, batched=True)
-    _run_parity_matvec = _run_parity_matvec_impl
-    _run_octant_butterfly_scatter = _run_octant_butterfly_scatter_impl
-    _decode_u_H_to_pot = _decode_u_H_to_pot_impl  # noqa: N815
+    _check_common_compatibility = staticmethod(_bs._check_common_compatibility_impl)
+    _check_node_projection = _bs._check_node_projection_impl
+    _resolve_precision_state = _bs._resolve_precision_state_impl
+    _build_per_kernel_raw_plans = _bs._build_per_kernel_raw_plans_impl
+    _fold_and_pack_octant = _bs._fold_and_pack_octant_impl
+    _probe_sumpy_e2p_basis = _bs._probe_sumpy_e2p_basis_impl
+    _build_target_kernel_state = _bs._build_target_kernel_state_impl
+    _setup_common = _bs._setup_common_impl
+    _nc_calls = property(_bnc._nc_calls_impl)
+    _ensure_native_c_host_state = _bnc._ensure_native_c_host_state_impl
+    _encode_src_modes_native_c = _bnc._encode_src_modes_native_c_impl
+    _decode_u_H_to_pot_native_c = _bnc._decode_u_H_to_pot_native_c_impl  # noqa: N815
+    _eval_direct_target_native_c = _bnc._eval_direct_target_native_c_impl
+    _encode_src_modes = _be._encode_src_modes_impl
+    _encode_src_modes_batch = partialmethod(_be._encode_src_modes_impl, batched=True)
+    _run_parity_matvec = _be._run_parity_matvec_impl
+    _run_octant_butterfly_scatter = _be._run_octant_butterfly_scatter_impl
+    _decode_u_H_to_pot = _be._decode_u_H_to_pot_impl  # noqa: N815
     _decode_u_H_to_pot_batch = partialmethod(  # noqa: N815
-        _decode_u_H_to_pot_impl, batched=True
+        _be._decode_u_H_to_pot_impl, batched=True
     )
-    _decode_extra_tail = _decode_extra_tail_impl
-    _eval_direct_target = _eval_direct_target_impl
+    _decode_extra_tail = _be._decode_extra_tail_impl
+    _eval_direct_target = _be._eval_direct_target_impl
     _eval_direct_target_batch = partialmethod(
-        _eval_direct_target_impl, batched=True
+        _be._eval_direct_target_impl, batched=True
     )
-    _get_batch_box_indices = _get_batch_box_indices_impl
-    _get_batch_box_scales = _get_batch_box_scales_impl
-    _normalize_batch_rhs_input = _normalize_batch_rhs_input_impl
+    _get_batch_box_indices = _be._get_batch_box_indices_impl
+    _get_batch_box_scales = _be._get_batch_box_scales_impl
+    _normalize_batch_rhs_input = _be._normalize_batch_rhs_input_impl

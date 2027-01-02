@@ -84,27 +84,22 @@ def _mk(
     drift: _Arr | None = None, eff_k: float | _Roots | None = None, vec: int = 1,
     nu: float | None = None, mu: float | None = None,
 ) -> PDESymmetryResult:
-    """Construct a :class:`PDESymmetryResult` for *family* (or ``"none"``)."""
     ok = family != "none"
     return PDESymmetryResult(family, dim, ok, affine, drift, eff_k, vec,
                              "recurrence" if ok else "legendre", reason, nu, mu)
 
 def _vdim(dim: int) -> int:
-    """Validate that spatial dimension is 2 or 3."""
     if int(dim) not in (2, 3):
         raise ValueError(f"dim must be 2 or 3, got {dim!r}")
     return int(dim)
 
 def _ax(dim: int, axis: int, deg: int) -> _MI:
-    """Return multi-index with *deg* at *axis* and zeros elsewhere."""
     return tuple(deg if k == axis else 0 for k in range(dim))
 
 def _has_imag(terms: _Terms, tol: float) -> bool:
-    """Return True if any coefficient has a non-negligible imaginary part."""
     return any(abs(v.imag) > tol * max(1.0, abs(v.real)) for v in terms.values())
 
 def _to_scalar(val: Any) -> float | complex:
-    """Convert a numeric, SymPy, or Pymbolic scalar coefficient."""
     if isinstance(val, (int, float, np.integer, np.floating)):
         return float(val)
     try:
@@ -116,7 +111,6 @@ def _to_scalar(val: Any) -> float | complex:
 def _clean_terms_dict(
     raw: Mapping[Any, Any], dim: int | None = None, *, tol: float = 1e-14
 ) -> tuple[_Terms, int]:
-    """Validate and clean a multi-index PDE dictionary."""
     if not isinstance(raw, Mapping):
         raise TypeError(f"Expected Mapping for PDE terms, got {type(raw).__name__}")
     inf, acc = None if dim is None else _vdim(dim), {}
@@ -138,7 +132,6 @@ def _clean_terms_dict(
             if mx > 0.0 else {}), inf
 
 def _sympy_subs(params: Mapping[Any, float | complex] | None) -> dict[Any, Any]:
-    """Build a SymPy substitution dictionary for Symbol and string keys."""
     if not params:
         return {}
     import sympy as sp
@@ -148,7 +141,6 @@ def _sympy_subs(params: Mapping[Any, float | complex] | None) -> dict[Any, Any]:
 def _parse_sumpy_or_kernel_object(
     pde: Any, dim: int | None, params: Mapping[Any, float | complex] | None
 ) -> tuple[str | _Terms, int, dict[str, Any]]:
-    """Extract PDE terms or canonical vector family from a kernel object."""
     cn, pm, kd = type(pde).__name__.lower(), params or {}, getattr(pde, "dim", dim)
     for tags, fam, pk, ak, dflt, ok in (
         (("stokes",), "stokes", "mu", "viscosity", 1.0, "viscosity"),
@@ -174,7 +166,6 @@ def _parse_symbolic_expr_to_terms(
     expr: Any, dim: int | None, diff_vars: Sequence[Any] | None,
     params: Mapping[Any, float | complex] | None,
 ) -> tuple[_Terms, int]:
-    """Parse a SymPy or Pymbolic polynomial into multi-index PDE terms."""
     import sympy as sp
 
     se, mp = expr, None
@@ -206,7 +197,6 @@ def _parse_symbolic_expr_to_terms(
 def _spd_sqrt_and_iso_check(
     a_mat: _Arr, *, tol: float
 ) -> tuple[bool, _Arr | None, float]:
-    """Check whether symmetric *a_mat* is SPD and compute :math:`L=A^{1/2}`."""
     a_sym = 0.5 * (a_mat + a_mat.T)
     if float(np.max(np.abs(a_mat - a_sym))) > tol * max(
         1.0, float(np.max(np.abs(a_mat)))):
@@ -223,11 +213,9 @@ def _spd_sqrt_and_iso_check(
 def _compose_linear_poly(
     terms: _Terms, mat: _Arr, shift: _Arr | None = None
 ) -> _Terms:
-    """Compute polynomial :math:`P(M\\tilde{\\boldsymbol{\\xi}}+\\mathbf{s})`."""
     d, z = int(mat.shape[0]), (0,) * int(mat.shape[0])
 
     def _mul(p1: _Terms, p2: _Terms) -> _Terms:
-        """Multiply two *d*-dimensional multi-index polynomials."""
         out: _Terms = {}
         for a1, c1 in p1.items():
             for a2, c2 in p2.items():
@@ -257,7 +245,6 @@ def _compose_linear_poly(
     return res
 
 def _norm_sq_power_poly(dim: int, j: int) -> dict[_MI, float]:
-    """Return exact expansion of :math:`(\\sum_{i=0}^{d-1} \\xi_i^2)^j`."""
     if dim == 2:
         return {(2 * k, 2 * (j - k)): float(math.comb(j, k)) for k in range(j + 1)}
     return {(2 * k0, 2 * k1, 2 * (j - k0 - k1)):
@@ -267,12 +254,10 @@ def _norm_sq_power_poly(dim: int, j: int) -> dict[_MI, float]:
 def _cluster_roots(
     roots: _Arr, *, poly_desc: _Arr | None = None, tol: float = 1e-12
 ) -> _Roots:
-    """Cluster polynomial roots into ``(root, multiplicity)`` pairs."""
     if roots.size == 0:
         return ()
 
     def _at(ct: float) -> _Roots:
-        """Group roots within relative tolerance *ct*."""
         used, cl = np.zeros(roots.size, dtype=bool), []
         for i in range(roots.size):
             if not used[i]:
@@ -299,7 +284,6 @@ def _reduce_2nd_order(
     b_vec: _Arr, c_val: float, l_mat: _Arr | None, iso_sc: float, dim: int,
     tol: float, prefix: str,
 ) -> PDESymmetryResult:
-    """Apply affine/drift gauge reduction for a 2nd-order elliptic operator."""
     b_t, c_n = ((b_vec / iso_sc, c_val / iso_sc) if l_mat is None
                 else (np.linalg.solve(l_mat, b_vec), c_val))
     c_t, c_ref, bn = (
@@ -319,7 +303,6 @@ def _reduce_2nd_order(
 def _detect_second_order_scalar(
     terms: _Terms, dim: int, *, tol: float
 ) -> PDESymmetryResult:
-    """Classify a 2nd-order constant-coefficient scalar PDE."""
     if _has_imag(terms, tol):
         return _mk("none", dim, "Complex 2nd-order PDE has no real SPD.")
     a_mat, b_vec, c_val = np.zeros((dim, dim)), np.zeros(dim), 0.0
@@ -345,7 +328,6 @@ def _detect_second_order_scalar(
 def _detect_higher_order_scalar(
     terms: _Terms, dim: int, degree: int, *, tol: float
 ) -> PDESymmetryResult:
-    """Classify a higher-order even-degree scalar PDE for affine isotropy."""
     if degree < 4 or (degree & 1) != 0 or _has_imag(terms, tol):
         return _mk("none", dim, f"Degree {degree} or complex PDE unsupported.")
     m, max_c = degree // 2, max((abs(v.real) for v in terms.values()), default=0.0)
@@ -414,7 +396,6 @@ def _detect_from_canonical_string(
     anisotropy: _Arr | None = None, poisson_ratio: float = 0.25,
     viscosity: float = 1.0, tol: float = 1e-12,
 ) -> PDESymmetryResult:
-    """Resolve a canonical PDE family string into a :class:`PDESymmetryResult`."""
     canon = _CANONICAL_STRING_ALIASES.get(
         name.strip().lower().replace("-", "_").replace(" ", "_"))
     if canon is None:

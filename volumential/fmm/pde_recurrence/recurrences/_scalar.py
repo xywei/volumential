@@ -23,9 +23,7 @@ def _bind_fn(
     fn: Callable[..., Any], name: str, doc: str, *head: Any,
     param_kw: str | None = None, **tail: Any,
 ) -> Callable[..., Any]:
-    """Bind fixed positional/keyword arguments onto a recurrence helper."""
     def _w(*args: Any, **kwargs: Any) -> Any:
-        """Evaluate bound recurrence function."""
         if param_kw is not None and param_kw in kwargs:
             kwargs["param"] = kwargs.pop(param_kw)
         return fn(*head, *args, **tail, **kwargs)
@@ -39,24 +37,20 @@ def scalar_mode_count(order: int, dim: int) -> int:
     return (2 * p + 1) if dim == 2 else (p + 1) ** 2
 
 def _harmonic_slice(dim: int, n: int) -> slice:
-    """Return column slice of degree-*n* harmonics in *dim* dimensions."""
     return (slice(n * n, (n + 1) ** 2) if dim == 3
             else (slice(0, 1) if n == 0 else slice(2 * n - 1, 2 * n + 1)))
 
 def _mode_degrees(dim: int, order: int) -> _Arr:
-    """Return degree ``n`` for every harmonic mode of degree ``<= order``."""
     ns = np.arange(int(order) + 1, dtype=np.int32)
     return np.repeat(ns, np.where(ns == 0, 1, 2) if dim == 2 else 2 * ns + 1)
 
 def _default_radius(dim: int, radius: float | None) -> float:
-    """Return circumscribing radius :math:`\\sqrt{d}` of ``[-1, 1]^d`` if None."""
     r = math.sqrt(float(dim)) if radius is None else float(radius)
     if not math.isfinite(r) or r <= 0.0:
         raise ValueError(f"radius must be finite and > 0, got {radius!r}")
     return r
 
 def _as_points(pts: _Arr, dim: int) -> _Arr:
-    """Validate and coerce point coordinates to contiguous ``(N, dim)`` float64."""
     arr = np.asarray(pts, dtype=np.float64)
     arr = arr[None, :] if arr.ndim == 1 and arr.shape[0] == dim else arr
     if arr.ndim != 2 or arr.shape[1] != dim:
@@ -66,14 +60,12 @@ def _as_points(pts: _Arr, dim: int) -> _Arr:
 def _column_equilibrate(
     mat: _Arr, grad: _Arr | None = None
 ) -> tuple[_Arr, _Arr | None, _Arr]:
-    """Scale each basis column to unit RMS norm across sample points."""
     sc = np.where((nm := np.linalg.norm(mat, axis=0)) > 1e-300, 1.0 / nm, 1.0)
     return mat * sc[None], None if grad is None else grad * sc[None, :, None], sc
 
 def _finalize_basis_output(
     vals: _Arr, grad: _Arr | None, *, return_grad: bool, equilibrate: bool
 ) -> _Out:
-    """Optionally column-equilibrate and return ``vals`` or ``(vals, grad)``."""
     if equilibrate:
         vals, grad, _ = _column_equilibrate(vals, grad if return_grad else None)
     if not return_grad:
@@ -82,7 +74,6 @@ def _finalize_basis_output(
     return vals, grad
 
 def _laplace_2d_raw_cs(xh: _Arr, yh: _Arr, order: int) -> tuple[_Arr, _Arr]:
-    """Compute unnormalized 2D harmonic ``(c_n, s_n) = Re/Im((xh + i*yh)^n)``."""
     p = int(order)
     c, s = np.empty((xh.shape[0], p + 1)), np.empty((xh.shape[0], p + 1))
     c[:, 0], s[:, 0] = 1.0, 0.0
@@ -93,7 +84,6 @@ def _laplace_2d_raw_cs(xh: _Arr, yh: _Arr, order: int) -> tuple[_Arr, _Arr]:
 
 @lru_cache(maxsize=128)
 def _laplace_2d_weights(order: int) -> _Arr:
-    """Return :math:`L^2(\\hat{B}^2)` orthonormalization weights."""
     p, w = int(order), np.empty(2 * int(order) + 1)
     w[0] = 1.0 / math.sqrt(math.pi)
     if p >= 1:
@@ -122,7 +112,6 @@ def laplace_3d_recurrence_tables(order: int) -> tuple[_Arr, ...]:
     return a_nm, b_nm, w_nm, sec_c, sub_c
 
 def _laplace_3d_raw_cs(xh: _Arr, yh: _Arr, zh: _Arr, order: int) -> _Arr:
-    """Evaluate Schmidt-normalized real solid harmonics ``H_raw``."""
     p, (a_nm, b_nm, _, sec_c, sub_c) = int(order), laplace_3d_recurrence_tables(
         int(order))
     r2, out = xh * xh + yh * yh + zh * zh, np.empty((xh.shape[0], (p + 1) ** 2))
@@ -146,7 +135,6 @@ def _laplace_3d_raw_cs(xh: _Arr, yh: _Arr, zh: _Arr, order: int) -> _Arr:
 def _laplace_3d_diff_triplets(
     order: int,
 ) -> tuple[_DiffEntries, _DiffEntries, _DiffEntries]:
-    """Return raw sparse ``(row, col, val)`` entries for 3D ``(Dx, Dy, Dz)``."""
     tx, ty, tz = [], [], []
     for n in range(1, int(order) + 1):
         i0, p0 = n * (n + 1), (n - 1) * n
@@ -173,7 +161,6 @@ def _laplace_3d_diff_triplets(
 
 @lru_cache(maxsize=64)
 def _laplace_3d_diff_ops_raw(order: int) -> tuple[_Arr, ...]:
-    """Build sparse differentiation matrices ``(Dx, Dy, Dz)`` on 3D harmonics."""
     nm = (int(order) + 1) ** 2
     mats = [np.zeros((nm, nm)) for _ in range(3)]
     for mat, ents in zip(mats, _laplace_3d_diff_triplets(int(order)), strict=True):
@@ -183,12 +170,10 @@ def _laplace_3d_diff_ops_raw(order: int) -> tuple[_Arr, ...]:
     return tuple(mats)
 
 def _laplace_3d_raw_grad(raw: _Arr, order: int, inv_r: float) -> _Arr:
-    """Compute exact Cartesian gradient of raw 3D solid harmonics."""
     return np.stack([raw @ m.T for m in _laplace_3d_diff_ops_raw(order)], -1) * inv_r
 
 @lru_cache(maxsize=128)
 def _schmidt_perm_from_orthonormal(order: int) -> _Arr:
-    """Return index permutation mapping orthonormal ordering to Schmidt ordering."""
     p, perm = int(order), np.empty((int(order) + 1) ** 2, dtype=np.int32)
     for n in range(p + 1):
         b, i0, ms = n * n, n * (n + 1), np.arange(1, n + 1, dtype=np.int32)
@@ -199,7 +184,6 @@ def _schmidt_perm_from_orthonormal(order: int) -> _Arr:
 
 @lru_cache(maxsize=128)
 def _schmidt_weights_in_schmidt_order(order: int) -> _Arr:
-    """Return Schmidt-normalization weights in ``exp_m2l`` ordering."""
     w = np.full((int(order) + 1) ** 2, math.sqrt(2.0))
     w[np.arange(int(order) + 1) ** 2] = 1.0
     w.setflags(write=False)
@@ -208,7 +192,6 @@ def _schmidt_weights_in_schmidt_order(order: int) -> _Arr:
 def _harmonic_raw_and_grad(
     dim: int, xa: _Arr, p: int, inv_r: float, is_sch: bool, need_grad: bool
 ) -> tuple[_Arr, _Arr | None]:
-    """Evaluate raw 2D/3D solid harmonics and optional Cartesian gradient."""
     if dim == 2:
         c, s = _laplace_2d_raw_cs(xa[:, 0] * inv_r, xa[:, 1] * inv_r, p)
         raw, gr = np.ones((c.shape[0], 2 * p + 1)), (
@@ -234,7 +217,6 @@ def _eval_laplace_nd(
     return_grad: bool = False, deriv: tuple[int, ...] | None = None,
     equilibrate: bool = False,
 ) -> _Out:
-    """Unified 2D/3D harmonic basis evaluator with exact derivatives."""
     if (p := int(order)) < 0 or normalization not in ("orthonormal_ball", "schmidt"):
         raise ValueError(f"Invalid order={order!r}, norm={normalization!r}")
     xa, is_sch = _as_points(pts, dim), (dim == 3 and normalization == "schmidt")
@@ -279,7 +261,6 @@ eval_laplace_3d = _bind_fn(_eval_laplace_nd, "eval_laplace_3d", "3D Laplace.", 3
 def _miller_bessel_core(
     order: int, z: _Arr, *, dim: int, modified: bool, exp_shift: float = 0.0
 ) -> _Arr:
-    """Unconditionally stable Miller downward recurrence for 2D/3D Bessel."""
     p, z_arr = int(order), np.asarray(z, dtype=np.float64)
     fz, pad = np.abs(np.ravel(z_arr)), 32 if dim == 2 else 28
     z2, zm = fz * fz, float(np.max(fz)) if fz.size else 0.0
@@ -345,13 +326,11 @@ def _miller_bessel_core(
         ("reduced_cylindrical_bessel_i", 2, True)))
 
 def _radial_gl_grid(order: int, alpha: float) -> tuple[_Arr, _Arr]:
-    """Return Gauss--Legendre radial nodes and weights on ``[0, 1]``."""
     tgl, wgl = leggauss(max(2 * int(order) + 24, math.ceil(2.5 * alpha) + 24))
     return 0.5 * (tgl + 1.0), 0.5 * wgl
 
 @lru_cache(maxsize=256)
 def _radial_l2_norms_bessel(dim: int, order: int, kind: str, key: float) -> _Arr:
-    """Compute radial :math:`L^2(\\hat{B}^d)` norms for ``n = 0..order``."""
     p, al, mod = int(order), float(key), kind != "helmholtz"
     rh, wr = _radial_gl_grid(p, al)
     fn = _miller_bessel_core(p, al * rh, dim=dim, modified=mod,
@@ -362,7 +341,6 @@ def _radial_l2_norms_bessel(dim: int, order: int, kind: str, key: float) -> _Arr
     return norms
 
 def _quantize_param(val: float) -> float:
-    """Quantize a floating parameter cleanly for LRU norm caching."""
     return float(f"{float(val):.14g}")
 
 def _eval_bessel_nd(
@@ -371,7 +349,6 @@ def _eval_bessel_nd(
     normalization: SolidHarmonicNormalization = "orthonormal_ball",
     return_grad: bool = False, equilibrate: bool = False,
 ) -> _Out:
-    """Unified 2D/3D Helmholtz & Yukawa :math:`L^2(\\hat{B}^d)` evaluator."""
     if (p := int(order)) < 0:
         raise ValueError(f"order must be >= 0, got {order!r}")
     xa, is_sch = _as_points(pts, dim), (dim == 3 and normalization == "schmidt")
@@ -411,22 +388,24 @@ def _eval_bessel_nd(
 
 def _eval_scalar_iso(
     family: str, dim: int, pts: _Arr, order: int, param: float = 0.0, *,
-    radius: float | None = None, return_grad: bool = False,
-    equilibrate: bool = False,
+    radius: float | None = None,
+    normalization: SolidHarmonicNormalization = "orthonormal_ball",
+    return_grad: bool = False, equilibrate: bool = False,
 ) -> _Out:
-    """Dispatch isotropic 2D/3D Laplace, Helmholtz, or Yukawa basis evaluation."""
     if family == "laplace":
-        return _eval_laplace_nd(dim, pts, order, radius=radius,
-                                return_grad=return_grad, equilibrate=equilibrate)
-    return _eval_bessel_nd(dim, pts, order, param, kind=family, radius=radius,
-                           return_grad=return_grad, equilibrate=equilibrate)
+        return _eval_laplace_nd(
+            dim, pts, order, radius=radius, normalization=normalization,
+            return_grad=return_grad, equilibrate=equilibrate)
+    return _eval_bessel_nd(
+        dim, pts, order, param, kind=family, radius=radius,
+        normalization=normalization, return_grad=return_grad,
+        equilibrate=equilibrate)
 
 def _apply_affine_and_gauge(
     pts: _Arr, sym: PDESymmetryResult, eval_iso: Callable[[_Arr, float], _Out], *,
     radius: float | None = None, return_grad: bool = False,
     equilibrate: bool = False,
 ) -> _Out:
-    """Apply :math:`\\tilde{\\mathbf{x}} = L^{-1}\\mathbf{x}` and drift gauge."""
     xa, r_sc, am = (
         _as_points(pts, sym.dim), _default_radius(sym.dim, radius),
         sym.affine_matrix)
@@ -459,7 +438,6 @@ def eval_anisotropic_elliptic(
         radius=radius, return_grad=return_grad, equilibrate=equilibrate)
 
 def _jacobi_p0_beta(j_max: int, beta: float, t: _Arr) -> tuple[_Arr, _Arr]:
-    """Evaluate Jacobi polynomials :math:`P_j^{(0, \\beta)}(t)` and derivatives."""
     pv, dpv = np.empty((t.shape[0], j_max + 1)), np.zeros((t.shape[0], j_max + 1))
     pv[:, 0] = 1.0
     if j_max >= 1:
