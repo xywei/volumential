@@ -15,11 +15,18 @@ import numpy as np
 _INV_2PI, _INV_4PI, _INV_8PI = (
     1.0 / (2.0 * math.pi), 1.0 / (4.0 * math.pi), 1.0 / (8.0 * math.pi)
 )
+#: Valid canonical spatial dimensions supported across Volumential.
 VALID_DIMS: tuple[int, ...] = (1, 2, 3)
+
+#: Valid tree topologies recognized by :class:`SolverCapability`.
 VALID_TREES: frozenset[str] = frozenset({"uniform", "adaptive"})
+
+#: Valid precision mode labels recognized by :class:`SolverCapability`.
 VALID_PRECISIONS: frozenset[str] = frozenset(
     {"auto", "fp64", "fp32", "fp16", "fp16_mixed", "mixed"}
 )
+
+#: Valid evaluation output kinds recognized by :class:`SolverCapability`.
 VALID_OUTPUTS: frozenset[str] = frozenset({"pot", "grad", "hess"})
 _PRECISION_ALIASES: Mapping[str, str] = MappingProxyType({
     "auto": "auto", "fp64": "fp64", "float64": "fp64", "double": "fp64",
@@ -251,9 +258,12 @@ _CANONICAL_KERNEL_LIST: tuple[KernelSpec, ...] = tuple(
          (3,), True, "k", True, True, "3D outgoing Maxwell electric dyadic."),
     )
 )
+#: Immutable mapping from canonical kernel name to its :class:`KernelSpec`.
 CANONICAL_KERNELS: Mapping[str, KernelSpec] = MappingProxyType(
     {s.name: s for s in _CANONICAL_KERNEL_LIST}
 )
+
+#: Ordered tuple of canonical kernel identifiers.
 CANONICAL_KERNEL_NAMES: tuple[str, ...] = tuple(CANONICAL_KERNELS)
 _ALIAS_TO_CANONICAL: Mapping[str, str] = MappingProxyType({
     a: s.name for s in _CANONICAL_KERNEL_LIST for a in (s.name, *s.aliases)
