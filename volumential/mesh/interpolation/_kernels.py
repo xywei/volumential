@@ -22,6 +22,13 @@ from loopty import (
     reduce_sum,
     scratch,
 )
+from loopty.ir.dim_generic import (
+    unroll_axes,
+    unroll_dim,
+    unroll_prod,
+    unroll_reduce,
+    unroll_sum,
+)
 from loopty.math import abs as labs, exp2, ipow, where
 
 from volumential._runtime.schedule import parallel_1d
@@ -43,12 +50,30 @@ def _det3(u, v, w, z):
     return (vx * (wy * zz - wz * zy) - wx * (vy * zz - vz * zy)
             + zx * (vy * wz - vz * wy))
 
+def _svert_k(dim: int, mv, mvi, iel, k: int):
+    return unroll_axes(dim, lambda ax: mv[ax, mvi[iel, k]])
+
 def _sverts(dim: int, mv, mvi, iel):
-    return tuple(tuple(mv[ax, mvi[iel, k]] for ax in range(dim))
-                 for k in range(dim + 1))
+    return tuple(_svert_k(dim, mv, mvi, iel, k) for k in range(dim + 1))
+
+def _src_pt(dim: int, sp, sid):
+    return unroll_axes(dim, lambda ax: sp[ax, sid])
+
+def _sum_list(dim: int, vals):
+    return unroll_sum(dim, lambda k: vals[k])
+
+def _reduce_mode_id(dim: int, best_r_buf, ib, m, qo):
+    return unroll_reduce(
+        dim, lambda acc, v: acc * qo + v, lambda ax: best_r_buf[ib, m, ax]
+    )
+
+def _reduce_mode_ok(dim: int, min_d_buf, ib, m, tol):
+    return unroll_reduce(
+        dim, lambda acc, v: acc & v, lambda ax: min_d_buf[ib, m, ax] <= tol
+    )
 
 def _in_simplex(dim, sp, sid, mv, mvi, iel):
-    p = tuple(sp[ax, sid] for ax in range(dim))
+    p = _src_pt(dim, sp, sid)
     vs, dfn = _sverts(dim, mv, mvi, iel), (_det2 if dim == 2 else _det3)
     s = [dfn(*(p if j == k else vs[j] for j in range(dim + 1)))
          for k in range(dim + 1)]
@@ -65,16 +90,15 @@ def _bary1(t, blp, blw, idx, he, den):
                  (blw[idx] / where(t == pt, 1.0, t - pt)) / den)
 
 def _bary_nd(dim, ip, mid, tplt, blp, blw, ma, he, den):
-    p = _bary1(tplt[ip, 0], blp, blw, ma[0, mid], he[ip, 0], den[ip, 0])
-    for ax in range(1, dim):
-        p = p * _bary1(tplt[ip, ax], blp, blw, ma[ax, mid], he[ip, ax], den[ip, ax])
-    return p
+    return unroll_prod(
+        dim,
+        lambda ax: _bary1(
+            tplt[ip, ax], blp, blw, ma[ax, mid], he[ip, ax], den[ip, ax]
+        ),
+    )
 
 def _bernstein_nd(dim, islot, ib, bary, alpha):
-    p = ipow(bary[0, islot], alpha[0, ib])
-    for k in range(1, dim + 1):
-        p = p * ipow(bary[k, islot], alpha[k, ib])
-    return p
+    return unroll_prod(dim + 1, lambda k: ipow(bary[k, islot], alpha[k, ib]))
 
 def _slot_valid(bs, bc, bid, nm, nsrcs):
     return (bc[bid] == nm) & (bs[bid] >= 0) & (bs[bid] + nm <= nsrcs)
@@ -107,17 +131,14 @@ def from_meshmode_map(
     """Map source points to barycentric coords in their enclosing simplex."""
     for islot in source_element_indices.dom:
         sid, iel = sources_in_element_lists[islot], source_element_indices[islot]
-        p = tuple(source_points[ax, sid] for ax in range(dim))
+        p = _src_pt(dim, source_points, sid)
         vs = _sverts(dim, mesh_vertices, mesh_vertex_indices, iel)
         dfn = _det2 if dim == 2 else _det3
         det = dfn(*vs)
         lams = [dfn(*(p if j == k else vs[j] for j in range(dim + 1))) / det
                 for k in range(1, dim + 1)]
-        lam0 = 1.0 - lams[0]
-        for k in range(1, dim):
-            lam0 = lam0 - lams[k]
-        barycentric[0, islot] = lam0
-        for k in range(dim):
+        barycentric[0, islot] = 1.0 - _sum_list(dim, lams)
+        for k in unroll_dim(dim):
             barycentric[k + 1, islot] = lams[k]
 
 @kernel
@@ -320,10 +341,8 @@ def box_mode_match(
                               <= min_d_buf[ib, m, ax], r, qo)
                         for r in interp_points_1d.dom
                     )
-                mid, ok = best_r_buf[ib, m, 0], min_d_buf[ib, m, 0] <= tol
-                for ax in range(1, dim):
-                    mid, ok = (mid * qo + best_r_buf[ib, m, ax],
-                               ok & (min_d_buf[ib, m, ax] <= tol))
+                mid = _reduce_mode_id(dim, best_r_buf, ib, m, qo)
+                ok = _reduce_mode_ok(dim, min_d_buf, ib, m, tol)
                 box_mode_ids[ib, m] = where(v, mid, m)
                 box_unmatched[ib, m] = where(v & ok, 0, where(v, 1, 0))
 

@@ -19,6 +19,7 @@ from volumential.fmm.ooc_far_field._operators import (
     _scatter_sparse,
     _walsh_hadamard_signs,
 )
+from volumential.tree.geometry import _csr_bin_indices
 
 
 def _apply_svd_cone_m2l(
@@ -47,14 +48,12 @@ def _apply_svd_cone_m2l(
             csr, s_red = cone_csrs[cid_c], mp_f @ vu
             t_red, c_t = np.zeros((n_tgt, int(s_red.shape[1])), dt), b["c_signed_t"][cid_c]  # noqa: E501
             t_ids = np.repeat(np.arange(n_tgt, dtype=np.int32), np.diff(csr.starts))
-            oc = np.argsort(csr.cid, kind="stable")
-            cs_s, ts_s, ss_s = csr.cid[oc], t_ids[oc], csr.sbox[oc]
-            uniq, g0s = np.unique(cs_s, return_index=True)
-            for cv, g0, g1 in zip(
-                uniq.tolist(), g0s.tolist(), np.append(g0s[1:], cs_s.size).tolist(),
-                strict=True,
-            ):
-                np.add.at(t_red, ts_s[g0:g1], s_red[ss_s[g0:g1]] @ c_t[cv])
+            g_ptr, oc = _csr_bin_indices(csr.cid, int(c_t.shape[0]))
+            ts_s, ss_s = t_ids[oc], csr.sbox[oc]
+            for cv in range(int(c_t.shape[0])):
+                g0, g1 = int(g_ptr[cv]), int(g_ptr[cv + 1])
+                if g1 > g0:
+                    np.add.at(t_red, ts_s[g0:g1], s_red[ss_s[g0:g1]] @ c_t[cv])
             loc_ax += ext_s * (t_red @ uu)
         loc_tgt += loc_ax if w_inv[ax] is None else (loc_ax @ w_inv[ax].T)
 

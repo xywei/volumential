@@ -9,6 +9,12 @@ from typing import Any, Literal
 
 import numpy as np
 
+from volumential._runtime.native_c_backend import native_c_available
+
+
+_CSR_BIN_LOOPTY_THRESHOLD = 16_384
+_I32_MAX = int(np.iinfo(np.int32).max)
+
 
 PointsLayout = Literal["auto", "dxN", "Nxd", "2xN", "Nx2", "3xN", "Nx3"]
 _LAY = {"dxN": (0, None), "2xN": (0, 2), "3xN": (0, 3),
@@ -29,6 +35,35 @@ def _csr_ptr(idx: np.ndarray, n: int, dt: Any) -> np.ndarray:
     out = np.zeros(n + 1, dtype=dt)
     np.cumsum(np.bincount(idx, minlength=n).astype(dt), out=out[1:])
     return out
+
+def _csr_bin_indices(
+    keys: np.ndarray,
+    n_bins: int,
+    *,
+    ptr_dtype: Any = np.int32,
+    idx_dtype: Any = np.int32,
+    threshold: int = _CSR_BIN_LOOPTY_THRESHOLD,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Bin 1D integer *keys* in ``[0, n_bins)`` into stable CSR ``(ptr, idx)``."""
+    n_b, p_dt, i_dt = int(n_bins), np.dtype(ptr_dtype), np.dtype(idx_dtype)
+    n = int(keys.size)
+    if n == 0:
+        return np.zeros(n_b + 1, dtype=p_dt), np.empty(0, dtype=i_dt)
+    if (
+        n >= threshold
+        and 0 < n_b <= _I32_MAX
+        and n <= _I32_MAX
+        and native_c_available()
+    ):
+        from loopty.stdlib.sort_csr import csr_bin
+
+        ptr, col = csr_bin(np.ascontiguousarray(keys, np.int32), n_b)
+        return (
+            np.ascontiguousarray(ptr, p_dt),
+            np.ascontiguousarray(col, i_dt),
+        )
+    order = np.argsort(keys, kind="stable").astype(i_dt, copy=False)
+    return _csr_ptr(keys, n_b, p_dt), np.ascontiguousarray(order, i_dt)
 
 def normalize_points(
     pts: Any, *, dim: int | None = None,

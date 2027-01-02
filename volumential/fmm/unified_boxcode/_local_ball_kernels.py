@@ -4,17 +4,32 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
-from loopty import Arr, Const, DType, Fin, Ragged, Real, dims, kernel, scratch
+from loopty import (
+    Arr,
+    Const,
+    DType,
+    Fin,
+    Ragged,
+    Real,
+    Schedule,
+    StageBundle,
+    StageSpec,
+    dims,
+    kernel,
+    scratch,
+)
+from loopty.ir.dim_generic import (
+    unroll_axes,
+    unroll_dim,
+    unroll_prod,
+    unroll_sum,
+)
 from loopty.math import cos, exp, log, sin, sqrt, where
 
-from volumential._runtime.native_c_backend import (
-    NativeCKernel,
-    compile_native_c_kernel,
-)
 from volumential.fmm.unified_boxcode.kernels import _kernels as _uk
 
 
@@ -92,14 +107,65 @@ def _fill_qbx_3d(
             bas[lv, m2] = pz[0] * m_tab[m2]
         pz[0] = pz[0] * uz
 
+def _sym_tri_idx(dim: int, a: int, b: int) -> int:
+    lo, hi = (a, b) if a <= b else (b, a)
+    return lo * dim - (lo * (lo - 1)) // 2 + (hi - lo)
+
+def _stokes_src_vec(src: Any, sp: Any, bs: Any, r: Any, dim: int) -> tuple[Any, ...]:
+    return unroll_axes(dim, lambda ax: src[sp, ax, bs, r])
+
+def _stokes_sym_dot(
+    g: Any, f_v: tuple[Any, ...], ax: int, dim: int
+) -> Any:
+    return unroll_sum(dim, lambda bx: g[_sym_tri_idx(dim, ax, bx)] * f_v[bx])
+
+def _col_sq_norm(d_b: Any, lt: Any, n_dim: int) -> Any:
+    return unroll_sum(n_dim, lambda a: d_b[a, lt] * d_b[a, lt])
+
+def _col_dot_vec(d_b: Any, j: Any, f_v: tuple[Any, ...], n_dim: int) -> Any:
+    return unroll_sum(n_dim, lambda a: d_b[a, j] * f_v[a])
+
+def _chunk_vec(c_src: Any, sc: Any, rs: Any, ls: Any, n_dim: int) -> tuple[Any, ...]:
+    return unroll_axes(n_dim, lambda a: c_src[sc, a, rs, ls])
+
+def _mode_idx_axes(mode_ax: Any, m: Any, n_dim: int) -> tuple[Any, ...]:
+    return unroll_axes(n_dim, lambda a: mode_ax[a, m])
+
+def _tab_at_idx(
+    t_tab: Any, i: Any, idx: tuple[Any, ...], n_dim: int
+) -> tuple[Any, ...]:
+    return unroll_axes(n_dim, lambda a: t_tab[a, i, idx[a]])
+
+def _prod_vals(vs: tuple[Any, ...], n_dim: int) -> Any:
+    return unroll_prod(n_dim, lambda a: vs[a])
+
+def _prod_deriv(
+    dt_tab: Any, i: Any, idx: tuple[Any, ...], vs: tuple[Any, ...],
+    deriv_ax: int, n_dim: int,
+) -> Any:
+    return unroll_prod(
+        n_dim, lambda k: dt_tab[k, i, idx[k]] if k == deriv_ax else vs[k]
+    )
+
+def _chunk_xyz(xyz: Any, c: Any, l_i: Any, n_dim: int) -> tuple[Any, ...]:
+    return unroll_axes(n_dim, lambda a: xyz[c, a, l_i])
+
+def _diff_axes(
+    c0: tuple[Any, ...], s_xyz: Any, sc: Any, ls: Any, n_dim: int
+) -> tuple[Any, ...]:
+    return unroll_axes(n_dim, lambda a: c0[a] - s_xyz[sc, a, ls])
+
+def _vec_sq_norm(rv: tuple[Any, ...], n_dim: int) -> Any:
+    return unroll_sum(n_dim, lambda a: rv[a] * rv[a])
+
 @kernel
 def _local_ball_apply_c_kernel(
     c_blk: Arr[Fin[n_quads], Fin[n_slots], Fin[n_comp], Fin[n_t], Fin[n_b], T_val],
     s_pans: Arr[Fin[n_quads], Fin[n_slots], Fin[n_panels]],
-    s_perms: Arr[Fin[n_quads], Fin[n_slots], Fin[n_perms]],
-    d4_perms: Arr[Fin[n_perms], Fin[n_b], Fin[n_b]],
     src: Arr[Fin[n_panels], Fin[n_vec], Fin[n_b], Fin[n_rhs], T_val], zero: T_val,
     out: Arr[Fin[n_quads], Fin[n_vec], Fin[n_t], Fin[n_rhs], T_val],
+    s_perms: Arr[Fin[n_quads], Fin[n_slots], Fin[n_perms]] | None = None,
+    d4_perms: Arr[Fin[n_perms], Fin[n_b], Fin[n_b]] | None = None,
     *, dim: Const[int] = 2, is_stokes: Const[bool] = False,
     n_comp: Const[int] = 1, n_vec: Const[int] = 1,
 ):
@@ -109,23 +175,20 @@ def _local_ball_apply_c_kernel(
                 for r0 in out.dom[q, v0, a]:
                     out[q, v0, a, r0] = zero
             for s in c_blk.dom[q]:
-                sp, pid = s_pans[q, s], s_perms[q, s]
+                sp = s_pans[q, s]
                 for b in c_blk.dom[q, s, 0, a]:
-                    bs = d4_perms[pid, b]
+                    bs = (
+                        d4_perms[s_perms[q, s], b]
+                        if (s_perms is not None and d4_perms is not None) else b
+                    )
                     g = scratch(((6 if dim == 3 else 3) if is_stokes else 1,), T_val)
                     for c1 in g.dom:
                         g[c1] = c_blk[q, s, c1, a, b]
                     for r in out.dom[q, 0, a]:
                         if is_stokes:
-                            f0, f1 = src[sp, 0, bs, r], src[sp, 1, bs, r]
-                            if dim == 3:
-                                f2 = src[sp, 2, bs, r]
-                                out[q, 0, a, r] += g[0] * f0 + g[1] * f1 + g[2] * f2
-                                out[q, 1, a, r] += g[1] * f0 + g[3] * f1 + g[4] * f2
-                                out[q, 2, a, r] += g[2] * f0 + g[4] * f1 + g[5] * f2
-                            else:
-                                out[q, 0, a, r] += g[0] * f0 + g[1] * f1
-                                out[q, 1, a, r] += g[1] * f0 + g[2] * f1
+                            f_v = _stokes_src_vec(src, sp, bs, r, dim)
+                            for ax in unroll_dim(dim):
+                                out[q, ax, a, r] += _stokes_sym_dot(g, f_v, ax, dim)
                         else:
                             out[q, 0, a, r] += g[0] * src[sp, 0, bs, r]
 
@@ -195,10 +258,10 @@ def _stokeslet_p2p_c_kernel(
     c_xyz: Arr[Fin[n_chunks], Fin[n_dim], Fin[blk], T_val],
     c_src: Arr[Fin[n_chunks], Fin[n_in], Fin[n_rhs], Fin[blk], T_val],
     cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
-    poly_ab: Arr[Fin[2], Fin[deg_p1], T_val],
     r_cut2: T_val, inv_rcut: T_val, inv_pi: T_val, half: T_val,
-    eps_r2: T_val, one: T_val, zero: T_val,
+    eps_r2: T_val, param_val: T_val, one: T_val, zero: T_val,
     u_io: Arr[Fin[n_chunks], Fin[n_out], Fin[n_rhs], Fin[blk], T_val],
+    poly_ab: Arr[Fin[2], Fin[deg_p1], T_val] | None = None,
     *, blk: Const[int] = 4, deg_p1: Const[int] = 5, n_dim: Const[int] = 2,
     n_in: Const[int] = 2, n_out: Const[int] = 2, is_short: Const[bool] = False,
     dl_kid: Const[int] = -1,
@@ -219,14 +282,14 @@ def _stokeslet_p2p_c_kernel(
                     for a1 in d_b.dom:
                         d_b[a1, lt] = c_xyz[tc, a1, lt] - sp[a1]
                 if dl_kid >= 0:
-                    inv_p, par_v = poly_ab[0, 0], poly_ab[1, 0]
                     for rd in u_io.dom[tc, 0]:
                         f0, f1, f2 = (c_src[sc, c, rd, ls] for c in range(3))
                         for j in d_b.dom[0]:
                             kv = scratch((2,), T_val)
                             _eval_3d_k_into(
                                 kv, d_b[0, j], d_b[1, j], d_b[2, j], f0, f1, f2,
-                                eps_r2, inv_p, par_v, one, zero, dl_kid, 1, False,
+                                eps_r2, inv_pi, param_val, one, zero, dl_kid, 1,
+                                False,
                             )
                             u_io[tc, 0, rd, j] += kv[0]
                             if dl_kid == 2:
@@ -234,11 +297,9 @@ def _stokeslet_p2p_c_kernel(
                 else:
                     kdb, kob = scratch((blk,), T_val), scratch((blk,), T_val)
                     for lt in kdb.dom:
-                        r2 = d_b[0, lt] * d_b[0, lt] + d_b[1, lt] * d_b[1, lt] + (
-                            d_b[2, lt] * d_b[2, lt] if n_dim == 3 else zero
-                        )
+                        r2 = _col_sq_norm(d_b, lt, n_dim)
                         gt = r2 > eps_r2
-                        if is_short:
+                        if is_short and poly_ab is not None:
                             ltc = r2 < r_cut2
                             sr2 = where(gt, where(ltc, r2, one), one)
                             inw = where(gt, where(ltc, one, zero), zero)
@@ -262,24 +323,19 @@ def _stokeslet_p2p_c_kernel(
                                     u, poly_ab, 1, deg_p1
                                 )
                         else:
-                            sr2, m = where(gt, r2, one), where(gt, poly_ab[0, 0],
-                                                               zero)
+                            sr2, m = where(gt, r2, one), where(gt, inv_pi, zero)
                             kdb[lt], kob[lt] = (
                                 (-m * half * log(sr2), m / sr2) if n_dim == 2
                                 else (m / sqrt(sr2), (m / sqrt(sr2)) / sr2)
                             )
                     for rs in u_io.dom[tc, 0]:
-                        f0, f1 = c_src[sc, 0, rs, ls], c_src[sc, 1, rs, ls]
-                        f2 = c_src[sc, 2, rs, ls] if n_dim == 3 else zero
+                        f_v = _chunk_vec(c_src, sc, rs, ls, n_dim)
                         for j in kdb.dom:
-                            rdotf = (
-                                d_b[0, j] * f0 + d_b[1, j] * f1
-                                + (d_b[2, j] * f2 if n_dim == 3 else zero)
-                            ) * kob[j]
-                            u_io[tc, 0, rs, j] += kdb[j] * f0 + d_b[0, j] * rdotf
-                            u_io[tc, 1, rs, j] += kdb[j] * f1 + d_b[1, j] * rdotf
-                            if n_dim == 3:
-                                u_io[tc, 2, rs, j] += kdb[j] * f2 + d_b[2, j] * rdotf
+                            rdotf = _col_dot_vec(d_b, j, f_v, n_dim) * kob[j]
+                            for a in unroll_dim(n_dim):
+                                u_io[tc, a, rs, j] += (
+                                    kdb[j] * f_v[a] + d_b[a, j] * rdotf
+                                )
 
 @kernel
 def cheb_val_deriv_table_1d_c_kernel(
@@ -318,14 +374,12 @@ def _cheb_grad_interp_c_kernel(
         for c0 in acc.dom:
             acc[c0] = zero
         for m in mode_ax.dom[0]:
-            ix, iy = mode_ax[0, m], mode_ax[1, m]
-            um, vx, vy = u_modes[b, m], t_tab[0, i, ix], t_tab[1, i, iy]
-            vz = t_tab[2, i, mode_ax[2, m]] if n_dim == 3 else um * 0.0 + 1.0
-            acc[0] += um * vx * vy * (vz if n_dim == 3 else 1.0)
-            acc[1] += um * dt_tab[0, i, ix] * vy * (vz if n_dim == 3 else 1.0)
-            acc[2] += um * vx * dt_tab[1, i, iy] * (vz if n_dim == 3 else 1.0)
-            if n_dim == 3:
-                acc[3] += um * vx * vy * dt_tab[2, i, mode_ax[2, m]]
+            um = u_modes[b, m]
+            idx = _mode_idx_axes(mode_ax, m, n_dim)
+            vs = _tab_at_idx(t_tab, i, idx, n_dim)
+            acc[0] += um * _prod_vals(vs, n_dim)
+            for a in unroll_dim(n_dim):
+                acc[1 + a] += um * _prod_deriv(dt_tab, i, idx, vs, a, n_dim)
         for c1 in acc.dom:
             vg_out[i, c1] = acc[c1]
 
@@ -343,8 +397,7 @@ def _qbx_p2qbxl_c_kernel(
 ):
     for tc in pot_out.dom:
         for lt in pot_out.dom[tc, 0]:
-            cx0, cy0 = tc_xyz[tc, 0, lt], tc_xyz[tc, 1, lt]
-            cz0 = tc_xyz[tc, 2, lt] if n_dim == 3 else zero
+            c0 = _chunk_xyz(tc_xyz, tc, lt, n_dim)
             loc_a = scratch((n_rhs, q_ord, q_ord if n_dim == 3 else 2), T_val)
             for r0 in loc_a.dom:
                 for l0 in loc_a.dom[r0]:
@@ -353,22 +406,21 @@ def _qbx_p2qbxl_c_kernel(
             for kn in cnbrs.dom[tc]:
                 sc = cnbrs[tc, kn]
                 for ls in s_xyz.dom[sc, 0]:
-                    rx, ry = cx0 - s_xyz[sc, 0, ls], cy0 - s_xyz[sc, 1, ls]
-                    rz = (cz0 - s_xyz[sc, 2, ls]) if n_dim == 3 else zero
-                    r2 = rx * rx + ry * ry + (rz * rz if n_dim == 3 else zero)
+                    rv = _diff_axes(c0, s_xyz, sc, ls, n_dim)
+                    r2 = _vec_sq_norm(rv, n_dim)
                     sr2 = where(r2 > eps_r2, r2, one)
                     msk = where(r2 > eps_r2, one, zero)
                     bas = scratch((q_ord, q_ord if n_dim == 3 else 2), T_val)
                     if n_dim == 2:
                         ir2 = msk / sr2
-                        zr, zi = rx * ir2, -ry * ir2
+                        zr, zi = rv[0] * ir2, -rv[1] * ir2
                         _fill_qbx_2d(bas, zr, zi, msk * zr, msk * zi, False)
                         bas[0, 0] += msk * log(sr2)
                     else:
                         inv_r = msk / sqrt(sr2)
                         ir2 = inv_r * inv_r
-                        _fill_qbx_3d(bas, q_ord, rx * ir2, ry * ir2, rz * ir2,
-                                     inv_r, one, zero)
+                        _fill_qbx_3d(bas, q_ord, rv[0] * ir2, rv[1] * ir2,
+                                     rv[2] * ir2, inv_r, one, zero)
                     for ri in loc_a.dom:
                         wv = sw[sc, ri, ls]
                         for la in loc_a.dom[ri]:
@@ -389,59 +441,127 @@ def _qbx_p2qbxl_c_kernel(
                         ae[0] += loc_a[re, ls_i, ms_i] * ebas[ls_i, ms_i]
                 pot_out[tc, re, lt] = ae[0]
 
-@lru_cache(maxsize=128)
-def _cc(base: Any, axis: str, dt: str, **spec: int) -> NativeCKernel:
-    k = base.specialize(T_val=np.dtype(dt), **spec)
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(getattr(k, axis)).with_host_isa()
-    )
+def _par(axis: str, *, guided: bool = False) -> Callable[[Any, str], Schedule]:
+    kw = {"schedule": "guided"} if guided else {}
+    return lambda k, tgt: Schedule(k, target=tgt).parallel(
+        getattr(k, axis), **kw
+    ).with_host_isa()
 
 _A, _B3, _SP, _CG, _QB = (
     _local_ball_apply_c_kernel.specialize, _local_ball_build_3d_c_kernel.specialize,
     _stokeslet_p2p_c_kernel.specialize, _cheb_grad_interp_c_kernel.specialize,
     _qbx_p2qbxl_c_kernel.specialize,
 )
-_KA2, _KA2S = _A(dim=2), _A(dim=2, is_stokes=True, n_comp=3, n_vec=2)
-_KA3, _KA3S = _A(dim=3), _A(dim=3, is_stokes=True, n_comp=6, n_vec=3)
+_KA2 = _A(dim=2, s_perms=None, d4_perms=None)
+_KA2S = _A(dim=2, is_stokes=True, n_comp=3, n_vec=2, s_perms=None, d4_perms=None)
+_KA3 = _A(dim=3, s_perms=True, d4_perms=True)
+_KA3S = _A(dim=3, is_stokes=True, n_comp=6, n_vec=3, s_perms=True, d4_perms=True)
 _KB3SL, _KB3DL, _KB3S = _B3(), _B3(is_double=1), _B3(is_stokes=True, n_comp=6)
-_KL2 = _uk.unified_p2p_c_kernel.specialize(dim=2, kernel_id=0)
-_KS2D, _KS2M = _SP(deg_p1=1), _SP(is_short=True)
-_KS3D, _KS3M = _SP(n_dim=3, n_in=3, n_out=3, deg_p1=1), _SP(
-    n_dim=3, n_in=3, n_out=3, is_short=True
-)
-_KDL3_B = _SP(n_dim=3, n_in=3, deg_p1=1)
+_KL2 = _uk.unified_p2p_c_kernel.specialize(dim=2, kernel_id=0, poly=None)
+_KS2D = _SP(deg_p1=1, poly_ab=None)
+_KS2M = _SP(is_short=True, poly_ab=True)
+_KS3D = _SP(n_dim=3, n_in=3, n_out=3, deg_p1=1, poly_ab=None)
+_KS3M = _SP(n_dim=3, n_in=3, n_out=3, is_short=True, poly_ab=True)
+_KDL3_B = _SP(n_dim=3, n_in=3, deg_p1=1, poly_ab=None)
 _KDL3 = _KDL3_B.specialize(dl_kid=0, n_out=1)
 _KCG2, _KCG3 = _CG(), _CG(n_dim=3, n_out=4)
 _KQ2M, _KQ2, _KQ3M, _KQ3 = _QB(), _QB(n_rhs=1), _QB(n_dim=3), _QB(n_dim=3, n_rhs=1)
-_ms = lambda b: lambda dt="float64": _cc(b, "q", dt)  # noqa: E731
-_mb = lambda b: lambda blk=32, dt="float64": _cc(b, "tc", dt, blk=int(blk))  # noqa: E731
-_msh = lambda b: lambda deg, blk=32, dt="float64": _cc(  # noqa: E731
-    b, "tc", dt, blk=int(blk), deg_p1=int(deg)
+
+_APPLY_GRAD_BUNDLE = StageBundle.from_specs(
+    {
+        "apply_2d": StageSpec(_KA2, schedules={"c": _par("q")}),
+        "apply_2d_stokes": StageSpec(_KA2S, schedules={"c": _par("q")}),
+        "apply_3d": StageSpec(_KA3, schedules={"c": _par("q")}),
+        "apply_3d_stokes": StageSpec(_KA3S, schedules={"c": _par("q")}),
+        "grad_2d": StageSpec(_KCG2, schedules={"c": _par("i")}),
+        "grad_3d": StageSpec(_KCG3, schedules={"c": _par("i")}),
+    },
+    name="local_ball_apply_grad",
 )
-compile_local_ball_apply_2d_c = compile_local_ball_apply_2d_mrhs_c = _ms(_KA2)
+_BUILD_3D_BUNDLE = StageBundle.from_specs(
+    {"build_3d": StageSpec(_local_ball_build_3d_c_kernel,
+                           schedules={"c": _par("q", guided=True)})},
+    name="local_ball_build_3d",
+)
+_STOKES_P2P_BUNDLE = StageBundle.from_specs(
+    {"p2p": StageSpec(_stokeslet_p2p_c_kernel,
+                      schedules={"c": _par("tc", guided=True)})},
+    name="local_ball_stokes_p2p",
+)
+_KL2_BUNDLE = StageBundle.from_specs(
+    {"lap2d": StageSpec(_KL2, schedules={"c": _par("tc", guided=True)})},
+    name="local_ball_lap2d",
+)
+_CHEB_VD_BUNDLE = StageBundle.from_specs(
+    {"cheb_vd": StageSpec(cheb_val_deriv_table_1d_c_kernel,
+                          schedules={"c": _par("i")})},
+    name="local_ball_cheb_vd",
+)
+_QBX_BUNDLE = StageBundle.from_specs(
+    {"qbx": StageSpec(_qbx_p2qbxl_c_kernel,
+                      schedules={"c": _par("tc", guided=True)})},
+    name="local_ball_qbx",
+)
+_LOCAL_BALL_BUNDLES = (
+    _APPLY_GRAD_BUNDLE,
+    _BUILD_3D_BUNDLE,
+    _STOKES_P2P_BUNDLE,
+    _KL2_BUNDLE,
+    _CHEB_VD_BUNDLE,
+    _QBX_BUNDLE,
+)
+
+def _clear_local_ball_caches() -> None:
+    for b in _LOCAL_BALL_BUNDLES:
+        b.clear_cache()
+
+_clear_local_ball_caches.cache_clear = _clear_local_ball_caches  # type: ignore[attr-defined]
+
+_ag = lambda stage: lambda dt="float64": _APPLY_GRAD_BUNDLE.for_params(  # noqa: E731
+    T_val=np.dtype(dt)
+)[stage]
+_sp_dir = lambda nd: lambda blk=32, dt="float64": _STOKES_P2P_BUNDLE.for_params(  # noqa: E731
+    T_val=np.dtype(dt), n_dim=nd, n_in=nd, n_out=nd, blk=int(blk), deg_p1=1,
+    is_short=False, dl_kid=-1, poly_ab=None,
+)["p2p"]
+_sp_sh = lambda nd: lambda deg, blk=32, dt="float64": _STOKES_P2P_BUNDLE.for_params(  # noqa: E731
+    T_val=np.dtype(dt), n_dim=nd, n_in=nd, n_out=nd, blk=int(blk),
+    deg_p1=int(deg), is_short=True, dl_kid=-1, poly_ab=True,
+)["p2p"]
+compile_local_ball_apply_2d_c = compile_local_ball_apply_2d_mrhs_c = _ag("apply_2d")
 compile_local_ball_apply_2d_stokeslet_c = (
     compile_local_ball_apply_2d_stokeslet_mrhs_c
-) = _ms(_KA2S)
-compile_local_ball_build_3d_stokeslet_c = _ms(_KB3S)
+) = _ag("apply_2d_stokes")
+def compile_local_ball_build_3d_stokeslet_c(dt: str = "float64") -> Any:
+    """Compile cached 3D Stokeslet local-ball Duffy builder."""
+    return _BUILD_3D_BUNDLE.for_params(
+        T_val=np.dtype(dt), is_stokes=True, n_comp=6,
+    )["build_3d"]
+
 compile_local_ball_apply_3d_scalar_c = (
     compile_local_ball_apply_3d_scalar_mrhs_c
-) = _ms(_KA3)
+) = _ag("apply_3d")
 compile_local_ball_apply_3d_stokeslet_c = (
     compile_local_ball_apply_3d_stokeslet_mrhs_c
-) = _ms(_KA3S)
-compile_direct_p2p_2d_laplace_mrhs_c = _mb(_KL2)
+) = _ag("apply_3d_stokes")
+
+def compile_direct_p2p_2d_laplace_mrhs_c(
+    blk: int = 32, dt: str = "float64"
+) -> Any:
+    """Compile cached 2D Laplace multi-RHS direct P2P kernel."""
+    return _KL2_BUNDLE.for_params(T_val=np.dtype(dt), blk=int(blk))["lap2d"]
 compile_direct_p2p_2d_stokeslet_c = (
     compile_direct_p2p_2d_stokeslet_mrhs_c
-) = _mb(_KS2D)
+) = _sp_dir(2)
 compile_microcore_short_2d_stokeslet_c = (
     compile_microcore_short_2d_stokeslet_mrhs_c
-) = _msh(_KS2M)
+) = _sp_sh(2)
 compile_direct_p2p_3d_stokeslet_c = (
     compile_direct_p2p_3d_stokeslet_mrhs_c
-) = _mb(_KS3D)
+) = _sp_dir(3)
 compile_microcore_short_3d_stokeslet_c = (
     compile_microcore_short_3d_stokeslet_mrhs_c
-) = _msh(_KS3M)
+) = _sp_sh(3)
 for _base, _knl, _both in (
     ("local_ball_apply_2d", _KA2, True),
     ("local_ball_apply_2d_stokeslet", _KA2S, True),
@@ -462,22 +582,45 @@ direct_p2p_dl_3d_c_kernel = _KDL3
 cheb_grad_interp_2d_c_kernel, cheb_grad_interp_3d_c_kernel = _KCG2, _KCG3
 qbx_p2qbxl_2d_c_kernel, qbx_p2qbxl_2d_mrhs_c_kernel = _KQ2, _KQ2M
 qbx_p2qbxl_3d_c_kernel, qbx_p2qbxl_3d_mrhs_c_kernel = _KQ3, _KQ3M
-compile_local_ball_build_3d_scalar_c = lambda kid, is_d, dt="float64": _cc(  # noqa: E731
-    _KB3DL if int(is_d) == 1 else _KB3SL, "q", dt, kernel_id=int(kid)
-)
-compile_direct_p2p_dl_3d_c = lambda kid, blk=32, dt="float64": _cc(  # noqa: E731
-    _KDL3_B, "tc", dt, blk=int(blk), dl_kid=int(kid), n_out=2 if int(kid) == 2 else 1
-)
-compile_cheb_val_deriv_table_c = lambda q_c, dt="float64": _cc(  # noqa: E731
-    cheb_val_deriv_table_1d_c_kernel, "i", dt, q_ord=int(q_c)
-)
-compile_cheb_grad_interp_c = lambda dim, dt="float64": _cc(  # noqa: E731
-    _KCG3 if dim == 3 else _KCG2, "i", dt
-)
-compile_qbx_p2qbxl_mrhs_c = lambda dim, pq, nr, blk=32, dt="float64": _cc(  # noqa: E731
-    _KQ3M if dim == 3 else _KQ2M, "tc", dt, blk=int(blk),
-    q_ord=int(pq) + 1, n_rhs=int(nr),
-)
+def compile_local_ball_build_3d_scalar_c(
+    kid: int, is_d: int, dt: str = "float64"
+) -> Any:
+    """Compile cached 3D scalar single/double-layer local-ball Duffy builder."""
+    return _BUILD_3D_BUNDLE.for_params(
+        T_val=np.dtype(dt), kernel_id=int(kid), is_double=int(is_d),
+        is_stokes=False, n_comp=2,
+    )["build_3d"]
+
+def compile_direct_p2p_dl_3d_c(
+    kid: int, blk: int = 32, dt: str = "float64"
+) -> Any:
+    """Compile cached 3D double-layer direct List-1 P2P kernel."""
+    return _STOKES_P2P_BUNDLE.for_params(
+        T_val=np.dtype(dt), n_dim=3, n_in=3, blk=int(blk), deg_p1=1,
+        is_short=False, dl_kid=int(kid), n_out=2 if int(kid) == 2 else 1,
+        poly_ab=None,
+    )["p2p"]
+
+def compile_cheb_val_deriv_table_c(q_c: int, dt: str = "float64") -> Any:
+    """Compile cached 1D Chebyshev value+derivative table kernel."""
+    return _CHEB_VD_BUNDLE.for_params(
+        T_val=np.dtype(dt), q_ord=int(q_c),
+    )["cheb_vd"]
+
+def compile_cheb_grad_interp_c(dim: int, dt: str = "float64") -> Any:
+    """Compile cached 2D/3D Chebyshev value+gradient interpolator."""
+    return _APPLY_GRAD_BUNDLE.for_params(
+        T_val=np.dtype(dt),
+    )["grad_3d" if dim == 3 else "grad_2d"]
+
+def compile_qbx_p2qbxl_mrhs_c(
+    dim: int, pq: int, nr: int, blk: int = 32, dt: str = "float64"
+) -> Any:
+    """Compile cached multi-RHS QBX P2QBXL local-expansion kernel."""
+    return _QBX_BUNDLE.for_params(
+        T_val=np.dtype(dt), n_dim=3 if dim == 3 else 2, blk=int(blk),
+        q_ord=int(pq) + 1, n_rhs=int(nr),
+    )["qbx"]
 compile_qbx_p2qbxl_c = lambda dim, pq, blk=32, dt="float64": (  # noqa: E731
     compile_qbx_p2qbxl_mrhs_c(dim, pq, 1, blk, dt)
 )
