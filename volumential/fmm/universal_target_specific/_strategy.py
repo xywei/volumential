@@ -83,10 +83,12 @@ def analyze_local_expansion_strategy(
     denom = float(ns) - gam * p1
     ms = float("inf") if denom <= 0.0 else (gam * p1 * float(ns) / denom)
     ts_win = w_ts <= w_sb
-    strat: LocalExpansionStrategy = "target_specific" if ts_win else "shared_ball"
+    strategy: LocalExpansionStrategy = (
+        "target_specific" if ts_win else "shared_ball"
+    )
     rel = f"M={mt} {'<=' if ts_win else '>'} M*={ms:.2f}"
     return StrategyRecommendation(
-        strat, ms, w_ts, w_sb, pde_symmetry,
+        strategy, ms, w_ts, w_sb, pde_symmetry,
         f"TS ({w_ts:.3e}) vs SB ({w_sb:.3e}); {rel}.",
     )
 

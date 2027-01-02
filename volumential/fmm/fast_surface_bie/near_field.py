@@ -376,9 +376,10 @@ class CompiledHybridNearField:
         y_im = np.zeros((n_p, n_b)) if is_cplx else None
         _, d_src, _, bt_re, bt_im, d_sr, d_ir = self._dense
         _, uv_src, _, _, uv_vr, uv_vi, uv_ur, uv_ui, uv_mr = self._uv
-        _, _, _, _, id_src, _, id_vr, id_vi, id_rr, id_mr, id_vrw, id_viw = (
-            self._rid
-        )
+        (
+            _, _, _, _, id_src, _, id_vr, id_vi,
+            id_rr, id_mr, id_val_re, id_val_im,
+        ) = self._rid
         stages: list[Any] = []
         if d_src.size > 0:
             stages.append(_bind_dense_csr_stage(
@@ -401,7 +402,7 @@ class CompiledHybridNearField:
                 ),
                 _surface_bie_kernel("row_id_csr_add", dt, parallel=par).bind(
                     row_idx=id_rr, mid_idx=id_mr,
-                    **_rc_pair("val", id_vrw, id_viw, is_cplx),
+                    **_rc_pair("val", id_val_re, id_val_im, is_cplx),
                     **_rc_pair("z", z_re, z_im, is_cplx),
                     **_rc_pair("y", y_re, y_im, is_cplx),
                 ),
