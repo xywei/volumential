@@ -289,7 +289,9 @@ def build_power_band_basis(
         power_shift=ps, prec=decimal_prec,
     )
     fx, fw, _ = _dd._gauss_legendre_rule(n_fine_per_panel)
-    fe = np.concatenate([[0.0], 2.0 ** -np.arange(n_fine_levels, -1, -1, float)])
+    fe = np.concatenate(
+        [[0.0], 2.0 ** -np.arange(n_fine_levels, -1, -1, dtype=float)],
+    )
     fn, fwts = _panel_quad_from_edges(fe, fx, fw)
     ff0, ff1 = _dd._eval_dyadic_fine_basis_dd(
         powers, include_constant=cf, power_shift=ps,

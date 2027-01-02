@@ -23,6 +23,23 @@ def _work_rec(nc, ns, nsc=0, nst=0, ured=0, nso=0, *, nw=None, pw=None, nws=None
         d.update({"n_2d_wedges": nw, "n_2d_wedge_p": pw, "n_2d_wedge_steps": nws})
     return d
 
+def _compress_clusters_cached(clusters, p_shell, pc_eff, reuse, build_fn):
+    cache, comps, uwork = {}, [], []
+    for cid, cl in enumerate(clusters):
+        cpc = (
+            pc_eff if cl.kind == "vertex"
+            else (max(p_shell + 3, 9) if cl.kind == "smooth" else p_shell)
+        )
+        if reuse and cl.congruence_key in cache:
+            comps.append(cache[cl.congruence_key])
+        else:
+            c = build_fn(cid, cl, cpc)
+            comps.append(c)
+            uwork.append(c.work_record)
+            if reuse:
+                cache[cl.congruence_key] = c
+    return comps, uwork, len(cache) if reuse else len(clusters)
+
 def compute_adaptive_vertex_depth(
     min_dihedral_rad: float, base_n_sub: int = 22,
     base_n_edge: int = 20, max_extra_levels: int = 12,
@@ -78,12 +95,10 @@ def _run_dyadic_vertex_recursion(
 
     def _lap_b(rr):
         qcb, qo = q_cb_fn(rr), q_o_fn(2.0 * rr, 4.0 * rr)
-        dl = (
-            np.eye(n_s, dtype=dtype)
-            - 2 * gmat_fn(qo, qo, "laplace", 0.0, same=True)
-        )
-        mb = np.eye(n_per, dtype=dtype) - 2 * gmat_fn(
-            qcb, qcb, "laplace", 0.0, same=True,
+        dl = np.eye(n_s, dtype=dtype) - 2 * gmat_fn(qo, qo, "laplace", 0, same=True)
+        mb = (
+            np.eye(n_per, dtype=dtype)
+            - 2 * gmat_fn(qcb, qcb, "laplace", 0, same=True)
         )
         if add_dm is not None:
             add_dm(dl, 0)
@@ -98,15 +113,16 @@ def _run_dyadic_vertex_recursion(
         n_schur += 1
         r0, r1 = 2.0 * rs, 4.0 * rs
         rsteps.append(
-            (rn[:n_c, :].copy(), x2, ak, r0, r1) if store_x1 else (x2, ak, r0, r1),
+            (rn[:n_c].copy(), x2, ak, r0, r1) if store_x1 else (x2, ak, r0, r1),
         )
         rfull.append((rc.copy(), rn.copy(), ak, bk, dk, r0, r1))
         return rn
 
     n_out = (
-        n_outer_scale_inv if is_scale_inv
-        else (min(n_sub_eff - 1, l_top_curved) if l_top_curved is not None
-              else n_sub_eff - 1)
+        n_outer_scale_inv if is_scale_inv else (
+            min(n_sub_eff - 1, l_top_curved)
+            if l_top_curved is not None else n_sub_eff - 1
+        )
     )
     n_deep = (n_sub_eff - 1) - n_out
     can_dbl = (
@@ -130,13 +146,12 @@ def _run_dyadic_vertex_recursion(
         else:
             r_cur, rad = r_base.copy(), h0
             for _ in range(n_deep):
-                r_cur = _step(r_cur, a_lap, b_lap, d_lap, rad)
-                rad *= 2.0
+                r_cur, rad = _step(r_cur, a_lap, b_lap, d_lap, rad), 2.0 * rad
             n_deep = 0
     else:
         n_deep, n_out, q0 = 0, n_sub_eff - 1, q_cb_fn(h0)
-        m_base = np.eye(n_per, dtype=dtype) - 2 * gmat_fn(
-            q0, q0, pde, param, same=True,
+        m_base = (
+            np.eye(n_per, dtype=dtype) - 2 * gmat_fn(q0, q0, pde, param, same=True)
         )
         if add_dm is not None:
             add_dm(m_base, n_c)
@@ -156,8 +171,7 @@ def _run_dyadic_vertex_recursion(
             )
             if add_dm is not None:
                 add_dm(dk, 0)
-        r_cur = _step(r_cur, ak, bk, dk, rad)
-        rad *= 2.0
+        r_cur, rad = _step(r_cur, ak, bk, dk, rad), 2.0 * rad
     nde = n_deep if n_doubled > 0 else 0
     rlvls, rrb, rrr = _build_rhs_schur_levels(
         r_base, qpows, a_lap, b_lap, d_lap, rfull, nde, n_sub_eff, l_rhs_req,
@@ -207,8 +221,7 @@ def _unwind_dyadic_vertex(
             sf = rm @ tc
             if on_shell(2 * rad, 4 * rad, sf[:nc], sf[nc:]):
                 return None, None
-            tc = p_step @ tc[:nc] - a_lap @ sf[nc:]
-            rad *= 0.5
+            tc, rad = p_step @ tc[:nc] - a_lap @ sf[nc:], 0.5 * rad
         return 2.0 * rad, tc
     return h0, tc
 
@@ -226,11 +239,13 @@ class _Cluster3DCompression:
     n_fine_cluster: int
     n_doubled: int
     outer_quads: list[tuple[int, float, float, float, float, int]]
-    recon_steps: list[tuple[np.ndarray, np.ndarray, float, float]]
-    q_pows: list[_rh.RedhefferScattering]
-    a_lap: np.ndarray | None
-    n_deep: int
-    n_outer: int
+    recon_steps: list[tuple[np.ndarray, np.ndarray, float, float]] = field(
+        default_factory=list,
+    )
+    q_pows: list[_rh.RedhefferScattering] = field(default_factory=list)
+    a_lap: np.ndarray | None = None
+    n_deep: int = 0
+    n_outer: int = 0
     pw_step: np.ndarray | None = None
     rhs_schur_levels: tuple[tuple[Any, ...], ...] = ()
     r_rhs_base: np.ndarray | None = None
@@ -266,7 +281,7 @@ def _build_3d_vertex_power_band_base(
     enodes = np.concatenate(epans)
     neta = len(enodes)
     ninf, nin = 2 * neta * nr, nf * 2 * neta * nr
-    rrc = np.broadcast_to(pb.nodes[None, :], (neta, nr))
+    rrc = np.broadcast_to(pb.nodes[None], (neta, nr))
     eec = np.broadcast_to(enodes[:, None], (neta, nr))
     ucf = np.stack([r_tip * rrc, r_tip * rrc * eec], 0).ravel()
     vcf = np.stack([r_tip * rrc * eec, r_tip * rrc], 0).ravel()
@@ -276,22 +291,26 @@ def _build_3d_vertex_power_band_base(
     for _ in range(nfl):
         rn = 2.0 * rc
         for a, b in apan:
-            fq1.append((rc * a, rc * b, rc, rn, p_shell))
-            fq1.append((rc, rn, rc * a, rc * b, p_shell))
+            fq1.extend([
+                (rc * a, rc * b, rc, rn, p_shell),
+                (rc, rn, rc * a, rc * b, p_shell),
+            ])
         fq1.append((rc, rn, rc, rn, p_shell))
         rc = rn
     ugl, wgl = _pr.gl_panel(p_shell, 0.0, 1.0)
     nqf, nq1 = p_shell * p_shell, len(fq1)
-    rfa, efa = np.empty((nq1, nqf)), np.empty((nq1, nqf))
-    seca = np.empty((nq1, nqf), bool)
-    for iq, (ua, ub, va, vb, _) in enumerate(fq1):
-        uu, vv = np.meshgrid(
-            ua + (ub - ua) * ugl, va + (vb - va) * ugl, indexing="ij",
-        )
-        uf, vf = uu.ravel(), vv.ravel()
-        um = np.maximum(uf, vf)
-        rfa[iq] = np.maximum(um / r_tip, 1e-30)
-        efa[iq], seca[iq] = np.minimum(uf, vf) / np.maximum(um, 1e-30), uf < vf
+    qbox = np.array([q[:4] for q in fq1], float)
+    u_all = qbox[:, 0:1] + (qbox[:, 1:2] - qbox[:, 0:1]) * ugl[None]
+    v_all = qbox[:, 2:3] + (qbox[:, 3:4] - qbox[:, 2:3]) * ugl[None]
+    uf = np.broadcast_to(u_all[:, :, None], (nq1, p_shell, p_shell)).reshape(
+        nq1, nqf,
+    )
+    vf = np.broadcast_to(v_all[:, None, :], (nq1, p_shell, p_shell)).reshape(
+        nq1, nqf,
+    )
+    um = np.maximum(uf, vf)
+    rfa = np.maximum(um / r_tip, 1e-30)
+    efa, seca = np.minimum(uf, vf) / np.maximum(um, 1e-30), uf < vf
     rfu, rfi = np.unique(rfa.ravel(), return_inverse=True)
     erad = pb.interpolation_matrix(rfu)[rfi].reshape(nq1, nqf, nr)
     efl = efa.ravel()
@@ -303,14 +322,14 @@ def _build_3d_vertex_power_band_base(
         if np.any(m := ipa == k):
             lang[m] = _pr.barycentric_lagrange_matrix(ep, efl[m])
     ip2, la3 = ipa.reshape(nq1, nqf), lang.reshape(nq1, nqf, pang)
+    q_idx, pa_off = np.arange(nqf)[:, None], np.arange(pang)[None, :]
     eqs = []
     for iq in range(nq1):
         em = np.zeros((nqf, 2, neta, nr))
-        for q in range(nqf):
-            kp = int(ip2[iq, q])
-            em[q, int(seca[iq, q]), kp * pang : (kp + 1) * pang, :] = (
-                la3[iq, q, :, None] * erad[iq, q, None, :]
-            )
+        em[
+            q_idx, seca[iq].astype(int)[:, None],
+            ip2[iq, :, None] * pang + pa_off, :,
+        ] = la3[iq, :, :, None] * erad[iq, :, None, :]
         eqs.append(em.reshape(nqf, ninf))
     qo = _vq._cluster_shell_quads(
         "vertex", nf, r_tip, 2 * r_tip, "shell", edge_cuts, p_shell, p_core,
@@ -321,23 +340,17 @@ def _build_3d_vertex_power_band_base(
         for fi, ua, ub, va, vb, q_ in qo
     ])
     ofid = np.array([fi for fi, _, _, _, _, q_ in qo for _ in range(q_ * q_)], int)
+    fpids = np.array([f.plane_id for f in cluster.faces], int)
 
     def _act(fsi):
-        ps = cluster.faces[fsi].plane_id
-        aft = [
-            ft for ft in range(nf)
-            if ft != fsi and not (ps >= 0 and cluster.faces[ft].plane_id == ps)
-        ]
+        ps = int(fpids[fsi])
+        aft = np.nonzero((np.arange(nf) != fsi) & ~((ps >= 0) & (fpids == ps)))[0]
         iin = (
             np.concatenate([np.arange(ft * ninf, (ft + 1) * ninf) for ft in aft])
-            if aft else np.empty(0, int)
+            if len(aft) else np.empty(0, int)
         )
-        om = [
-            k for k in range(ns)
-            if int(ofid[k]) != fsi
-            and not (ps >= 0 and cluster.faces[int(ofid[k])].plane_id == ps)
-        ]
-        return iin, np.array(om, int)
+        io = np.nonzero((ofid != fsi) & ~((ps >= 0) & (fpids[ofid] == ps)))[0]
+        return iin, io
 
     aii, koi = np.eye(nin, dtype=dt), np.zeros((ns, nin), dt)
     for fs in range(nf):
@@ -350,10 +363,9 @@ def _build_3d_vertex_power_band_base(
         ])
         acc = np.zeros((len(cmb), ninf), dt)
         for (ua, ub, va, vb, q_), eq in zip(fq1, eqs, strict=True):
-            blk = _vq._eval_face_quad_block(
+            acc += (-2.0 * _vq._eval_face_quad_block(
                 cmb, cluster.faces[fs], ua, ub, va, vb, q_, pde, param,
-            )
-            acc += (-2.0 * blk) @ eq
+            )) @ eq
         csl = slice(fs * ninf, (fs + 1) * ninf)
         if len(iin):
             aii[iin, csl] = acc[: len(iin)]
@@ -378,18 +390,12 @@ def _build_3d_vertex_power_band_base(
         _pr.barycentric_lagrange_matrix(uc, ucf)[:, :, None]
         * _pr.barycentric_lagrange_matrix(uc, vcf)[:, None, :]
     ).reshape(ninf, ncf)
-    wm1 = np.zeros((ncf, ninf))
-    for (ua, ub, va, vb, _), eq in zip(fq1, eqs, strict=True):
-        uu, vv = np.meshgrid(
-            ua + (ub - ua) * ugl, va + (vb - va) * ugl, indexing="ij",
-        )
-        wq = np.outer((ub - ua) * wgl, (vb - va) * wgl).ravel()
-        l2 = (
-            _pr.barycentric_lagrange_matrix(uc, uu.ravel())[:, :, None]
-            * _pr.barycentric_lagrange_matrix(uc, vv.ravel())[:, None, :]
-        ).reshape(-1, ncf)
-        wm1 += (l2.T * wq[None, :]) @ eq
-    wm1 /= wc2[:, None]
+    lu_all = _pr.barycentric_lagrange_batch(uc, uf)
+    lv_all = _pr.barycentric_lagrange_batch(uc, vf)
+    du_dv = ((qbox[:, 1] - qbox[:, 0]) * (qbox[:, 3] - qbox[:, 2]))[:, None]
+    wq_all = du_dv * np.outer(wgl, wgl).ravel()[None, :]
+    l2_all = (lu_all[:, :, :, None] * lv_all[:, :, None, :]).reshape(nq1, nqf, ncf)
+    wm1 = np.einsum("qkc,qk,qkj->cj", l2_all, wq_all, np.stack(eqs)) / wc2[:, None]
     lu_s = lu_factor(np.block([[aii, kio], [koi, np.eye(ns, dtype=dt) + koo]]))
     pf, wmf = np.zeros((nin + ns, nc + ns), dt), np.zeros((nc + ns, nin + ns), dt)
     for f in range(nf):
@@ -406,7 +412,7 @@ def _compress_cluster_3d(
 ):
     if basis not in ("dyadic_rcip", "power_band"):
         raise ValueError(
-            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}",
         )
     dt, nf = _pr._pde_dtype(pde), len(cluster.faces)
     pc = p_shell if p_core is None else p_core
@@ -415,14 +421,16 @@ def _compress_cluster_3d(
         np_ = sum(q[5] * q[5] for q in qs)
         ey = np.eye(np_, dtype=dt)
         return _Cluster3DCompression(
-            ey, ey, ey, ey, p_shell, pc, np_, 0, np_, np_, 0, qs, [], [], None,
-            0, 0, kind="smooth", h0_base=1.0, work_record=_work_rec(np_, 0),
+            ey, ey, ey, ey, p_shell, pc, np_, 0, np_, np_, 0, qs,
+            kind="smooth", work_record=_work_rec(np_, 0),
         )
     cuts_eff = (
         tuple((edge_cuts, edge_cuts) for _ in range(nf))
         if (cluster.kind == "vertex" and face_cuts_override is None)
-        else (tuple(edge_cuts for _ in range(nf)) if face_cuts_override is None
-              else tuple(face_cuts_override))
+        else (
+            tuple(edge_cuts for _ in range(nf))
+            if face_cuts_override is None else tuple(face_cuts_override)
+        )
     )
     carg = cuts_eff if cluster.kind == "vertex" else edge_cuts
     p_st, pw_st, nc, ns = _vq._build_cluster_step_ops(
@@ -495,15 +503,14 @@ def _compress_cluster_3d(
                 rext, oqs, qos, ae, x2e, not_ = _seam(rce, (rsm, rsm), cuts_eff)
                 return _Cluster3DCompression(
                     rext, np.eye(n_per, dtype=dt), rpb, p_st, p_shell, pc,
-                    nc, not_, nc + not_, nc + (me + 2) * ns + not_, 0, oqs, [], [],
-                    None, 0, me, kind="edge", edge_outer_quads_only=qos,
+                    nc, not_, nc + not_, nc + (me + 2) * ns + not_, 0, oqs,
+                    n_outer=me, kind="edge", edge_outer_quads_only=qos,
                     edge_a_ext=ae, edge_x2_ext=x2e,
                 )
             return _Cluster3DCompression(
                 rce, np.eye(n_per, dtype=dt), rpb, p_st, p_shell, pc,
                 nc, ns, n_per, nc + (me + 1) * ns, 0,
-                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), [], [], None, 0, me,
-                kind="edge",
+                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), n_outer=me, kind="edge",
             )
         if cluster.kind == "vertex":
             cluster = _vq._cluster_at_origin(cluster)
@@ -517,7 +524,7 @@ def _compress_cluster_3d(
             return _Cluster3DCompression(
                 rcv, np.eye(n_per, dtype=dt), rbpb, p_st, p_shell, pc, nc, ns,
                 n_per, int(erec[2]) + (mv + 1) * ns, 0,
-                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), recv, [], None, 0, mv,
+                _qsh(0.0, 0.5, "core") + _qsh(0.5, 1.0), recv, n_outer=mv,
                 pw_step=pw_st, pb_tip_h0=h0p, pb_vertex_expand=erec, kind="vertex",
             )
     if cluster.kind == "edge" and (hardened or len(edge_cuts) > 2):
@@ -537,9 +544,9 @@ def _compress_cluster_3d(
         rext, oqs, qos, ae, x2e, not_ = _seam(rc, rsms, cuts_eff)
         return _Cluster3DCompression(
             rext, mb, rb, p_st, p_shell, pc, nc, not_, nc + not_,
-            nc + ned * ns + not_, 0, oqs, rece, [], None, 0, ned - 1,
-            pw_step=pw_st, kind="edge", face_cuts=cuts_eff, face_r_scales=rsms,
-            h0_base=h0e, edge_outer_quads_only=qos, edge_a_ext=ae, edge_x2_ext=x2e,
+            nc + ned * ns + not_, 0, oqs, rece, n_outer=ned - 1, pw_step=pw_st,
+            kind="edge", face_cuts=cuts_eff, face_r_scales=rsms, h0_base=h0e,
+            edge_outer_quads_only=qos, edge_a_ext=ae, edge_x2_ext=x2e,
             work_record=_work_rec(nc, ns, ned - 1, 0, 0, not_),
         )
     pls = [
@@ -549,8 +556,7 @@ def _compress_cluster_3d(
         )
         for f in cluster.faces if f.flat_geom is not None
     ]
-    pl = max(pls) if pls else 0.5
-    kp_v = max(param * max(pl, 1e-12), 1e-12)
+    kp_v = max(param * max(max(pls) if pls else 0.5, 1e-12), 1e-12)
     n_osi = (
         0 if pde == "laplace"
         else max(2, min(n_sub - 1, math.ceil(-math.log2(1e-6 / kp_v))))

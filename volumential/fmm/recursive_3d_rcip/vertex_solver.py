@@ -82,15 +82,15 @@ def compute_equivalent_fine_matvecs(
                 + nso**2 * (3 * nc + nso) + 2 * nc**2 * nso
             )
         if (nw := int(rec.get("n_2d_wedges", 0))) > 0:
-            pw = int(rec.get("n_2d_wedge_p", 6))
-            sw = int(rec.get("n_2d_wedge_steps", 20))
+            pw, sw = int(rec.get("n_2d_wedge_p", 6)), int(
+                rec.get("n_2d_wedge_steps", 20),
+            )
             nwp, nwc = 4 * pw, 2 * pw
             lf += 2.0 * nw * (
                 2 * nwp**3 + sw * (nwc**3 / 3 + 3 * nwc**2 * nwp + 4 * nwp**2 * nwc)
             )
     s_np2 = float(sum(int(m) ** 2 for m in all_cluster_n_per))
-    mv1 = cfma * (float(n_outer_shell) ** 2 + s_np2)
-    nr = len(gmres_iters_per_rhs)
+    mv1, nr = cfma * (float(n_outer_shell) ** 2 + s_np2), len(gmres_iters_per_rhs)
     it_t = int(sum(int(i) for i in gmres_iters_per_rhs))
     it_m = float(it_t) / float(nr)
     s1, st, fmv = it_m * mv1, float(it_t) * mv1, cfma * float(n_fine) ** 2
@@ -166,23 +166,23 @@ def _assemble_outer_k_circ(
         cc = offs[cj]
         for fref, ua, ub, va, vb, qos in oqs:
             fs, ncol = _vt._resolve_face(cls, fref), _vq._quad_n_dof(qos)
-            csl = slice(cc, cc + ncol)
-            cc += ncol
+            csl, cc = slice(cc, cc + ncol), cc + ncol
             rkey = (cj, fs.plane_id)
             if rkey not in row_cache:
                 act = [
                     qi for qi in range(ntq)
-                    if qcid[qi] != cj and not (
-                        fs.plane_id >= 0 and qpl[qi] == fs.plane_id
-                    )
+                    if qcid[qi] != cj
+                    and not (fs.plane_id >= 0 and qpl[qi] == fs.plane_id)
                 ]
-                if act:
-                    ir_c = np.concatenate(
+                ir_c = (
+                    np.concatenate(
                         [np.arange(qoff[qi], qoff[qi] + qsz[qi]) for qi in act],
                     )
-                    row_cache[rkey] = (ir_c, apts[ir_c])
-                else:
-                    row_cache[rkey] = (np.empty(0, dtype=np.intp), np.empty((0, 3)))
+                    if act else np.empty(0, dtype=np.intp)
+                )
+                row_cache[rkey] = (
+                    ir_c, apts[ir_c] if len(ir_c) else np.empty((0, 3)),
+                )
             ir, pts_ir = row_cache[rkey]
             if len(ir) > 0:
                 kc[ir, csl] = -2.0 * _vq._eval_face_quad_block(
@@ -216,11 +216,7 @@ def _solve_outer_gmres(
     no = len(all_pts)
 
     def _mv(v):
-        vr = np.empty_like(v)
-        for cid, rl in enumerate(r_locs):
-            sl = slice(offsets[cid], offsets[cid] + rl.shape[0])
-            vr[sl] = rl @ v[sl]
-        return v + k_circ @ vr
+        return v + k_circ @ _pc._apply_block_diag(r_locs, offsets, v, dtype)
 
     lo_cls: Any = LinearOperator
     linop = lo_cls((no, no), matvec=_mv, dtype=dtype)
@@ -270,18 +266,13 @@ def _solve_outer_gmres(
     for si, lbl in enumerate(src_labels):
         rhs_i = -(k_circ @ s0a[:, si]) if any_ex else g_out[:, si]
         sol, nit = _pr._run_gmres_rhs(linop, rhs_i, rtol, 60, lbl)
-        if any_ex:
-            tc, ts = sol, g_out[:, si] + sol
-            sigs = [
-                s0m[c][:, si] + rl @ tc[offsets[c] : offsets[c] + rl.shape[0]]
-                for c, rl in enumerate(r_locs)
-            ]
-        else:
-            ts, tc = sol, sol - g_out[:, si]
-            sigs = [
-                rl @ ts[offsets[c] : offsets[c] + rl.shape[0]]
-                for c, rl in enumerate(r_locs)
-            ]
+        tc, ts = (sol, g_out[:, si] + sol) if any_ex else (sol - g_out[:, si], sol)
+        vec = tc if any_ex else ts
+        sigs = [
+            (s0m[c][:, si] if any_ex else 0.0)
+            + rl @ vec[offsets[c] : offsets[c] + rl.shape[0]]
+            for c, rl in enumerate(r_locs)
+        ]
         tildes.append(ts)
         tcorrs.append(tc)
         souts.append(sigs)
@@ -361,36 +352,15 @@ def _two_stage_rhs_spec(comp, pc):
     if not (lvls := comp.get("rhs_schur_levels", [])):
         return None
     isk, cf, sf = comp["kind"] == "kite_vertex", comp["core_fn"], comp["shell_fn"]
-
-    def _bq(rb):
-        core = (
-            [(f, 0, 1, 0, 1, pc) for f in cf(0.5 * rb)]
-            if isk else list(cf(0.5 * rb))
-        )
-        return core + list(sf(0.5 * rb, rb))
-
     return {
         "levels": lvls, "r_base": comp["r_rhs_base"], "pw_step": comp["pw_step"],
-        "r_rad": comp["r_rhs_rad"], "base_quads": _bq,
+        "r_rad": comp["r_rhs_rad"],
+        "base_quads": lambda rb: (
+            [(f, 0, 1, 0, 1, pc) for f in cf(0.5 * rb)] if isk
+            else list(cf(0.5 * rb))
+        ) + list(sf(0.5 * rb, rb)),
         "shell_quads": lambda ra, rb: list(sf(ra, rb)),
     }
-
-def _compress_clusters_cached(clusters, p_shell, pc_eff, reuse, build_fn):
-    cache, comps, uwork = {}, [], []
-    for cid, cl in enumerate(clusters):
-        cpc = (
-            pc_eff if cl.kind == "vertex"
-            else (max(p_shell + 3, 9) if cl.kind == "smooth" else p_shell)
-        )
-        if reuse and cl.congruence_key in cache:
-            comps.append(cache[cl.congruence_key])
-        else:
-            c = build_fn(cid, cl, cpc)
-            comps.append(c)
-            uwork.append(c.work_record)
-            if reuse:
-                cache[cl.congruence_key] = c
-    return comps, uwork, len(cache) if reuse else len(clusters)
 
 def solve_3d_vertex_recursive_rcip(
     domain: _vd.RecursiveVertexDomain3D, pde: str = "laplace", param: float = 0.0,
@@ -413,7 +383,7 @@ def solve_3d_vertex_recursive_rcip(
         power_tol, power_outer_shells = config.power_tol, config.power_outer_shells
     dt, t0 = _pr._pde_dtype(pde), time.perf_counter()
     pc_eff = p_shell if p_core is None else p_core
-    comps, _, n_uniq = _compress_clusters_cached(
+    comps, _, n_uniq = _vc._compress_clusters_cached(
         domain.clusters, p_shell, pc_eff, reuse_congruent_clusters,
         lambda _, cl, cpc: _vc._compress_cluster_3d(
             cl, p_shell=p_shell, n_sub=n_sub, edge_cuts=domain.edge_cuts,
@@ -424,16 +394,15 @@ def solve_3d_vertex_recursive_rcip(
         ),
     )
     loc_t = time.perf_counter() - t0
+    oqs = [c.outer_quads for c in comps]
     if matrix_free:
-        kc_op, apts, offs_t = _pc._build_vertex_k_off_operator(
-            domain, [c.outer_quads for c in comps], pde, param, dt,
-            hardened=hardened,
+        kc, apts, offs_t = _pc._build_vertex_k_off_operator(
+            domain, oqs, pde, param, dt, hardened=hardened,
         )
-        offs, kc = list(offs_t), kc_op
+        offs = list(offs_t)
     else:
         offs, apts, kc, _, _, _ = _assemble_outer_k_circ(
-            domain, [c.outer_quads for c in comps], pde, param, dt,
-            hardened=hardened,
+            domain, oqs, pde, param, dt, hardened=hardened,
         )
     no = len(apts)
     nc = sum(cp.p_coarse**2 for cp in domain.coarse_patches)
@@ -482,24 +451,17 @@ def solve_3d_vertex_recursive_rcip(
             nq_hi=32, hardened=hardened, high_accuracy_close=hardened,
         )
 
-    def _on_sh(r0, r1, _sc, so):
-        _acc(_shv(r0, r1, "shell"), so)
-        return False
-
     unfv = None if unfs[vi] is None else [(a[:, 0], b[:, 0]) for a, b in unfs[vi]]
     gbv = None if gbs[vi] is None else gbs[vi][:, 0]
     rb, tc = _vc._unwind_dyadic_vertex(
         nc=cv.n_c, p_step=cv.p_step, recon_steps=cv.recon_steps,
         rhs_levels=cv.rhs_schur_levels, n_deep=cv.n_deep, r_base=cv.r_base,
         q_pows=cv.q_pows, a_lap=cv.a_lap, h0=2.0 ** (-n_sub),
-        tilde=tilde[slv], tcorr=tcorr[slv], unfv=unfv, gbv=gbv, on_shell=_on_sh,
+        tilde=tilde[slv], tcorr=tcorr[slv], unfv=unfv, gbv=gbv,
+        on_shell=lambda r0, r1, _sc, so: (_acc(_shv(r0, r1, "shell"), so), False)[1],
     )
     assert rb is not None and tc is not None
-    if cv.n_deep > 0:
-        sb = cv.r_base @ tc
-        _acc(_shv(rb, 2 * rb, "shell"), sb[cv.n_c :])
-        _acc(_shv(0.0, rb, "core"), sb[: cv.n_c])
-    elif cv.pb_vertex_expand is not None:
+    if cv.pb_vertex_expand is not None and cv.n_deep == 0:
         lus, pfv, ninv, ninfv, fq1, eqv, qov = cv.pb_vertex_expand
         spb = lu_solve(lus, pfv @ tc)
         _acc(qov, spb[ninv:])
@@ -508,7 +470,7 @@ def solve_3d_vertex_recursive_rcip(
             for (ua, ub, va, vb, qo), eq in zip(fq1, eqv, strict=True):
                 _acc([(fs, ua, ub, va, vb, qo)], eq @ yf)
     else:
-        sb = np.linalg.solve(cv.m_base, tc)
+        sb = (cv.r_base @ tc) if cv.n_deep > 0 else np.linalg.solve(cv.m_base, tc)
         _acc(_shv(rb, 2 * rb, "shell"), sb[cv.n_c :])
         _acc(_shv(0.0, rb, "core"), sb[: cv.n_c])
     uex = _pr.free_space_green_3d(tgts, domain.exterior_source, pde=pde, param=param)
@@ -558,7 +520,7 @@ def solve_hardened_3d_vertex_rcip(
         rspecs = [_two_stage_rhs_spec(c, pc_eff) for c in tsc]
     else:
         fcuts = hdom.cluster_face_cuts
-        stc, uwork, _ = _compress_clusters_cached(
+        stc, uwork, _ = _vc._compress_clusters_cached(
             dom.clusters, p_shell, pc_eff, reuse_congruent_clusters,
             lambda cid, cl, cpc: _vc._compress_cluster_hardened(
                 cl, p_shell, cpc, n_sub, dom.edge_cuts,
@@ -621,8 +583,8 @@ def solve_hardened_3d_vertex_rcip(
                         hardened=True, high_accuracy_close=True, t_idx=fi,
                     )
         nf = sum(c.n_fine_cluster for c in stc)
-        anp = [c.n_per for c in stc]
-        ndbl, mout = max(c.n_doubled for c in stc), dict(hdom.metadata)
+        anp, ndbl = [c.n_per for c in stc], max(c.n_doubled for c in stc)
+        mout = dict(hdom.metadata)
     return _summarize_hardened_result(
         hdom, pde=pde, param=param, p_shell=p_shell, pc=pc_eff, n_sub=n_sub,
         src_list=srcs, all_targets=atgts, band_labels=blabs, u_num=u_num,

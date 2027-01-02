@@ -33,13 +33,11 @@ def build_2d_wedge_rcip_block(
     power_tol: float = 1e-12, power_outer_shells: int = 2,
 ) -> WedgeRCIPBlock:
     """Build a ``sinh``-integrated Redheffer or power-band 2D wedge block."""
-    if n_deep < 2:
-        raise ValueError(f"n_deep must be >= 2, got {n_deep}")
-    if gamma <= 0.0:
-        raise ValueError(f"gamma must be positive, got {gamma}")
+    if n_deep < 2 or gamma <= 0.0:
+        raise ValueError(f"Expected n_deep>=2 and gamma>0, got {n_deep}, {gamma}")
     if basis not in ("dyadic_rcip", "power_band"):
         raise ValueError(
-            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}",
         )
     th = float(theta_rad)
     ch, sh = math.cos(0.5 * th), math.sin(0.5 * th)
@@ -64,11 +62,11 @@ def build_2d_wedge_rcip_block(
             dx = st[:, None] * (gamma * ch) - sq * ch
             dy = -st[:, None] * (gamma * sh) - sq * sh
             dot, sp = -sh * dx + ch * dy, 1.0
-        kern = (dot / (2.0 * np.pi * (dx * dx + dy * dy))) * (wq * sp)
-        return np.einsum("ij,ijk->ik", kern, lm)
+        k = (dot / (2.0 * np.pi * (dx * dx + dy * dy))) * (wq * sp)
+        return np.einsum("ij,ijk->ik", k, lm)
 
     def _sh(sat, sbt, sas, sbs):
-        o = np.zeros((2 * p_u, 2 * p_u), dtype=float)
+        o = np.zeros((2 * p_u, 2 * p_u), float)
         o[:p_u, p_u:] = _opp(sat, sbt, sas, sbs, True)
         o[p_u:, :p_u] = _opp(sat, sbt, sas, sbs, False)
         return o
@@ -78,10 +76,10 @@ def build_2d_wedge_rcip_block(
         [_sh(0.0, 0.25, 0.0, 0.25), _sh(0.0, 0.25, 0.25, 0.5)],
         [_sh(0.25, 0.5, 0.0, 0.25), _sh(0.25, 0.5, 0.25, 0.5)],
     ])
-    r_base = np.linalg.inv(np.eye(2 * n_sh, dtype=float) + k2)
+    r_base = np.linalg.inv(np.eye(2 * n_sh) + k2)
     a_lap = -2.0 * np.vstack([_sh(0.0, 0.25, 0.5, 1.0), _sh(0.25, 0.5, 0.5, 1.0)])
     b_lap = -2.0 * np.hstack([_sh(0.5, 1.0, 0.0, 0.25), _sh(0.5, 1.0, 0.25, 0.5)])
-    m_oo = np.eye(n_sh, dtype=float) - 2.0 * _sh(0.5, 1.0, 0.5, 1.0)
+    m_oo = np.eye(n_sh) - 2.0 * _sh(0.5, 1.0, 0.5, 1.0)
     p2, pw2 = _pr._build_2side_step_ops(p_u)
     r_stack, n_stars = None, 0
     if basis == "power_band":
@@ -91,10 +89,10 @@ def build_2d_wedge_rcip_block(
         if include_unwind:
             r_stack = np.broadcast_to(r_cb, (n_lvl + 1, 2 * n_sh, 2 * n_sh)).copy()
     elif include_unwind:
-        r_stack = np.empty((n_lvl + 1, 2 * n_sh, 2 * n_sh), dtype=float)
+        r_stack = np.empty((n_lvl + 1, 2 * n_sh, 2 * n_sh))
         r_stack[0] = r_cur = r_base
         for m in range(1, n_lvl + 1):
-            r_cur, _ = _rh.schur_rcip_step(r_cur, a_lap, b_lap, m_oo, p2, pw2)
+            r_cur = _rh.schur_rcip_step(r_cur, a_lap, b_lap, m_oo, p2, pw2)[0]
             r_stack[m] = r_cur
         r_cb = r_stack[-1]
     elif use_doubling:
@@ -104,7 +102,7 @@ def build_2d_wedge_rcip_block(
     else:
         r_cb = r_base
         for _ in range(n_lvl):
-            r_cb, _ = _rh.schur_rcip_step(r_cb, a_lap, b_lap, m_oo, p2, pw2)
+            r_cb = _rh.schur_rcip_step(r_cb, a_lap, b_lap, m_oo, p2, pw2)[0]
     return WedgeRCIPBlock(
         th, float(gamma), p_u, n_deep, r_cb, k2, a_lap, r_stack, n_stars,
     )
@@ -125,13 +123,13 @@ class ChebyshevWedgeRCIPTable:
     n_doubling_stars_per_node: int
 
     def _interp_weights(self, theta_rad, gamma=None):
-        th = np.atleast_1d(np.asarray(theta_rad, dtype=float))
+        th = np.atleast_1d(np.asarray(theta_rad, float))
         l_th = _pr.barycentric_lagrange_matrix(self.theta_nodes, th)
         if len(self.log_gamma_nodes) == 1:
-            return l_th, np.ones((len(th), 1), dtype=float)
+            return l_th, np.ones((len(th), 1))
         lg = (
             np.zeros_like(th) if gamma is None
-            else np.log(np.atleast_1d(np.asarray(gamma, dtype=float)))
+            else np.log(np.atleast_1d(np.asarray(gamma, float)))
         )
         return l_th, _pr.barycentric_lagrange_matrix(self.log_gamma_nodes, lg)
 
@@ -173,20 +171,19 @@ def build_chebyshev_wedge_rcip_table(
 ) -> ChebyshevWedgeRCIPTable:
     """Build a Chebyshev-in-``theta`` (or ``(theta, log(gamma))``) RCIP table."""
     t0 = time.perf_counter()
-    if m_theta < 2:
-        raise ValueError(f"m_theta must be >= 2, got {m_theta}")
     mg = (
         (7 if gamma_max > gamma_min * (1.0 + 1e-12) else 1)
         if m_gamma is None else int(m_gamma)
     )
-    if mg < 1:
-        raise ValueError(f"m_gamma must be >= 1, got {mg}")
+    if m_theta < 2 or mg < 1:
+        raise ValueError(f"Expected m_theta>=2, m_gamma>=1, got {m_theta}, {mg}")
 
     def _cheb(lo, hi, m):
         if m == 1:
-            return np.array([0.5 * (lo + hi)], dtype=float)
-        ang = np.pi * (2 * np.arange(m) + 1) / (2 * m)
-        return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos(ang)
+            return np.array([0.5 * (lo + hi)])
+        return 0.5 * (lo + hi) + 0.5 * (hi - lo) * np.cos(
+            np.pi * (2 * np.arange(m) + 1) / (2 * m),
+        )
 
     th_n = _cheb(theta_min, theta_max, m_theta)
     lg_n = _cheb(math.log(gamma_min), math.log(gamma_max), mg)

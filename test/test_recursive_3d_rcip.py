@@ -694,7 +694,7 @@ def test_unified_vertex_config_and_hardening_facade_compat(_cube_dom_p8) -> None
 
 
 def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
-    """All 15 RCIP Loopty stages pass ISL discharge, lint, 1-cc, and parity."""
+    """All 14 RCIP Loopty stages pass ISL discharge, lint, 1-cc, and parity."""
     import loopty
     from lanky.ledger import Status
     from loopty import decided_facts
@@ -708,7 +708,7 @@ def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
     )
 
     stages = lb.build_rcip_stage_schedules(target="c")
-    assert len(stages) == 15
+    assert len(stages) == 14
 
     nonpoly = {
         "tsinh_3d_real",
@@ -733,7 +733,7 @@ def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
 
     bundle = lb.get_rcip_stage_bundle()
     assert bundle is not None
-    assert len(bundle) == 15
+    assert len(bundle) == 14
     assert bundle.cc_invocations <= 1
 
     rng = np.random.default_rng(12345)

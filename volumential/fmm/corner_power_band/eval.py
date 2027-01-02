@@ -259,7 +259,9 @@ def _evaluate_panel_potential_and_grad(
                     if np.any(~ok):
                         mx, rem = 0.5 * (ax + bx), ixs[~ok]
                         stack.extend(((ax, mx, rem), (mx, bx, rem)))
-    return (pot, None) if gxo is None else (pot, np.column_stack([gxo, gyo]))
+    if gxo is None or gyo is None:
+        return pot, None
+    return pot, np.column_stack([gxo, gyo])
 
 def _eval_pg(dom, pl, kind, za, ci, co, pn, pv, dl=False):
     po, go = _evaluate_panel_potential_and_grad(

@@ -31,9 +31,8 @@ def compute_midpoint_matched_edge_cuts(
         raise ValueError("Incident face strip widths must be positive")
     if len(base_cuts) < 2 or base_cuts[0] != 0.0 or base_cuts[-1] != 1.0:
         raise ValueError("base_cuts must start at 0.0 and end at 1.0")
-    rat, nar = min(width_a, width_b) / max(width_a, width_b), tuple(
-        float(c) for c in base_cuts
-    )
+    rat = min(width_a, width_b) / max(width_a, width_b)
+    nar = tuple(float(c) for c in base_cuts)
     if rat >= 0.92:
         return nar, nar
     wide = [0.0, *(float(rat * c) for c in base_cuts[1:])]
@@ -51,8 +50,9 @@ def _convex_polyhedron_signed_distance(pts, planes):
     p = np.atleast_2d(np.asarray(pts, float))
     sd = np.stack([(p - fp[None, :]) @ fn for fp, fn in planes], axis=-1)
     msd = np.max(sd, axis=-1)
-    out = np.maximum(msd, np.linalg.norm(np.maximum(sd, 0.0), axis=-1))
-    return np.where(msd <= 0.0, msd, out)
+    return np.where(msd <= 0.0, msd, np.maximum(msd, np.linalg.norm(
+        np.maximum(sd, 0.0), axis=-1,
+    )))
 
 def _polyhedron_exact_distance_to_faces(pts, triangles):
     p = np.atleast_2d(np.asarray(pts, float))
@@ -109,8 +109,10 @@ def _orient_polyhedron_faces(v_arr, face_lists, centroid, name):
         nrms[pid] = nv
         pls.append((v_arr[cyc[0]].copy(), nv.copy()))
         for k in range(1, len(cyc) - 1):
-            c0, ck, ck1 = v_arr[cyc[0]], v_arr[cyc[k]], v_arr[cyc[k + 1]]
-            tris.append((c0.copy(), ck.copy(), ck1.copy()))
+            tris.append((
+                v_arr[cyc[0]].copy(), v_arr[cyc[k]].copy(),
+                v_arr[cyc[k + 1]].copy(),
+            ))
     return cycs, nrms, pls, tris
 
 def _edge_stats(ew, fn):
@@ -396,8 +398,9 @@ def _build_barycentric_polyhedron_domain(
 
         uvc = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
         for k in range(4):
-            gv, gu = quad_base[k], quad_base[(k + 1) % 4]
-            gvn = quad_base[(k - 1) % 4]
+            gv, gu, gvn = (
+                quad_base[k], quad_base[(k + 1) % 4], quad_base[(k - 1) % 4],
+            )
             c0, c1, c2 = (np.array(uvc[(k + d) % 4]) for d in (0, 1, -1))
             du, dv = al * (c1 - c0), al * (c2 - c0)
             q4 = (_bp(*c0), _bp(*(c0 + du)), _bp(*(c0 + dv)), _bp(*(c0 + du + dv)))
@@ -414,11 +417,13 @@ def _build_barycentric_polyhedron_domain(
                 _FB(e00, e10, e01, e11, nb, bpid),
                 _pw(verts[gv], verts[gu], 0.5 * (e10 + e11)), bpid,
             ))
-        sfq = _FB(
-            _bp(al, al), _bp(1 - al, al), _bp(al, 1 - al), _bp(1 - al, 1 - al),
-            nb, bpid,
-        )
-        sfaces.append((sfq, _bp(0.5, 0.5)))
+        sfaces.append((
+            _FB(
+                _bp(al, al), _bp(1 - al, al), _bp(al, 1 - al), _bp(1 - al, 1 - al),
+                nb, bpid,
+            ),
+            _bp(0.5, 0.5),
+        ))
     edih, erat = _edge_stats(
         {
             ek: [(w0, p0), (w1, p1)]
@@ -440,8 +445,9 @@ def _build_barycentric_polyhedron_domain(
     for vi in range(nv):
         fv = tuple(e[0] for e in vent[vi])
         si = all(f.flat_geom is not None for f in fv)
-        vkey = f"{key_prefix}_v{vi}_{tag}"
-        clusters.append(_VC("vertex", fv, verts[vi].copy(), vkey, si))
+        clusters.append(
+            _VC("vertex", fv, verts[vi].copy(), f"{key_prefix}_v{vi}_{tag}", si),
+        )
         ccuts.append(tuple(
             (ecmap[e[1]][e[0].plane_id], ecmap[e[2]][e[0].plane_id])
             for e in vent[vi]
@@ -449,9 +455,10 @@ def _build_barycentric_polyhedron_domain(
     esegs = []
     for ek, ((f0, _, p0), (f1, _, p1)) in sorted(eent.items()):
         esegs.append((verts[ek[0]].copy(), verts[ek[1]].copy()))
-        mid = 0.5 * (verts[ek[0]] + verts[ek[1]])
-        ekey = f"{key_prefix}_e{ek[0]}_{ek[1]}_{tag}"
-        clusters.append(_VC("edge", (f0, f1), mid, ekey, False))
+        clusters.append(_VC(
+            "edge", (f0, f1), 0.5 * (verts[ek[0]] + verts[ek[1]]),
+            f"{key_prefix}_e{ek[0]}_{ek[1]}_{tag}", False,
+        ))
         ccuts.append((ecmap[ek][p0], ecmap[ek][p1]))
     hp = float(al * np.mean([np.linalg.norm(a - b) for a, b in esegs]))
     meta = {
@@ -465,6 +472,25 @@ def _build_barycentric_polyhedron_domain(
         near_v, base_cuts, ext_src, esegs, fpls, tris, meta, ccuts=ccuts,
     )
 
+def _make_poly_domain(
+    stem, key_prefix, verts, tri_faces, quad_base, matched, base_cuts,
+    p_coarse, near_v, ext_src, extra=None, *, always_kite=False,
+):
+    nm = f"{stem}_{'matched' if matched else 'unmatched'}"
+    if matched or always_kite:
+        fl = list(tri_faces) + (
+            [] if quad_base is None else [tuple(reversed(quad_base))]
+        )
+        return build_orthogonal_kite_polyhedron_domain(
+            nm, verts, fl, p_coarse=p_coarse, near_vertex_distance=near_v,
+            base_cuts=base_cuts, exterior_source=ext_src, extra_metadata=extra,
+        )
+    return _build_barycentric_polyhedron_domain(
+        nm, key_prefix, verts, tri_faces, quad_base, matched=False,
+        base_cuts=base_cuts, p_coarse=p_coarse, near_v=near_v, ext_src=ext_src,
+        extra_metadata=extra,
+    )
+
 def make_skewed_tetrahedron_domain(
     matched: bool = True, base_cuts: tuple[float, ...] = (0.0, 0.15, 0.5, 1.0),
     p_coarse: int = 8, near_vertex_distance: float = 1e-5,
@@ -473,17 +499,11 @@ def make_skewed_tetrahedron_domain(
     v = np.array(
         [[0, 0, 0], [1.30, 0, 0], [0.24, 0.60, 0], [0.18, 0.14, 0.38]], float,
     )
-    tr = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
-    es = np.mean(v, axis=0) + np.array([-0.55, -0.45, -0.50])
-    nm = f"3d_skewed_tetrahedron_{'matched' if matched else 'unmatched'}"
-    if matched:
-        return build_orthogonal_kite_polyhedron_domain(
-            nm, v, tr, p_coarse=p_coarse, near_vertex_distance=near_vertex_distance,
-            base_cuts=base_cuts, exterior_source=es,
-        )
-    return _build_barycentric_polyhedron_domain(
-        nm, "skew_tet", v, tr, None, matched=False, base_cuts=base_cuts,
-        p_coarse=p_coarse, near_v=near_vertex_distance, ext_src=es,
+    return _make_poly_domain(
+        "3d_skewed_tetrahedron", "skew_tet", v,
+        [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)], None, matched, base_cuts,
+        p_coarse, near_vertex_distance,
+        np.mean(v, 0) + np.array([-0.55, -0.45, -0.50]),
     )
 
 def make_unseen_asymmetric_4face_pyramid_domain(
@@ -494,20 +514,11 @@ def make_unseen_asymmetric_4face_pyramid_domain(
     v = np.array([
         [0.25, 0.18, 0.52], [0, 0, 0], [1.1, 0, 0], [0.85, 0.75, 0], [0.15, 0.55, 0],
     ], float)
-    lat = [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 1)]
-    es = np.array([-0.45, -0.40, 0.85])
-    ex = {"is_blind_unseen_test": True, "apex_n_faces": 4}
-    nm = f"3d_unseen_4face_pyramid_{'matched' if matched else 'unmatched'}"
-    if matched:
-        return build_orthogonal_kite_polyhedron_domain(
-            nm, v, [*lat, (1, 4, 3, 2)], p_coarse=p_coarse,
-            near_vertex_distance=near_vertex_distance, base_cuts=base_cuts,
-            exterior_source=es, extra_metadata=ex,
-        )
-    return _build_barycentric_polyhedron_domain(
-        nm, "unseen_pyr", v, lat, (1, 2, 3, 4), matched=False, base_cuts=base_cuts,
-        p_coarse=p_coarse, near_v=near_vertex_distance, ext_src=es,
-        extra_metadata=ex,
+    return _make_poly_domain(
+        "3d_unseen_4face_pyramid", "unseen_pyr", v,
+        [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 1)], (1, 2, 3, 4), matched,
+        base_cuts, p_coarse, near_vertex_distance, np.array([-0.45, -0.40, 0.85]),
+        {"is_blind_unseen_test": True, "apex_n_faces": 4},
     )
 
 def make_unseen_oblique_triangular_prism_domain(
@@ -518,16 +529,16 @@ def make_unseen_oblique_triangular_prism_domain(
     bt = np.array([[0.0, 0.0, 0.0], [1.05, 0.0, 0.0], [0.22, 0.68, 0.0]])
     sd, pn, pr = np.array([0.34, 0.21, 0.56]), np.array([0.18, -0.14, 1.0]), 0.58
     tt = np.vstack([v + ((pr - float(pn @ v)) / float(pn @ sd)) * sd for v in bt])
-    faces = [(0, 2, 1), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)]
-    ex = {
-        "is_blind_unseen_test": True, "is_second_blind_unseen_test": True,
-        "topology": "oblique_sheared_triangular_prism",
-    }
-    return build_orthogonal_kite_polyhedron_domain(
-        f"3d_unseen_oblique_prism_{'matched' if matched else 'unmatched'}",
-        np.vstack([bt, tt]), faces, p_coarse=p_coarse,
-        near_vertex_distance=near_vertex_distance, base_cuts=base_cuts,
-        exterior_source=np.array([-0.42, -0.38, -0.35]), extra_metadata=ex,
+    return _make_poly_domain(
+        "3d_unseen_oblique_prism", "prism", np.vstack([bt, tt]),
+        [(0, 2, 1), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)], None,
+        matched, base_cuts, p_coarse, near_vertex_distance,
+        np.array([-0.42, -0.38, -0.35]),
+        {
+            "is_blind_unseen_test": True, "is_second_blind_unseen_test": True,
+            "topology": "oblique_sheared_triangular_prism",
+        },
+        always_kite=True,
     )
 
 def _wrap_box_domain(base, side: float, edge_cuts, metadata):
@@ -618,9 +629,7 @@ def wrap_fichera_hardened_domain(
     ], float)
     es = (
         tuple((np.zeros(3), 0.5 * e3[i]) for i in range(3))
-        + tuple(
-            (np.full(3, -0.5), np.full(3, -0.5) + e3[i]) for i in range(3)
-        )
+        + tuple((np.full(3, -0.5), np.full(3, -0.5) + e3[i]) for i in range(3))
     )
     pls = (
         tuple((np.zeros(3), e3[i]) for i in range(3))

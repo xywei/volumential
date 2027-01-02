@@ -62,10 +62,10 @@ class RecursiveRCIP2DResult:
     tilde_coarse: np.ndarray
 
 def _make_straight_arm(start, end, outward_normal) -> CornerArm2D:
-    v0 = np.asarray(start, dtype=float)
-    dv = np.asarray(end, dtype=float) - v0
+    v0 = np.asarray(start, float)
+    dv = np.asarray(end, float) - v0
     length = float(np.linalg.norm(dv))
-    nrm = np.asarray(outward_normal, dtype=float)
+    nrm = np.asarray(outward_normal, float)
     nrm = nrm / float(np.linalg.norm(nrm))
 
     def _eval(s):
@@ -78,33 +78,34 @@ def _make_straight_arm(start, end, outward_normal) -> CornerArm2D:
     return CornerArm2D(_eval)  # type: ignore[arg-type]
 
 def _make_arc_arm(center, radius: float, t0: float, t1: float, nsgn: float):
-    ctr, dth = np.asarray(center, dtype=float), t1 - t0
+    ctr, dth = np.asarray(center, float), t1 - t0
     sp_v, cv_v = radius * abs(dth), nsgn / radius
 
     def _eval(s):
         th = t0 + s * dth
         ct, st = np.cos(th), np.sin(th)
         return (
-            np.stack([ctr[0] + radius * ct, ctr[1] + radius * st], axis=-1),
-            np.stack([nsgn * ct, nsgn * st], axis=-1),
+            np.stack([ctr[0] + radius * ct, ctr[1] + radius * st], -1),
+            np.stack([nsgn * ct, nsgn * st], -1),
             np.full(len(s), sp_v), np.full(len(s), cv_v),
         )
 
     return CornerArm2D(_eval)  # type: ignore[arg-type]
 
 def _polygon_from_ccw_vertices(name: str, vertices, int_t, near_t, ext_s):
-    verts = [np.array(v, dtype=float) for v in vertices]
-    nv, corners = len(verts), []
-    for i in range(nv):
-        vp, vc, vn = verts[(i - 1) % nv], verts[i], verts[(i + 1) % nv]
-        tp, tn = vc - vp, vn - vc
-        corners.append(CornerCluster2D(
-            vc,
-            _make_straight_arm(vc, 0.5 * (vp + vc), np.array([tp[1], -tp[0]])),
-            _make_straight_arm(vc, 0.5 * (vc + vn), np.array([tn[1], -tn[0]])),
-        ))
+    vs, nv = [np.array(v, float) for v in vertices], len(vertices)
+    corners = tuple(
+        CornerCluster2D(
+            vc := vs[i],
+            _make_straight_arm(vc, 0.5 * (vs[(i - 1) % nv] + vc),
+                               np.array([(tp := vc - vs[(i - 1) % nv])[1], -tp[0]])),
+            _make_straight_arm(vc, 0.5 * (vc + vs[(i + 1) % nv]),
+                               np.array([(tn := vs[(i + 1) % nv] - vc)[1], -tn[0]])),
+        )
+        for i in range(nv)
+    )
     return PolygonCurve2D(
-        name, tuple(corners), np.array(int_t, float),
+        name, corners, np.array(int_t, float),
         np.array(near_t, float), np.array(ext_s, float),
     )
 
@@ -159,7 +160,7 @@ def _eval_corner_shell_2d(corner, s_a: float, s_b: float, order: int):
 def _eval_2d_self_shell_mat(corner, sa: float, sb: float, order: int, pde, param):
     pos, nrm, wts, curv = _eval_corner_shell_2d(corner, sa, sb, order)
     dm = _pr.dlp_kernel_2d(pos, pos, nrm, pde, param, curvature_diag=curv)
-    dm = dm * wts[None, :]
+    dm = dm * wts[None]
     if pde == "laplace" or float(np.max(np.abs(curv))) < 1e-13:
         return dm
     sn, n_sp = _pr.gl_panel(order, sa, sb)[0], max(24, order + 8)
@@ -190,7 +191,7 @@ class _Corner2DCompression:
     pb_tip_radius: float = 0.0
 
 def _corner_2d_opening_and_ratio(corner):
-    sp = np.array([0.0, 1e-7], dtype=float)
+    sp = np.array([0.0, 1e-7], float)
     pl, _, spl, _ = corner.arm_left.eval_fn(sp)
     pr, _, spr, _ = corner.arm_right.eval_fn(sp)
     tl, tr = pl[1] - pl[0], pr[1] - pr[0]
@@ -198,7 +199,7 @@ def _corner_2d_opening_and_ratio(corner):
         math.atan2(float(tl[1]), float(tl[0]))
         - math.atan2(float(tr[1]), float(tr[0]))
     ) % (2.0 * math.pi)
-    if om <= 0.0 or om >= 2.0 * math.pi:
+    if not (0.0 < om < 2.0 * math.pi):
         raise ValueError(f"Degenerate 2D corner opening angle {om}")
     return float(om), float(spl[0]) / max(float(spr[0]), 1e-300)
 
@@ -231,8 +232,8 @@ def _advance_2d_outer_shells(
         po, no, wo, _ = _eval_corner_shell_2d(corner, 2 * rad, 4 * rad, order)
         pcb = np.vstack([pc, pb])
         ncb, wcb = np.vstack([nc, nb]), np.concatenate([wc, wb])
-        k_co = -2.0 * (_pr.dlp_kernel_2d(pcb, po, no, pde, param) * wo[None, :])
-        k_oc = -2.0 * (_pr.dlp_kernel_2d(po, pcb, ncb, pde, param) * wcb[None, :])
+        k_co = -2.0 * (_pr.dlp_kernel_2d(pcb, po, no, pde, param) * wo[None])
+        k_oc = -2.0 * (_pr.dlp_kernel_2d(po, pcb, ncb, pde, param) * wcb[None])
         doo = _eval_2d_self_shell_mat(corner, 2 * rad, 4 * rad, order, pde, param)
         r_cb, x2 = _rh.schur_rcip_step(
             r_cb, k_co, k_oc, np.eye(n_sh, dtype=dtype) - 2.0 * doo, p2, pw2,
@@ -247,12 +248,12 @@ def _build_2d_base_operator(corner, rad: float, order: int, pde, param, dtype):
     pb, nb, wb, _ = _eval_corner_shell_2d(corner, rad, 2 * rad, order)
     dcc = _eval_2d_self_shell_mat(corner, 0.0, rad, order, pde, param)
     dbb = _eval_2d_self_shell_mat(corner, rad, 2 * rad, order, pde, param)
-    dcb = _pr.dlp_kernel_2d(pc, pb, nb, pde, param) * wb[None, :]
-    dbc = _pr.dlp_kernel_2d(pb, pc, nc, pde, param) * wc[None, :]
+    dcb = _pr.dlp_kernel_2d(pc, pb, nb, pde, param) * wb[None]
+    dbc = _pr.dlp_kernel_2d(pb, pc, nc, pde, param) * wc[None]
     mb = (np.eye(2 * n_sh) - 2.0 * np.block([[dcc, dcb], [dbc, dbb]])).astype(dtype)
     return (
-        mb, np.linalg.inv(mb),
-        np.vstack([pc, pb]), np.vstack([nc, nb]), np.concatenate([wc, wb]),
+        mb, np.linalg.inv(mb), np.vstack([pc, pb]),
+        np.vstack([nc, nb]), np.concatenate([wc, wb]),
     )
 
 def _compress_single_corner_2d_fast(
@@ -265,12 +266,12 @@ def _compress_single_corner_2d_fast(
         raise ValueError("n_sub must be >= 2 for buffered-shell RCIP")
     if basis not in ("dyadic_rcip", "power_band"):
         raise ValueError(
-            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}"
+            f"basis must be 'dyadic_rcip' or 'power_band', got {basis!r}",
         )
     dtype, n_sh = _pr._pde_dtype(pde), 2 * order
     p2, pw2 = _pr._build_2side_step_ops(order)
-    is_str = float(np.max(np.abs(_eval_corner_shell_2d(corner, 0, 0.5, order)[3])))
-    is_str = is_str < 1e-13
+    c_max = float(np.max(np.abs(_eval_corner_shell_2d(corner, 0, 0.5, order)[3])))
+    is_str = c_max < 1e-13
     nonlap = max(2, min(n_sub - 1, math.ceil(-math.log2(4e-7 / max(param, 1e-12)))))
     if basis == "power_band":
         om, rat = _corner_2d_opening_and_ratio(corner)
@@ -290,8 +291,9 @@ def _compress_single_corner_2d_fast(
             r_cb, np.eye(2 * n_sh, dtype=dtype), r_pb, osteps, [], None,
             0, m_out, pb_blk, tip_r,
         )
-    n_out = (0 if pde == "laplace" else nonlap) if (use_doubling and is_str) else (
-        n_sub - 1
+    n_out = (
+        (0 if pde == "laplace" else nonlap) if (use_doubling and is_str)
+        else n_sub - 1
     )
     n_deep, h0 = (n_sub - 1) - n_out, 2.0 ** (-n_sub)
     q_pows, a_lap = [], None
@@ -300,8 +302,8 @@ def _compress_single_corner_2d_fast(
             corner, 0.25, order, "laplace", 0.0, dtype,
         )
         po, no, wo, _ = _eval_corner_shell_2d(corner, 0.5, 1.0, order)
-        a_lap = (-2.0 * _pr.dlp_kernel_2d(pcb, po, no) * wo[None, :]).astype(dtype)
-        b_lap = (-2.0 * _pr.dlp_kernel_2d(po, pcb, ncb) * wcb[None, :]).astype(dtype)
+        a_lap = (-2.0 * _pr.dlp_kernel_2d(pcb, po, no) * wo[None]).astype(dtype)
+        b_lap = (-2.0 * _pr.dlp_kernel_2d(po, pcb, ncb) * wcb[None]).astype(dtype)
         doo = _eval_2d_self_shell_mat(corner, 0.5, 1.0, order, "laplace", 0.0)
         step = _rh.build_rcip_redheffer_step(
             a_lap, b_lap, (np.eye(n_sh) - 2.0 * doo).astype(dtype), p2, pw2,
@@ -328,29 +330,32 @@ def _eval_2d_shell_close(
         ps, ns, sps, _ = arm.eval_fn(sn)
         pend = arm.eval_fn(np.array([sa, sb]))[0]
         plen, midp = float(np.sum(ws * sps)), 0.5 * (pend[0] + pend[1])
-        pcand = arm.eval_fn(scand)[0]
-        for it, xt in enumerate(targets):
-            if float(np.linalg.norm(xt - midp)) - 0.5 * plen > 1.5 * plen:
-                kv = _pr.dlp_kernel_2d(xt[None, :], ps, ns, pde, param)[0]
-                u_out[it] += np.sum(kv * sps * ws * s_arm)
-                continue
-            s0 = float(
-                scand[int(np.argmin(np.linalg.norm(pcand - xt[None, :], axis=-1)))],
+        far = np.linalg.norm(targets - midp[None], axis=-1) - 0.5 * plen > 1.5 * plen
+        if np.any(far):
+            u_out[far] += _pr.dlp_kernel_2d(targets[far], ps, ns, pde, param) @ (
+                sps * ws * s_arm
             )
-            s_cl = _pr._newton_closest_1d(
-                lambda s, _a=arm: _a.eval_fn(np.array([s]))[0][0], s0, sa, sb, xt,
-            )
-            pcl, _, spcl, _ = arm.eval_fn(np.array([s_cl]))
-            d_ph = float(np.linalg.norm(xt - pcl[0]))
-            delta = max(d_ph / max(float(spcl[0]), 1e-12), 1e-14 * du)
-            sq, wq = _pr.sinh_quad_1d(
-                sa, sb, s_cl, delta, 48 if d_ph < 0.15 * plen else 32,
-            )
-            pq, nqv, spq, _ = arm.eval_fn(sq)
-            kv = _pr.dlp_kernel_2d(xt[None, :], pq, nqv, pde, param)[0]
-            u_out[it] += np.sum(
-                kv * spq * wq * (_pr.barycentric_lagrange_matrix(sn, sq) @ s_arm),
-            )
+        if np.any(~far):
+            pcand = arm.eval_fn(scand)[0]
+            for it in np.nonzero(~far)[0]:
+                xt = targets[int(it)]
+                d_c = np.linalg.norm(pcand - xt[None], axis=-1)
+                s0 = float(scand[int(np.argmin(d_c))])
+                s_cl = _pr._newton_closest_1d(
+                    lambda s, _a=arm: _a.eval_fn(np.array([s]))[0][0],
+                    s0, sa, sb, xt,
+                )
+                pcl, _, spcl, _ = arm.eval_fn(np.array([s_cl]))
+                d_ph = float(np.linalg.norm(xt - pcl[0]))
+                sq, wq = _pr.sinh_quad_1d(
+                    sa, sb, s_cl,
+                    max(d_ph / max(float(spcl[0]), 1e-12), 1e-14 * du),
+                    48 if d_ph < 0.15 * plen else 32,
+                )
+                pq, nqv, spq, _ = arm.eval_fn(sq)
+                kv = _pr.dlp_kernel_2d(xt[None], pq, nqv, pde, param)[0]
+                bw = _pr.barycentric_lagrange_matrix(sn, sq) @ s_arm
+                u_out[int(it)] += np.sum(kv * spq * wq * bw)
     return u_out
 
 def evaluate_2d_close_potential(
@@ -359,7 +364,7 @@ def evaluate_2d_close_potential(
     order: int, targets: np.ndarray, pde: str = "laplace", param: float = 0.0,
 ) -> np.ndarray:
     """Evaluate a 2D double-layer potential at arbitrary close-to-corner targets."""
-    pts = np.atleast_2d(np.asarray(targets, dtype=float))
+    pts = np.atleast_2d(np.asarray(targets, float))
     u_out = np.zeros(len(pts), dtype=_pr._pde_dtype(pde))
     for cor, shells in zip(curve.corners, shell_densities, strict=True):
         for sa, sb, sig in shells:
@@ -399,7 +404,7 @@ def solve_2d_corner_recursive_rcip(
                 sj = slice(j * ncp, (j + 1) * ncp)
                 k_circ[si, sj] = -2.0 * (
                     _pr.dlp_kernel_2d(cpos[i], cpos[j], cnrm[j], pde, param)
-                    * cwts[j][None, :]
+                    * cwts[j][None]
                 )
     a_comp = np.eye(n_coarse, dtype=dtype)
     for j in range(n_cor):
@@ -416,7 +421,7 @@ def solve_2d_corner_recursive_rcip(
     solve_t = time.perf_counter() - t1
     xn = (
         curve.near_corner_target if near_corner_target is None
-        else np.asarray(near_corner_target, dtype=float)
+        else np.asarray(near_corner_target, float)
     )
     tgts = np.vstack([curve.interior_target, xn])
     ndist = float(min(np.linalg.norm(xn - c.vertex) for c in curve.corners))
@@ -447,16 +452,13 @@ def solve_2d_corner_recursive_rcip(
             r_bot = _rh.redheffer_apply_level(
                 comp.n_deep - nu, comp.r_base, comp.q_pows,
             )
-            r_chain = [r_bot]
-            q1 = comp.q_pows[0]
+            r_chain, q1 = [r_bot], comp.q_pows[0]
             for _ in range(nu):
                 r_chain.append(_rh.redheffer_apply(q1, r_chain[-1]))
             for st in range(nu):
-                rm = r_chain[nu - st]
-                so = (rm @ tc)[n_sh:]
+                so = (r_chain[nu - st] @ tc)[n_sh:]
                 shs.append((2.0 * rad, 4.0 * rad, so))
-                tc = p2 @ tc[:n_sh] - comp.a_lap @ so
-                rad *= 0.5
+                tc, rad = p2 @ tc[:n_sh] - comp.a_lap @ so, 0.5 * rad
             sr = r_bot @ tc
             shs.extend([(2 * rad, 4 * rad, sr[n_sh:]), (0.0, 2 * rad, sr[:n_sh])])
         else:
@@ -480,14 +482,9 @@ def benchmark_redheffer_doubling_2d(
     """Compare Redheffer doubling against explicit level-by-level 2D RCIP."""
     cor = (make_2d_lshape() if curve is None else curve).corners[0]
     t0 = time.perf_counter()
-    c_exp = _compress_single_corner_2d_fast(
-        cor, order, n_sub, "laplace", 0.0, use_doubling=False,
-    )
-    t_exp = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    c_dbl = _compress_single_corner_2d_fast(
-        cor, order, n_sub, "laplace", 0.0, use_doubling=True,
-    )
+    c_exp = _compress_single_corner_2d_fast(cor, order, n_sub, "laplace", 0.0, False)
+    t_exp, t1 = time.perf_counter() - t0, time.perf_counter()
+    c_dbl = _compress_single_corner_2d_fast(cor, order, n_sub, "laplace", 0.0, True)
     t_dbl = time.perf_counter() - t1
     _, n_sq, fp_n = _rh.redheffer_fixed_point(
         c_dbl.q_pows[0], r_base=c_dbl.r_base, tol=1e-14,

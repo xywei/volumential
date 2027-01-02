@@ -68,8 +68,7 @@ class RidgeChebyshevRCIPOperator:
         rtol: float = 1e-13, extra_targets: np.ndarray | None = None,
     ) -> list[_eg.RecursiveRCIP3DEdgeResult]:
         """Solve the Dirichlet BVP for multiple point sources sharing close eval."""
-        n_rhs = len(x_sources)
-        if n_rhs == 0:
+        if not (n_rhs := len(x_sources)):
             return []
         dtype, n_phi, p_u = _pr._pde_dtype(self.pde), self.n_phi, self.p_u
         n_sh, n_coarse = 2 * n_phi * p_u, len(self.all_panels) * 2 * n_phi * p_u
@@ -86,11 +85,10 @@ class RidgeChebyshevRCIPOperator:
 
         linop: Any = LinearOperator
         op_m = linop((n_coarse, n_coarse), matvec=_mv, dtype=dtype)
-        sols = np.empty((n_rhs, n_coarse), dtype=dtype)
-        iters, stimes = [], []
+        sols, iters, stimes = np.empty((n_rhs, n_coarse), dtype), [], []
         for ir, xs in enumerate(x_sources):
             rhs = -2.0 * _pr.free_space_green_3d(
-                all_c, np.asarray(xs, dtype=float), self.pde, self.param,
+                all_c, np.asarray(xs, float), self.pde, self.param,
             )
             t1 = time.perf_counter()
             sols[ir], nit = _pr._run_gmres_rhs(
@@ -117,7 +115,7 @@ class RidgeChebyshevRCIPOperator:
                 )
 
             for si in range(n_lvl):
-                rm = self.r_stack_phi[:, n_lvl - si, 2 * p_u :, :]
+                rm = self.r_stack_phi[:, n_lvl - si, 2 * p_u :]
                 so = np.einsum("ikl,ril->rik", rm, tst)
                 fsh.append((2 * rad, 4 * rad, _to_shell(so)))
                 tst = (
@@ -125,7 +123,7 @@ class RidgeChebyshevRCIPOperator:
                     - np.einsum("ikl,ril->rik", self.a_lap_phi, so)
                 )
                 rad *= 0.5
-            sb_st = np.einsum("ikl,ril->rik", self.r_stack_phi[:, 0, :, :], tst)
+            sb_st = np.einsum("ikl,ril->rik", self.r_stack_phi[:, 0], tst)
             for off, uab, ubb in ((2 * p_u, 2 * rad, 4 * rad), (0, 0.0, 2 * rad)):
                 fsh.append((uab, ubb, _to_shell(sb_st[:, :, off : off + 2 * p_u])))
         else:
@@ -143,21 +141,21 @@ class RidgeChebyshevRCIPOperator:
         u_v = _eval_ridge_shells_close_batch(
             self.surf, fsh, n_phi, p_u, tarr, self.pde, self.param,
         )
-        out: list[_eg.RecursiveRCIP3DEdgeResult] = []
-        for ir, xs in enumerate(x_sources):
-            cost = _eg.compute_ridge_equivalent_fine_matvecs(
-                mode="chebyshev_hybrid", n_phi=n_phi, p_u=p_u, n_sub=self.n_sub,
-                gmres_iters=iters[ir], pde=self.pde, n_cap=len(self.caps_u),
-                l_top=self.l_top, m_theta=self.m_theta, m_gamma=self.m_gamma,
-                use_doubling=True, include_unwind_setup=False,
-            )
-            out.append(_rd._pack_ridge_result(
+        return [
+            _rd._pack_ridge_result(
                 self.surf, self.pde, self.param, u_v[ir], tarr,
-                np.asarray(xs, dtype=float), cost, iters[ir], self.setup_time_s,
-                stimes[ir], near_edge_distance, self.l_top,
-                (self.m_theta, self.m_gamma),
-            ))
-        return out
+                np.asarray(xs, float),
+                _eg.compute_ridge_equivalent_fine_matvecs(
+                    mode="chebyshev_hybrid", n_phi=n_phi, p_u=p_u, n_sub=self.n_sub,
+                    gmres_iters=iters[ir], pde=self.pde, n_cap=len(self.caps_u),
+                    l_top=self.l_top, m_theta=self.m_theta, m_gamma=self.m_gamma,
+                    use_doubling=True, include_unwind_setup=False,
+                ),
+                iters[ir], self.setup_time_s, stimes[ir], near_edge_distance,
+                self.l_top, (self.m_theta, self.m_gamma),
+            )
+            for ir, xs in enumerate(x_sources)
+        ]
 
     def solve_for_source(
         self, x_src: np.ndarray, *, near_edge_distance: float = 1e-5,
@@ -202,9 +200,9 @@ def build_3d_ridge_chebyshev_rcip_operator(
         tbl.interpolate_unwind(th_r, gam)
         if (include_unwind and tbl.r_stack_grid is not None) else (None, None)
     )
-    out_p = [(h_sp * 2.0**k, h_sp * 2.0 ** (k + 1)) for k in range(l_top)] + list(
-        caps_u,
-    )
+    out_p = [
+        (h_sp * 2.0**k, h_sp * 2.0 ** (k + 1)) for k in range(l_top)
+    ] + list(caps_u)
     all_p = ((0.0, 0.5 * h_sp), (0.5 * h_sp, h_sp), *out_p)
     n_sh = 2 * n_phi * p_u
     k_circ = np.zeros((len(all_p) * n_sh, len(all_p) * n_sh), dtype=dtype)
@@ -215,8 +213,8 @@ def build_3d_ridge_chebyshev_rcip_operator(
                     surf, at, bt, as_, bs_, p_u, n_phi, phi_n, pde, param,
                     same=(i == j), adj=(abs(i - j) == 1),
                 )
-                sl_i = slice(i * n_sh, (i + 1) * n_sh)
-                k_circ[sl_i, j * n_sh : (j + 1) * n_sh] = -2.0 * blk
+                si = slice(i * n_sh, (i + 1) * n_sh)
+                k_circ[si, j * n_sh : (j + 1) * n_sh] = -2.0 * blk
     if residual_correction:
         ar = np.arange(p_u)
         for ip in range(n_phi):
@@ -234,7 +232,7 @@ def build_3d_ridge_chebyshev_rcip_operator(
 def _ext_src(exterior_source):
     return (
         np.array([1.25, -0.75, 0.95]) if exterior_source is None
-        else np.asarray(exterior_source, dtype=float)
+        else np.asarray(exterior_source, float)
     )
 
 def solve_3d_ridge_chebyshev_rcip(
@@ -244,9 +242,8 @@ def solve_3d_ridge_chebyshev_rcip(
     near_edge_distance: float = 1e-5, exterior_source: np.ndarray | None = None,
     rtol: float = 1e-13, extra_targets: np.ndarray | None = None,
     cheb_table: ChebyshevWedgeRCIPTable | None = None,
-    basis: str = "dyadic_rcip",
-    power_band: tuple[float, float] = (0.5, 50.0), power_tol: float = 1e-12,
-    power_outer_shells: int = 2,
+    basis: str = "dyadic_rcip", power_band: tuple[float, float] = (0.5, 50.0),
+    power_tol: float = 1e-12, power_outer_shells: int = 2,
 ) -> RecursiveRCIP3DEdgeResult:
     """Solve the variable-dihedral curved ridge via hybrid Chebyshev RCIP."""
     op = build_3d_ridge_chebyshev_rcip_operator(
@@ -275,7 +272,7 @@ def solve_3d_curved_edge_recursive_rcip(
 ) -> RecursiveRCIP3DEdgeResult:
     """Solve a 3D curved-edge Dirichlet BIE via Schur or power-band RCIP."""
     xs, u_edge, caps_u = _ext_src(exterior_source), 0.5, ((0.5, 0.75), (0.75, 1.0))
-    if isinstance(geometry, _eg.SphericalLens3D):
+    if isinstance(geometry, SphericalLens3D):
         return _l3._solve_3d_lens_recursive_rcip(
             geometry, pde=pde, param=param, n_phi=n_phi, p_u=p_u, n_sub=n_sub,
             u_edge=u_edge, caps_u=caps_u, near_edge_distance=near_edge_distance,
