@@ -102,15 +102,17 @@ def _build_brick_list2_cone_csrs(
         return _build_cone_csrs_from_pairs(
             n_t, np.empty(0, i32), np.empty(0, i32), tgt_coords, src_coords, dim=dim
         )
-    from volumential._runtime.traversal import _list2_offset_table
+    from volumential._runtime.traversal import (
+        _concat_pairs,
+        _coords_to_octant,
+        _list2_offset_table,
+    )
 
     lo = src_coords.min(axis=0)
     span = (src_coords.max(axis=0) - lo + 1).astype(np.int64)
     sgrid = np.full(tuple(int(x) for x in span), -1, i32)
     sgrid[tuple((src_coords - lo[None]).T)] = np.arange(n_s, dtype=i32)
-    off_tbl, t_par = _list2_offset_table(dim), np.zeros(n_t, i32)
-    for ax in range(dim):
-        t_par |= (tgt_coords[:, ax] & 1).astype(i32) << ax
+    off_tbl, t_par = _list2_offset_table(dim), _coords_to_octant(tgt_coords, dim)
     ts_l, ss_l, rel_t = [], [], tgt_coords - lo[None]
     for pidx in range(1 << dim):
         if not (t_ix := np.flatnonzero(t_par == pidx).astype(i32)).size:
@@ -120,8 +122,7 @@ def _build_brick_list2_cone_csrs(
         if ti.size and bool(np.any(f := (sh := sgrid[tuple(cand[ti, sl].T)]) >= 0)):
             ts_l.append(t_ix[ti[f]])
             ss_l.append(sh[f])
-    tl = np.concatenate(ts_l) if ts_l else np.empty(0, i32)
-    sl_ = np.concatenate(ss_l) if ss_l else np.empty(0, i32)
+    tl, sl_ = _concat_pairs(ts_l, ss_l)
     return _build_cone_csrs_from_pairs(
         n_t, tl, sl_, tgt_coords, src_coords, dim=dim
     )

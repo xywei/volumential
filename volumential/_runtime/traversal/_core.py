@@ -51,6 +51,66 @@ def _empty_pair_arrays() -> tuple[np.ndarray, np.ndarray]:
     return e, e
 
 
+def _concat_i32(parts: Sequence[np.ndarray]) -> np.ndarray:
+    if not parts:
+        return np.empty(0, dtype=np.int32)
+    return _i32(parts[0] if len(parts) == 1 else np.concatenate(parts))
+
+
+def _concat_pairs(
+    t_parts: Sequence[np.ndarray], s_parts: Sequence[np.ndarray]
+) -> tuple[np.ndarray, np.ndarray]:
+    if not t_parts:
+        return _empty_pair_arrays()
+    return _concat_i32(t_parts), _concat_i32(s_parts)
+
+
+def _unique_ext_halo(arr: np.ndarray, omask: np.ndarray) -> np.ndarray:
+    if arr.size == 0 or (ext := arr[~omask[arr]]).size == 0:
+        return np.empty(0, dtype=np.int32)
+    return np.unique(ext).astype(np.int32, copy=False)
+
+
+def _cached_device_bufs(
+    cache: weakref.WeakKeyDictionary[Any, dict[str, Any]],
+    queue: Any,
+    host_arrays_fn: Any,
+) -> dict[str, Any]:
+    ctx = queue.context
+    with contextlib.suppress(TypeError):
+        if (cached := cache.get(ctx)) is not None:
+            return cached
+    bufs = {k: to_device(queue, v) for k, v in host_arrays_fn().items()}
+    with contextlib.suppress(TypeError):
+        cache[ctx] = bufs
+    return bufs
+
+
+def _compute_level_starts(levels: np.ndarray) -> tuple[np.ndarray, int]:
+    n_levels = (int(np.max(levels)) if levels.size else 0) + 1
+    starts = np.zeros(n_levels + 1, dtype=np.int32)
+    np.cumsum(np.bincount(levels, minlength=n_levels), out=starts[1:])
+    return starts, n_levels
+
+
+def _coords_to_octant(
+    coords: np.ndarray, dim: int, levels: np.ndarray | None = None
+) -> np.ndarray:
+    coct = sum(((coords[:, a] & 1).astype(np.int32)) << a for a in range(dim))
+    if levels is not None:
+        coct[levels == 0] = 0
+    return coct
+
+
+def _build_children_from_parents(
+    parents: np.ndarray, octants: np.ndarray, levels: np.ndarray, dim: int
+) -> np.ndarray:
+    children = np.zeros((1 << dim, int(levels.shape[0])), dtype=np.int32)
+    if (nr := np.flatnonzero(levels > 0)).size > 0:
+        children[octants[nr], parents[nr]] = nr.astype(np.int32, copy=False)
+    return children
+
+
 def _pack_children(children: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     n_ch, n_boxes = int(children.shape[0]), int(children.shape[1])
     packed, counts = np.zeros((n_boxes, n_ch), np.int32), np.zeros(n_boxes, np.int32)
@@ -66,6 +126,15 @@ def _check_dim(dim: int) -> int:
     if (d := int(dim)) not in (2, 3):
         raise ValueError(f"unsupported dim={dim!r}; expected 2 or 3")
     return d
+
+
+@lru_cache(maxsize=2)
+def _col_offsets(
+    dim: int,
+) -> tuple[int, int, tuple[tuple[int, ...], ...], dict[tuple[int, ...], int]]:
+    d = _check_dim(dim)
+    offs = tuple(itertools.product((-1, 0, 1), repeat=d))
+    return d, 1 << d, offs, {o: i for i, o in enumerate(offs)}
 
 
 @lru_cache(maxsize=2)
@@ -185,8 +254,7 @@ def _div_mod_luts(dim: int) -> tuple[np.ndarray, np.ndarray]:
 @lru_cache(maxsize=2)
 def list1_case_specs_for_dim(dim: int) -> tuple[tuple[int, tuple[int, ...]], ...]:
     """Return ordered ``(dlev, offset)`` case specifications for 2:1 List 1."""
-    d = _check_dim(dim)
-    col = tuple(itertools.product((-1, 0, 1), repeat=d))
+    d, _, col, _ = _col_offsets(dim)
     return (
         tuple((0, o) for o in col)
         + tuple((-1, o) for o in col if any(o))
@@ -199,9 +267,8 @@ def list1_case_specs_for_dim(dim: int) -> tuple[tuple[int, tuple[int, ...]], ...
 
 @lru_cache(maxsize=2)
 def _list2_offset_table(dim: int) -> np.ndarray:
-    d = _check_dim(dim)
-    tbl = np.zeros((1 << d, (6**d) - (3**d), d), dtype=np.int32)
-    dp_all = tuple(itertools.product((-1, 0, 1), repeat=d))
+    d, n_ch, dp_all, _ = _col_offsets(dim)
+    tbl = np.zeros((n_ch, (6**d) - (3**d), d), dtype=np.int32)
     q_all = tuple(itertools.product((0, 1), repeat=d))
     for p in q_all:
         tbl[sum(p[a] << a for a in range(d))] = [
@@ -226,11 +293,8 @@ def _list3_fine_offsets(dim: int) -> np.ndarray:
 
 @lru_cache(maxsize=2)
 def _list4_parent_offsets(dim: int) -> np.ndarray:
-    d = _check_dim(dim)
-    return np.asarray(
-        [o for o in itertools.product((-1, 0, 1), repeat=d) if any(o)],
-        dtype=np.int64,
-    )
+    _, _, col, _ = _col_offsets(dim)
+    return np.asarray([o for o in col if any(o)], dtype=np.int64)
 
 
 def _hash_key_np(keys: np.ndarray, capacity: int) -> np.ndarray:
@@ -360,24 +424,22 @@ class NativeTreeGeometry:
         """Ensure child/parent box arrays exist and return packed children."""
         if self._packed_children is not None and self._child_counts is not None:
             return self._packed_children, self._child_counts
-        n_boxes, n_ch = self.n_boxes, 1 << self.dim
+        n_boxes = self.n_boxes
         if self.child_box_ids is None or self.parent_box_ids is None:
             keys = _encode_morton_np(self._box_coords, self.box_levels, self.dim)
             order = np.argsort(keys)
             skeys = keys[order]
             parents = np.zeros(n_boxes, dtype=np.int32)
-            children = np.zeros((n_ch, n_boxes), dtype=np.int32)
             if (nr := np.flatnonzero(self.box_levels > 0)).size > 0:
-                nrc = self._box_coords[nr]
                 pkeys = _encode_morton_np(
-                    nrc >> 1, self.box_levels[nr] - 1, self.dim
+                    self._box_coords[nr] >> 1, self.box_levels[nr] - 1, self.dim
                 )
-                pids = order[np.searchsorted(skeys, pkeys)].astype(np.int32)
-                parents[nr] = pids
-                slots = sum(((nrc[:, a] & 1) << a) for a in range(self.dim))
-                children[slots, pids] = nr.astype(np.int32, copy=False)
+                parents[nr] = order[np.searchsorted(skeys, pkeys)].astype(np.int32)
             if self.child_box_ids is None:
-                self.child_box_ids = children
+                coct = _coords_to_octant(self._box_coords, self.dim, self.box_levels)
+                self.child_box_ids = _build_children_from_parents(
+                    parents, coct, self.box_levels, self.dim
+                )
             if self.parent_box_ids is None:
                 self.parent_box_ids = parents
         assert self.child_box_ids is not None
@@ -512,7 +574,7 @@ def build_adaptive_tree_geometry(
             if float(np.min(np.linalg.norm(pts - ctr[None, :], axis=1))) <= thresh:
                 _sub(lev, coord)
     if balanced:
-        col_offs, changed = tuple(itertools.product((-1, 0, 1), repeat=d)), True
+        col_offs, changed = _col_offsets(d)[2], True
         while changed:
             changed = False
             for lev in range(max_level, 1, -1):
@@ -567,27 +629,20 @@ class MortonHashTable:
     def _device_buffers(
         self, geom: NativeTreeGeometry, queue: Any
     ) -> dict[str, Any]:
-        ctx = queue.context
-        with contextlib.suppress(TypeError):
-            if (cached := self._dev_cache.get(ctx)) is not None:
-                return cached
-        l2_sh = np.ascontiguousarray(
-            np.transpose(_list2_offset_table(self.dim) + 4, (0, 2, 1)), np.int32
-        )
-        bufs = {
-            k: to_device(queue, v)
-            for k, v in (
-                ("ht_keys", self.ht_keys), ("ht_vals", self.ht_vals),
-                ("lut", _morton_dilation_lut(self.dim)), ("pow2", _pow2_table()),
-                ("pow2_diff", _pow2_diff_table()),
-                ("box_coords", np.ascontiguousarray(geom.box_coords, np.int32)),
-                ("box_levels", geom.box_levels), ("leaf_ids", geom.leaf_box_ids),
-                ("list2_offsets_shifted", l2_sh),
+        def _host() -> dict[str, np.ndarray]:
+            l2_sh = np.ascontiguousarray(
+                np.transpose(_list2_offset_table(self.dim) + 4, (0, 2, 1)), np.int32
             )
-        }
-        with contextlib.suppress(TypeError):
-            self._dev_cache[ctx] = bufs
-        return bufs
+            return {
+                "ht_keys": self.ht_keys, "ht_vals": self.ht_vals,
+                "lut": _morton_dilation_lut(self.dim), "pow2": _pow2_table(),
+                "pow2_diff": _pow2_diff_table(),
+                "box_coords": np.ascontiguousarray(geom.box_coords, np.int32),
+                "box_levels": geom.box_levels, "leaf_ids": geom.leaf_box_ids,
+                "list2_offsets_shifted": l2_sh,
+            }
+
+        return _cached_device_bufs(self._dev_cache, queue, _host)
 
     def _lookup_keys_dev(
         self, query_keys_dev: Any, n_items_val: int, queue: Any, *,
@@ -1012,14 +1067,8 @@ def _run_dual_tree_traversal(
                         cs_rep = np.repeat(csd, cnt)
                         tp.append(packed_ch[np.repeat(td, cnt), div_lut[cs_rep, k7]])
                         sp.append(packed_ch[np.repeat(sd, cnt), mod_lut[cs_rep, k7]])
-            ft = _i32(tp[0] if len(tp) == 1 else np.concatenate(tp))
-            fs = _i32(sp[0] if len(sp) == 1 else np.concatenate(sp))
-    return tuple(
-        _empty_pair_arrays() if not list_t[k] else (
-            _i32(np.concatenate(list_t[k])), _i32(np.concatenate(list_s[k]))
-        )
-        for k in range(4)
-    )
+            ft, fs = _concat_i32(tp), _concat_i32(sp)
+    return tuple(_concat_pairs(list_t[k], list_s[k]) for k in range(4))
 
 
 def _normalize_chunks(chunks: Iterable[Any], n_boxes: int) -> list[tuple[int, int]]:
@@ -1193,10 +1242,8 @@ def _extract_subtree_halos_for_plan(
                             raw_s[sn] = dtt[i_d][1][omask[dtt[i_d][0]]]
             halos = tuple(
                 e32 if s not in active_scopes else (
-                    pre_halos[s][ci] if s in pre_halos else (
-                        np.unique(ext).astype(np.int32, copy=False)
-                        if (ext := raw_s[s][~omask[raw_s[s]]]).size else e32
-                    )
+                    pre_halos[s][ci] if s in pre_halos
+                    else _unique_ext_halo(raw_s[s], omask)
                 )
                 for s in _ALL_HALO_SCOPE_NAMES
             )

@@ -23,8 +23,15 @@ from volumential._runtime.traversal._core import (
     SubtreeHaloSpec,
     TraversalMemoryReport,
     TraversalMode,
+    _build_children_from_parents as _build_children_from_parents,
+    _cached_device_bufs as _cached_device_bufs,
     _check_balance_and_max_jump,
     _check_dim as _check_dim,
+    _col_offsets as _col_offsets,
+    _compute_level_starts as _compute_level_starts,
+    _concat_i32 as _concat_i32,
+    _concat_pairs as _concat_pairs,
+    _coords_to_octant as _coords_to_octant,
     _csr_to_pairs,
     _empty_case_pairs,
     _empty_pair_arrays,
@@ -40,6 +47,7 @@ from volumential._runtime.traversal._core import (
     _pairs_to_csr as _pairs_to_csr,
     _run_dual_tree_traversal,
     _segmented_offsets as _segmented_offsets,
+    _unique_ext_halo as _unique_ext_halo,
     _validate_halo_options,
     build_adaptive_tree_geometry,
     build_morton_hash_table,
@@ -320,12 +328,7 @@ class TraversalPlan:
             if np.any(hits := found >= 0):
                 t_parts.append(qb_l[qi_i[hits]])
                 s_parts.append(found[hits])
-        if not t_parts:
-            return _empty_pair_arrays()
-        return (
-            _i32(t_parts[0] if len(t_parts) == 1 else np.concatenate(t_parts)),
-            _i32(s_parts[0] if len(s_parts) == 1 else np.concatenate(s_parts)),
-        )
+        return _concat_pairs(t_parts, s_parts)
 
     def _query_list34_morton(
         self, box_ids: np.ndarray, *, is_list3: bool
@@ -382,10 +385,8 @@ class TraversalPlan:
             )
         if list_num == 1:
             parts = list(self.iter_list1_cases(skip_empty=True, queue=queue))
-            return (
-                (np.concatenate([p.target_boxes for p in parts]),
-                 np.concatenate([p.source_boxes for p in parts]))
-                if parts else _empty_pair_arrays()
+            return _concat_pairs(
+                [p.target_boxes for p in parts], [p.source_boxes for p in parts]
             )
         all_b = np.arange(self.geometry.n_boxes, dtype=np.int32)
         if list_num == 2:
@@ -460,9 +461,10 @@ def _build_explicit_csr_from_plan(
         )
         n_c = len(list1_case_specs_for_dim(geom.dim))
         case_pairs = tuple(h.compact_list1_case(c, queue=bq) for c in range(n_c))
-        ne, e = [c for c in case_pairs if c.n_pairs > 0], np.empty(0, np.int32)
-        l1_t = np.concatenate([c.target_boxes for c in ne]) if ne else e
-        l1_s = np.concatenate([c.source_boxes for c in ne]) if ne else e
+        ne = [c for c in case_pairs if c.n_pairs > 0]
+        l1_t, l1_s = _concat_pairs(
+            [c.target_boxes for c in ne], [c.source_boxes for c in ne]
+        )
         l2_t, l2_s = h.query_list2_pairs(queue=bq)
         l3_t, l3_s = h.query_list3_pairs(queue=bq)
         l4_t, l4_s = h.query_list4_pairs(queue=bq)

@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 
-from volumential._runtime.device import to_device
 from volumential._runtime.device_traversal._kernels import (
     blelloch_add_offsets_i32_kernel,
     blelloch_scan_blocks_i32_kernel,
@@ -74,10 +73,15 @@ from volumential._runtime.schedule import nat_size_handle as nat_size_handle
 from volumential._runtime.traversal import (
     CaseInteractionPairs,
     NativeTreeGeometry,
+    _build_children_from_parents,
+    _cached_device_bufs,
+    _concat_pairs,
+    _coords_to_octant,
     _empty_pair_arrays,
     _i32,
     _pack_children,
     _segmented_offsets,
+    _unique_ext_halo,
     list1_case_specs_for_dim,
 )
 
@@ -94,12 +98,10 @@ def _extract_tree_arrays(tree: DeviceTree | NativeTreeGeometry) -> tuple[Any, ..
         )
     tree.ensure_hierarchy()
     assert tree.parent_box_ids is not None and tree.leaf_box_ids is not None
-    coords = tree.box_coords
-    coct = sum(((coords[:, a] & 1).astype(np.int32)) << a for a in range(tree.dim))
-    coct[tree.box_levels == 0] = 0
-    children = np.zeros((1 << tree.dim, tree.n_boxes), dtype=np.int32)
-    if (nr := np.flatnonzero(tree.box_levels > 0)).size > 0:
-        children[coct[nr], tree.parent_box_ids[nr]] = nr.astype(np.int32)
+    coct = _coords_to_octant(tree.box_coords, tree.dim, tree.box_levels)
+    children = _build_children_from_parents(
+        tree.parent_box_ids, coct, tree.box_levels, tree.dim
+    )
     return (
         tree.dim, tree.n_boxes, tree.n_levels, tree.box_levels,
         tree.level_start_box_nrs, tree.parent_box_ids, children,
@@ -162,14 +164,7 @@ class ColleagueTable:
         }
 
     def _device_bufs(self, queue: Any) -> dict[str, Any]:
-        ctx = queue.context
-        with contextlib.suppress(TypeError):
-            if (cached := self._dev_cache.get(ctx)) is not None:
-                return cached
-        bufs = {k: to_device(queue, v) for k, v in self._host_arrays().items()}
-        with contextlib.suppress(TypeError):
-            self._dev_cache[ctx] = bufs
-        return bufs
+        return _cached_device_bufs(self._dev_cache, queue, self._host_arrays)
 
     def _resolve_query_backend(
         self, backend: DeviceBackend | None, queue: Any
@@ -281,10 +276,8 @@ class ColleagueTable:
         parts = list(self.iter_list1_cases(
             skip_empty=True, leaf_ids=l_ids, backend=backend, queue=queue
         ))
-        return (
-            (np.concatenate([p.target_boxes for p in parts]),
-             np.concatenate([p.source_boxes for p in parts]))
-            if parts else _empty_pair_arrays()
+        return _concat_pairs(
+            [p.target_boxes for p in parts], [p.source_boxes for p in parts]
         )
 
     def query_list2_table(
@@ -983,10 +976,6 @@ def extract_brick_local_traversal(
     col_tbl = getattr(plan, "colleague_table", None)
     coop_ev = getattr(plan, "cooperative_evaluator", None)
 
-    def _ext(arr: np.ndarray) -> np.ndarray:
-        ext = arr[~omask[arr]] if arr.size else e
-        return np.unique(ext).astype(np.int32, copy=False) if ext.size else e
-
     if col_tbl is not None:
         _, s1 = col_tbl.query_list1_pairs(leaf_ids=owned_leaves)
         _, s2 = col_tbl.query_list2_pairs(query_boxes=owned)
@@ -996,7 +985,8 @@ def extract_brick_local_traversal(
         s1 = l1_s[omask[l1_t]] if l1_t.size else e
         s2 = l2_s[omask[l2_t]] if l2_t.size else e
     return BrickLocalTraversal(
-        int(brick_index), owned, owned_leaves, _ext(s1), _ext(s2),
+        int(brick_index), owned, owned_leaves,
+        _unique_ext_halo(s1, omask), _unique_ext_halo(s2, omask),
         str(plan.resolved_mode), col_tbl, coop_ev,
     )
 

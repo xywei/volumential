@@ -19,6 +19,9 @@ from volumential._runtime.out_of_core import (
     SubtreeStreamConfig,
     plan_subtree_stream,
 )
+from volumential._runtime.out_of_core._list1_stream import (
+    _partition_pairs_by_chunk,
+)
 from volumential._runtime.traversal import _pairs_to_csr
 from volumential.fmm.driver._drive import _eval_l1_fields
 from volumential.fmm.driver._helpers import (
@@ -176,23 +179,7 @@ def _get_or_build_ooc_runtime(
             ooc_config=acfg, queue=queue,
         )
     all_t, all_s = plan.query_list1_pairs(queue=None)
-    ch_of = np.full(geom.n_boxes, -1, dtype=np.int32)
-    for ch in ooc_plan.chunks:
-        ch_of[ch.owned_boxes] = ch.chunk_index
-    if all_t.size > 0:
-        p_ch = ch_of[all_t]
-        order = np.argsort(p_ch, kind="stable")
-        st_t, st_s = all_t[order], all_s[order]
-        offs = np.zeros(ooc_plan.n_chunks + 1, dtype=np.intp)
-        np.cumsum(np.bincount(p_ch, minlength=ooc_plan.n_chunks), out=offs[1:])
-        chunk_pairs = [
-            (np.ascontiguousarray(st_t[int(offs[c]) : int(offs[c + 1])], np.int32),
-             np.ascontiguousarray(st_s[int(offs[c]) : int(offs[c + 1])], np.int32))
-            for c in range(ooc_plan.n_chunks)
-        ]
-    else:
-        e32 = np.empty(0, dtype=np.int32)
-        chunk_pairs = [(e32, e32) for _ in range(ooc_plan.n_chunks)]
+    chunk_pairs = _partition_pairs_by_chunk(all_t, all_s, ooc_plan, geom.n_boxes)
     drv = OutOfCoreSubtreeDriver(ooc_plan, queue=queue, prefer_loopty_ooc=False)
     if len(native_plan._ooc_runtime_cache) >= 4:
         native_plan._ooc_runtime_cache.pop(

@@ -12,37 +12,30 @@ from loopty import Arr, Const, Fin, Int, Nat, Schedule, dims, kernel, reduce_max
 from volumential._runtime.schedule import parallel_1d, parallel_2d
 
 
-def _morton_dilate_2d_expr(x: Any, y: Any, lut2: Any) -> Any:
-    return (
-        (lut2[x % 256] + 2 * lut2[y % 256])
-        + 65536 * (lut2[(x // 256) % 256] + 2 * lut2[(y // 256) % 256])
-        + 4294967296 * (lut2[(x // 65536) % 256] + 2 * lut2[(y // 65536) % 256])
-        + 281474976710656
-        * (lut2[(x // 16777216) % 256] + 2 * lut2[(y // 16777216) % 256])
-    )
-
-
-def _morton_dilate_3d_expr(x: Any, y: Any, z: Any, lut3: Any) -> Any:
-    b0 = lut3[x % 256] + 2 * lut3[y % 256] + 4 * lut3[z % 256]
-    b1 = (
-        lut3[(x // 256) % 256] + 2 * lut3[(y // 256) % 256]
-        + 4 * lut3[(z // 256) % 256]
-    )
-    b2 = (
-        lut3[(x // 65536) % 256] + 2 * lut3[(y // 65536) % 256]
-        + 4 * lut3[(z // 65536) % 256]
-    )
-    return b0 + 16777216 * b1 + 281474976710656 * b2
+def _morton_dilate_expr(coords: tuple[Any, ...], lut: Any) -> Any:
+    d = len(coords)
+    n_bytes, shift_mul = (4, 65536) if d == 2 else (3, 16777216)
+    acc: Any = 0
+    div = mul = 1
+    for _ in range(n_bytes):
+        term = lut[(coords[0] // div) % 256]
+        for ax in range(1, d):
+            term = term + (1 << ax) * lut[(coords[ax] // div) % 256]
+        acc = term if mul == 1 else acc + mul * term
+        div *= 256
+        mul *= shift_mul
+    return acc
 
 
 def _encode_in_bounds(
     sx: Any, sy: Any, sz: Any, lim: Any, lut: Any, sl: Any, dim_val: int
 ) -> Any:
-    if dim_val == 2:
-        ok = 0 <= sx < lim and 0 <= sy < lim
-        return _morton_dilate_2d_expr(sx, sy, lut) * 32 + sl if ok else -1
-    ok = 0 <= sx < lim and 0 <= sy < lim and 0 <= sz < lim
-    return _morton_dilate_3d_expr(sx, sy, sz, lut) * 32 + sl if ok else -1
+    cs = (sx, sy) if dim_val == 2 else (sx, sy, sz)
+    ok = (
+        0 <= sx < lim and 0 <= sy < lim
+        if dim_val == 2 else 0 <= sx < lim and 0 <= sy < lim and 0 <= sz < lim
+    )
+    return _morton_dilate_expr(cs, lut) * 32 + sl if ok else -1
 
 
 def _list1_key_expr(
@@ -102,13 +95,10 @@ def morton_encode_kernel(
 ):
     """Encode 2D/3D integer grid coords and levels into packed Morton keys."""
     for i in levels.dom:
-        c = (
-            _morton_dilate_2d_expr(coords[i, 0], coords[i, 1], lut) if dim == 2
-            else _morton_dilate_3d_expr(
-                coords[i, 0], coords[i, 1], coords[i, 2], lut
-            )
+        cs = (coords[i, 0], coords[i, 1]) if dim == 2 else (
+            coords[i, 0], coords[i, 1], coords[i, 2]
         )
-        out_keys[i] = c * 32 + levels[i]
+        out_keys[i] = _morton_dilate_expr(cs, lut) * 32 + levels[i]
 
 
 @kernel

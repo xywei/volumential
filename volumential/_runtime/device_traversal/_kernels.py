@@ -21,10 +21,7 @@ from loopty import (
     scratch,
 )
 
-from volumential._runtime.traversal._kernels import (
-    _morton_dilate_2d_expr as _dilate_2d_29bit,
-    _morton_dilate_3d_expr as _dilate_3d_20bit,
-)
+from volumential._runtime.traversal._kernels import _morton_dilate_expr
 
 
 def _clz64_portable(x: Any) -> Any:
@@ -110,16 +107,11 @@ def device_morton_encode_kernel(
 ):
     """Encode 2D/3D particle coordinates into 58/60-bit int64 Morton keys."""
     for i in out_keys.dom:
-        cx = _clamp_coord(pts[i, 0], orig[0], inv_ext, grid_scale, max_coord)
-        cy = _clamp_coord(pts[i, 1], orig[1], inv_ext, grid_scale, max_coord)
-        out_keys[i] = (
-            _dilate_2d_29bit(cx, cy, lut) if dim == 2
-            else _dilate_3d_20bit(
-                cx, cy,
-                _clamp_coord(pts[i, 2], orig[2], inv_ext, grid_scale, max_coord),
-                lut,
-            )
+        coords = tuple(
+            _clamp_coord(pts[i, ax], orig[ax], inv_ext, grid_scale, max_coord)
+            for ax in range(dim)
         )
+        out_keys[i] = _morton_dilate_expr(coords, lut)
         out_vals[i] = i
 
 

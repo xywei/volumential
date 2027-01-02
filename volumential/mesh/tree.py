@@ -15,6 +15,7 @@ import numpy as np
 
 from pytools.obj_array import new_1d as obj_array_1d
 
+from volumential._runtime.traversal import _compute_level_starts
 from volumential.mesh._tree_kernels import (
     _is_cl_array,
     _require_boxtree,
@@ -34,10 +35,7 @@ def _child_slot_bits(dim: int) -> np.ndarray:
 
 def _level_starts(levels: np.ndarray, dtype: Any) -> np.ndarray:
     lv = np.asarray(levels, np.int64)
-    mx = int(np.max(lv)) if lv.size else 0
-    out = np.zeros(mx + 2, dtype=dtype)
-    out[1:] = np.cumsum(np.bincount(lv, minlength=mx + 1)).astype(dtype)
-    return out
+    return _compute_level_starts(lv)[0].astype(dtype)
 
 def _max_nboxes_limit() -> int | None:
     if not (raw := os.environ.get("VOLUMENTIAL_LEVEL_RESTRICTION_MAX_NBOXES", "").strip()):

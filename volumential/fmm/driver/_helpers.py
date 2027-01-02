@@ -13,27 +13,16 @@ import numpy as np
 
 from pytools.obj_array import new_1d as obj_array_1d
 
-from volumential._runtime.device import to_host
+from volumential._runtime.device import (
+    is_cl_array as _is_cl_array,
+    require_pyopencl as _require_pyopencl,  # noqa: F401
+    to_host,
+)
 from volumential._runtime.tensor_ops import contains_nonfinite
 from volumential.fmm.driver._protocols import TimingRecorder, logger
 
 
 _COINCIDENT_WARN_STATE = {"emitted": False}
-
-def _is_cl_array(obj: Any) -> bool:
-    cls = getattr(sys.modules.get("pyopencl.array"), "Array", None)
-    return cls is not None and isinstance(obj, cls)
-
-def _require_pyopencl() -> tuple[Any, Any]:
-    try:
-        import pyopencl as cl_mod
-        import pyopencl.array as cla_mod
-    except ImportError as exc:
-        raise ImportError(
-            "Install volumential[gpu] for OpenCL support "
-            "(optional dependency 'pyopencl' is not installed)."
-        ) from exc
-    return cl_mod, cla_mod
 
 def _env_flag_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}

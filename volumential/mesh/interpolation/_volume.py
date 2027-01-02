@@ -34,11 +34,7 @@ def _ensure_interpolation_target_coverage(mult, queue):
         raise ValueError(f"{nm} targets missed by interpolation lookup")
 
 def _compute_interpolation_lookup_tol(tree, tol=1e-12):
-    ext = float(abs(getattr(tree, "root_extent", 1.0)))
-    ext = 1.0 if (not np.isfinite(ext) or ext == 0.0) else ext
-    t = max(float(tol), 64.0 * np.finfo(np.dtype(tree.coord_dtype)).eps * ext)
-    cap = 0.25 * ext / (1 << max(int(getattr(tree, "nlevels", 1)) - 1, 0))
-    return min(t, cap) if cap > 0 else t
+    return _h._tree_lookup_tol(tree, tol, floor_ext=False)
 
 def compute_barycentric_lagrange_params(q_order):
     """1D Gauss-Legendre nodes on ``[0, 1]`` and barycentric Lagrange weights."""

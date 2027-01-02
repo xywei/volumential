@@ -30,7 +30,11 @@ from volumential._runtime.schedule import (
 )
 from volumential._runtime.traversal import (
     NativeTreeGeometry,
+    _build_children_from_parents,
     _check_dim,
+    _col_offsets,
+    _compute_level_starts,
+    _coords_to_octant,
     _morton_dilation_lut,
     encode_morton_level_i64,
     list1_case_specs_for_dim,
@@ -131,15 +135,6 @@ def resolve_device_backend(
         _validate_opencl_queue(queue)
         return "opencl"
     return "loopty-c" if native_c_available() else "numpy"
-
-
-@lru_cache(maxsize=2)
-def _col_offsets(
-    dim: int,
-) -> tuple[int, int, tuple[tuple[int, ...], ...], dict[tuple[int, ...], int]]:
-    d = _check_dim(dim)
-    offs = tuple(itertools.product((-1, 0, 1), repeat=d))
-    return d, 1 << d, offs, {o: i for i, o in enumerate(offs)}
 
 
 @lru_cache(maxsize=2)
@@ -621,13 +616,6 @@ class DeviceTree:
         return self._geometry_cache
 
 
-def _compute_level_starts(levels: np.ndarray) -> tuple[np.ndarray, int]:
-    n_levels = (int(levels[-1]) if levels.size else 0) + 1
-    starts = np.zeros(n_levels + 1, dtype=np.int32)
-    np.cumsum(np.bincount(levels, minlength=n_levels), out=starts[1:])
-    return starts, n_levels
-
-
 def _assemble_tree(
     *, dim: int, n_pts: int, orig: np.ndarray, ext: float, perm: np.ndarray,
     sorted_morton: np.ndarray, sorted_points: np.ndarray, box_starts: np.ndarray,
@@ -917,7 +905,7 @@ class DeviceTreeBuilder:
         max_lev: int, n_bits_ax: int, pad_bits: int, keep_karras: bool,
         timings: dict[str, float],
     ) -> DeviceTree:
-        n_pts, n_ch, n_int = int(pts.shape[0]), 1 << d, int(pts.shape[0]) - 1
+        n_pts, n_int = int(pts.shape[0]), int(pts.shape[0]) - 1
         t0 = time.perf_counter()
         scaled = (pts - orig[None, :]) / ext * float(1 << n_bits_ax)
         coords_p = np.clip(
@@ -971,18 +959,16 @@ class DeviceTreeBuilder:
         centers = np.ascontiguousarray(
             orig[:, None] + (coords.T.astype(np.float64) + 0.5) * h_a[None, :]
         )
-        coct = sum(((coords[:, a] & 1).astype(np.int32)) << a for a in range(d))
-        coct[levels == 0] = 0
+        coct = _coords_to_octant(coords, d, levels)
         level_starts, n_levels = _compute_level_starts(levels)
-        parents, children = np.zeros(nb, np.int32), np.zeros((n_ch, nb), np.int32)
+        parents = np.zeros(nb, np.int32)
         for lv in range(1, n_levels):
             p0s, p1s = int(level_starts[lv - 1]), int(level_starts[lv])
             b0s, b1s = int(level_starts[lv]), int(level_starts[lv + 1])
             if b0s < b1s:
                 pos = np.searchsorted(b_st[p0s:p1s], b_st[b0s:b1s], side="right")
-                pids = (p0s + pos - 1).astype(np.int32)
-                bids = np.arange(b0s, b1s, dtype=np.int32)
-                parents[bids], children[coct[bids], pids] = pids, bids
+                parents[b0s:b1s] = (p0s + pos - 1).astype(np.int32)
+        children = _build_children_from_parents(parents, coct, levels, d)
         timings["octree_compact"] = time.perf_counter() - t0
         return _assemble_tree(
             dim=d, n_pts=n_pts, orig=orig, ext=ext, perm=perm, sorted_morton=skeys,

@@ -40,6 +40,29 @@ class List1ChunkContext:
     n_halo: int
 
 
+def _partition_pairs_by_chunk(
+    all_t: np.ndarray, all_s: np.ndarray, plan: SubtreeChunkPlan, n_boxes: int
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Partition global ``(target, source)`` pairs into per-chunk slices."""
+    i32 = np.int32
+    if not all_t.size:
+        e = np.empty(0, dtype=i32)
+        return [(e, e) for _ in range(plan.n_chunks)]
+    cob = np.full(n_boxes, -1, dtype=i32)
+    for ch in plan.chunks:
+        cob[ch.owned_boxes] = ch.chunk_index
+    pc = cob[all_t]
+    od = np.argsort(pc, kind="stable")
+    st, ss = all_t[od], all_s[od]
+    offs = np.zeros(plan.n_chunks + 1, dtype=np.intp)
+    np.cumsum(np.bincount(pc, minlength=plan.n_chunks), out=offs[1:])
+    return [
+        (np.ascontiguousarray(st[int(offs[c]) : int(offs[c + 1])], i32),
+         np.ascontiguousarray(ss[int(offs[c]) : int(offs[c + 1])], i32))
+        for c in range(plan.n_chunks)
+    ]
+
+
 def _build_chunk_list1_contexts(
     plan: SubtreeChunkPlan,
     *, list1_pairs: tuple[np.ndarray, np.ndarray] | None = None,
@@ -48,24 +71,11 @@ def _build_chunk_list1_contexts(
     assert plan.traversal_plan is not None
     tp, geom, i32 = plan.traversal_plan, plan.traversal_plan.geometry, np.int32
     all_t, all_s = list1_pairs or tp.query_list1_pairs(queue=None)
-    cob = np.full(geom.n_boxes, -1, dtype=i32)
-    for ch in plan.chunks:
-        cob[ch.owned_boxes] = ch.chunk_index
-    offs = np.zeros(plan.n_chunks + 1, dtype=np.intp)
-    if all_t.size:
-        pc = cob[all_t]
-        od = np.argsort(pc, kind="stable")
-        st, ss = all_t[od], all_s[od]
-        np.cumsum(np.bincount(pc, minlength=plan.n_chunks), out=offs[1:])
-    else:
-        st = ss = np.empty(0, dtype=i32)
+    chunk_pairs = _partition_pairs_by_chunk(all_t, all_s, plan, geom.n_boxes)
     lob, ctxs = np.full(geom.n_boxes, -1, dtype=i32), []
-    for ch in plan.chunks:
+    for ch, (tb, sb) in zip(plan.chunks, chunk_pairs, strict=True):
         cid, own, hal = ch.chunk_index, ch.owned_boxes, ch.halo_boxes
-        no, nh, p0, p1 = ch.n_owned, ch.n_halo, int(offs[cid]), int(offs[cid + 1])
-        tb, sb = np.ascontiguousarray(st[p0:p1], i32), np.ascontiguousarray(
-            ss[p0:p1], i32
-        )
+        no, nh = ch.n_owned, ch.n_halo
         lob[own] = np.arange(no, dtype=i32)
         if nh:
             lob[hal] = np.arange(no, no + nh, dtype=i32)
