@@ -36,9 +36,9 @@ except ImportError:
 
     def _default_rotation_3d() -> np.ndarray:
         """Return a deterministic non-axis-aligned proper rotation in SO(3)."""
-        ca, sa = math.cos(0.7), math.sin(0.7)
-        cb, sb = math.cos(0.6), math.sin(0.6)
-        cc, sc = math.cos(0.5), math.sin(0.5)
+        (ca, sa), (cb, sb), (cc, sc) = (
+            (math.cos(a), math.sin(a)) for a in (0.7, 0.6, 0.5)
+        )
         rz = np.array([[ca, -sa, 0.0], [sa, ca, 0.0], [0.0, 0.0, 1.0]])
         ry = np.array([[cb, 0.0, sb], [0.0, 1.0, 0.0], [-sb, 0.0, cb]])
         rx = np.array([[1.0, 0.0, 0.0], [0.0, cc, -sc], [0.0, sc, cc]])
@@ -82,65 +82,59 @@ class UniversalPDESpec:
     sigma: float = DEFAULT_WINDOWED_RKE_SIGMA
 
     def __post_init__(self) -> None:
-        if self.kind not in ALL_UNIVERSAL_PDE_KINDS:
-            raise ValueError(f"Unsupported PDE kind: {self.kind!r}")
-        if self.kind in ("yukawa", "modified_biharmonic") and self.kappa <= 0.0:
-            raise ValueError(f"{self.kind} requires kappa > 0, got {self.kappa}")
-        if self.kind == "helmholtz" and self.wavenumber <= 0.0:
-            raise ValueError(
-                f"helmholtz requires wavenumber > 0, got {self.wavenumber}"
-            )
-        if self.kind == "anisotropic_diffusion" and (
-            len(self.aniso_eigenvalues) != 3
-            or any(v <= 0.0 for v in self.aniso_eigenvalues)
+        k = self.kind
+        if k not in ALL_UNIVERSAL_PDE_KINDS:
+            raise ValueError(f"Unsupported PDE kind: {k!r}")
+        for bad, msg in (
+            (k in ("yukawa", "modified_biharmonic") and self.kappa <= 0.0,
+             f"{k} requires kappa > 0, got {self.kappa}"),
+            (k == "helmholtz" and self.wavenumber <= 0.0,
+             f"helmholtz requires wavenumber > 0, got {self.wavenumber}"),
+            (k == "anisotropic_diffusion" and (
+                len(self.aniso_eigenvalues) != 3
+                or any(v <= 0.0 for v in self.aniso_eigenvalues)),
+             f"aniso_eigenvalues must be 3 positive numbers, got "
+             f"{self.aniso_eigenvalues!r}"),
+            (k in ("stokes", "navier_elasticity") and self.mu <= 0.0,
+             f"{k} requires mu > 0, got {self.mu}"),
+            (k == "navier_elasticity" and not (-1.0 < self.nu < 0.5),
+             f"navier_elasticity requires nu in (-1, 0.5), got {self.nu}"),
+            (k == "fractional_laplacian" and not (0.0 < self.fractional_s < 1.5),
+             f"fractional_laplacian requires s in (0, 1.5), got "
+             f"{self.fractional_s}"),
+            (k == "windowed_rke_erf" and self.sigma <= 0.0,
+             f"windowed_rke_erf requires sigma > 0, got {self.sigma}"),
         ):
-            raise ValueError(
-                "aniso_eigenvalues must be 3 positive numbers, got "
-                f"{self.aniso_eigenvalues!r}"
-            )
-        if self.kind in ("stokes", "navier_elasticity") and self.mu <= 0.0:
-            raise ValueError(f"{self.kind} requires mu > 0, got {self.mu}")
-        if self.kind == "navier_elasticity" and not (-1.0 < self.nu < 0.5):
-            raise ValueError(
-                f"navier_elasticity requires nu in (-1, 0.5), got {self.nu}"
-            )
-        if self.kind == "fractional_laplacian" and not (
-            0.0 < self.fractional_s < 1.5
-        ):
-            raise ValueError(
-                "fractional_laplacian requires s in (0, 1.5), got "
-                f"{self.fractional_s}"
-            )
-        if self.kind == "windowed_rke_erf" and self.sigma <= 0.0:
-            raise ValueError(
-                f"windowed_rke_erf requires sigma > 0, got {self.sigma}"
-            )
+            if bad:
+                raise ValueError(msg)
 
     @property
     def canonical_spec(self) -> KernelSpec | None:
         """Return canonical :class:`~volumential.kernels.registry.KernelSpec`."""
-        if self.kind in CANONICAL_KERNELS or self.kind == "navier_elasticity":
-            return resolve_kernel(self.kind)
-        return None
+        return (
+            resolve_kernel(self.kind)
+            if (self.kind in CANONICAL_KERNELS or self.kind == "navier_elasticity")
+            else None
+        )
 
     @property
     def is_complex(self) -> bool:
-        """Whether potentials are complex-valued (``True`` for 3D Helmholtz)."""
+        """Return ``True`` for complex-valued PDEs (Helmholtz)."""
         return self.kind == "helmholtz"
 
     @property
     def is_vector(self) -> bool:
-        """Whether the PDE is a coupled 3-component vector system."""
+        """Return ``True`` for 3-component vector PDEs (Stokes/Navier)."""
         return self.kind in ("stokes", "navier_elasticity")
 
     @property
     def n_components(self) -> int:
-        """Number of vector components (``3`` for Stokes/Navier, else ``1``)."""
+        """Return output field component count (1 for scalar, 3 for vector)."""
         return 3 if self.is_vector else 1
 
     @property
     def symmetry(self) -> PDESymmetryKind:
-        """Continuous symmetry classification driving zonal reduction."""
+        """Return continuous rotational/affine/gauge symmetry classification."""
         if self.kind == "anisotropic_diffusion":
             return "affine_isotropic"
         if self.kind == "advection_diffusion":
@@ -152,8 +146,7 @@ class UniversalPDESpec:
         """Symmetric :math:`A^{-1/2}` whitening matrix for anisotropic diffusion."""
         eigs = np.asarray(self.aniso_eigenvalues, dtype=np.float64)
         q_rot = (
-            _default_rotation_3d()
-            if self.aniso_rotation is None
+            _default_rotation_3d() if self.aniso_rotation is None
             else np.ascontiguousarray(self.aniso_rotation, dtype=np.float64)
         )
         return np.ascontiguousarray(
@@ -168,7 +161,7 @@ class UniversalPDESpec:
 
     @property
     def c1_c2(self) -> tuple[float, float]:
-        """Return ``(c1, c2)`` isotropic tensor weights for Stokes/Kelvinlet."""
+        """Return isotropic elasticity tensor constants ``(c1, c2)``."""
         if self.kind == "stokes":
             c = 1.0 / (8.0 * math.pi * self.mu)
             return c, c
@@ -177,35 +170,31 @@ class UniversalPDESpec:
 
     @property
     def fractional_lambda(self) -> float:
-        """Gegenbauer parameter :math:`\\lambda = 3/2 - s`."""
+        """Return Gegenbauer parameter ``lambda = 3/2 - s``."""
         return 1.5 - float(self.fractional_s)
 
     @property
     def fractional_prefactor(self) -> float:
-        """Normalization :math:`c_s = \\Gamma(3/2-s)/(4^s \\pi^{3/2} \\Gamma(s))`."""
+        """Return 3D fractional Laplacian Green's function prefactor."""
         s = float(self.fractional_s)
-        den = (4.0**s) * (math.pi**1.5) * math.gamma(s)
-        return float(math.gamma(1.5 - s) / den)
+        return float(
+            math.gamma(1.5 - s) / ((4.0**s) * (math.pi**1.5) * math.gamma(s))
+        )
 
     def radial_kernel_scalar(self, r: np.ndarray) -> np.ndarray:
         """Evaluate the underlying 1D radial scalar kernel :math:`G(r)`."""
-        d = np.asarray(r, dtype=np.float64)
-        k = self.kind
-        if k == "laplace":
-            return _INV_4PI / d
-        if k == "yukawa":
-            return _INV_4PI * np.exp(-self.kappa * d) / d
+        d, k = np.asarray(r, dtype=np.float64), self.kind
+        if k in ("laplace", "anisotropic_diffusion"):
+            return (_INV_4PI / (self.det_a_sqrt if k != "laplace" else 1.0)) / d
+        if k in ("yukawa", "advection_diffusion"):
+            kap = self.kappa if k == "yukawa" else float(np.linalg.norm(self.drift))
+            return _INV_4PI * np.exp(-kap * d) / d
         if k == "helmholtz":
             return _INV_4PI * np.exp(1j * self.wavenumber * d) / d
         if k == "biharmonic":
             return -_INV_8PI * d
         if k == "modified_biharmonic":
-            kap = self.kappa
-            return (-_INV_4PI / (kap * kap)) * np.expm1(-kap * d) / d
-        if k == "anisotropic_diffusion":
-            return (_INV_4PI / self.det_a_sqrt) / d
-        if k == "advection_diffusion":
-            return _INV_4PI * np.exp(-float(np.linalg.norm(self.drift)) * d) / d
+            return (-_INV_4PI / (self.kappa**2)) * np.expm1(-self.kappa * d) / d
         if k == "fractional_laplacian":
             return self.fractional_prefactor * np.power(
                 d, -2.0 * self.fractional_lambda

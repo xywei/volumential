@@ -57,11 +57,12 @@ def analyze_local_expansion_strategy(
     pde_symmetry: PDESymmetryKind = "isotropic", *, mode_cost_ratio: float = 1.25,
 ) -> StrategyRecommendation:
     """Return a full :class:`StrategyRecommendation` with crossover analysis."""
-    ns = int(n_sources)
-    mt, p, gam = int(n_targets_per_ball), int(order), float(mode_cost_ratio)
+    ns, mt, p, gam = (
+        int(n_sources), int(n_targets_per_ball), int(order), float(mode_cost_ratio)
+    )
     if ns < 0 or mt < 0 or p < 0:
         raise ValueError(
-            f"n_sources, n_targets_per_ball, order must be >= 0, got {(ns, mt, p)}"
+            f"n_sources, n_targets_per_ball, order >= 0, got {(ns, mt, p)}"
         )
     if pde_symmetry not in (
         "isotropic", "affine_isotropic", "gauge_isotropic", "non_reducible"
@@ -81,14 +82,12 @@ def analyze_local_expansion_strategy(
         )
     denom = float(ns) - gam * p1
     ms = float("inf") if denom <= 0.0 else (gam * p1 * float(ns) / denom)
-    if w_ts <= w_sb:
-        return StrategyRecommendation(
-            "target_specific", ms, w_ts, w_sb, pde_symmetry,
-            f"TS work ({w_ts:.3e}) <= SB work ({w_sb:.3e}); M={mt} <= M*={ms:.2f}.",
-        )
+    ts_win = w_ts <= w_sb
+    strat: LocalExpansionStrategy = "target_specific" if ts_win else "shared_ball"
+    rel = f"M={mt} {'<=' if ts_win else '>'} M*={ms:.2f}"
     return StrategyRecommendation(
-        "shared_ball", ms, w_ts, w_sb, pde_symmetry,
-        f"SB work ({w_sb:.3e}) < TS work ({w_ts:.3e}); M={mt} > M*={ms:.2f}.",
+        strat, ms, w_ts, w_sb, pde_symmetry,
+        f"TS ({w_ts:.3e}) vs SB ({w_sb:.3e}); {rel}.",
     )
 
 
@@ -107,8 +106,7 @@ def check_zonal_reducibility(
     r_src_test: float = 1.2, n_rotations: int = 8, tol: float = 1e-10, seed: int = 0,
 ) -> dict[str, Any]:
     """Probe whether an arbitrary 3D kernel is :math:`SO(3)`-invariant."""
-    rng = np.random.default_rng(int(seed))
-    t_gl, _ = cached_leggauss(16)
+    rng, (t_gl, _) = np.random.default_rng(int(seed)), cached_leggauss(16)
     u0 = np.array([0.0, 0.0, float(r_test)])
     v0 = np.stack([
         float(r_src_test) * np.sqrt(1.0 - t_gl * t_gl), np.zeros_like(t_gl),
@@ -123,10 +121,9 @@ def check_zonal_reducibility(
         val = np.asarray(kernel_3d_fn((u0 @ qm.T)[None, :] - v0 @ qm.T))
         mrel = max(mrel, float(np.max(np.abs(val - ref))) / rn)
     red = mrel <= float(tol)
-    sym: PDESymmetryKind = "isotropic" if red else "non_reducible"
     return {
         "is_zonal_reducible": red, "max_rotational_rel_err": mrel,
-        "recommended_symmetry": sym,
+        "recommended_symmetry": "isotropic" if red else "non_reducible",
     }
 
 
@@ -146,15 +143,15 @@ def evaluate_nonreducible_cubic_shared_ball(
     p1d = (legvander(xi, p) * sc[None, :]).T * wi[None, :]
     gx, gy, gz = np.meshgrid(rad * xi, rad * xi, rad * xi, indexing="ij")
     gp = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1) + c[None, :]
-    k_g = eval_nonreducible_cubic_kernel(
-        gp[:, None, :] - sa[None, :, :], beta=beta
-    )
-    vg = (k_g @ qa).reshape(n1d, n1d, n1d)
+    vg = (
+        eval_nonreducible_cubic_kernel(gp[:, None, :] - sa[None, :, :], beta=beta)
+        @ qa
+    ).reshape(n1d, n1d, n1d)
     cf = np.einsum("ai,bj,ck,ijk->abc", p1d, p1d, p1d, vg)
     u = (ta - c[None, :]) / rad
     return np.einsum(
-        "ma,mb,mc,abc->m", legvander(u[:, 0], p) * sc[None, :],
-        legvander(u[:, 1], p) * sc[None, :], legvander(u[:, 2], p) * sc[None, :], cf,
+        "ma,mb,mc,abc->m",
+        *(legvander(u[:, d], p) * sc[None, :] for d in range(3)), cf,
     )
 
 
@@ -193,20 +190,21 @@ def evaluate_ellipsoid_offgrid_close(
         im = 0.3j * np.sin(1.4 * pts[:, 0] - pts[:, 2]) if spec.is_complex else 0.0
         st = wts * (sig + im)
     rng = np.random.default_rng(int(seed))
-    idx = rng.choice(pts.shape[0], size=int(n_targets), replace=False)
+    idx = rng.choice(pts.shape[0], int(n_targets), replace=False)
     tgts = pts[idx] + float(offset_dist) * nrms[idx]
     ctrs = tgts + float(center_shift) * nrms[idx]
     mm = spec.whitening_matrix if spec.kind == "anisotropic_diffusion" else None
     fs_l, fstr_l, f_off, nn_c, nf_c = [], [], [0], [], []
-    dt_v = np.complex128 if spec.is_complex else np.float64
     vn = np.zeros(
-        (int(n_targets), 3) if spec.is_vector else (int(n_targets),), dtype=dt_v
+        (int(n_targets), 3) if spec.is_vector else (int(n_targets),),
+        dtype=np.complex128 if spec.is_complex else np.float64,
     )
     for i in range(int(n_targets)):
         ui, vsi = tgts[i] - ctrs[i], pts - ctrs[i][None, :]
         ri = float(np.linalg.norm(mm @ ui if mm is not None else ui))
-        r_s = np.linalg.norm(vsi @ mm.T if mm is not None else vsi, axis=1)
-        fm = r_s >= float(well_sep_ratio) * ri
+        fm = np.linalg.norm(vsi @ mm.T if mm is not None else vsi, axis=1) >= (
+            float(well_sep_ratio) * ri
+        )
         nf, nn = int(np.sum(fm)), int(np.sum(~fm))
         nf_c.append(nf)
         nn_c.append(nn)
@@ -224,22 +222,18 @@ def evaluate_ellipsoid_offgrid_close(
         "tgt_offsets": np.arange(0, int(n_targets) + 1, dtype=np.int32),
         "n_threads": n_threads,
     }
-    evaluate_target_specific(spec, fsrc, fstr, tgts, ctrs, order, **kw)
-    t0 = time.perf_counter()
-    vfts = np.asarray(
-        evaluate_target_specific(spec, fsrc, fstr, tgts, ctrs, order, **kw)
-    )
-    t_ts = (time.perf_counter() - t0) * 1e3
-    evaluate_shared_ball(spec, fsrc, fstr, tgts, ctrs, order, **kw)
-    t0 = time.perf_counter()
-    vfsb = np.asarray(
-        evaluate_shared_ball(spec, fsrc, fstr, tgts, ctrs, order, **kw)
-    )
-    t_sb = (time.perf_counter() - t0) * 1e3
+
+    def _time_eval(fn: Any) -> tuple[np.ndarray, float]:
+        fn(spec, fsrc, fstr, tgts, ctrs, order, **kw)
+        t0 = time.perf_counter()
+        return np.asarray(fn(spec, fsrc, fstr, tgts, ctrs, order, **kw)), (
+            (time.perf_counter() - t0) * 1e3
+        )
+
+    vfts, t_ts = _time_eval(evaluate_target_specific)
+    vfsb, t_sb = _time_eval(evaluate_shared_ball)
     vts, vsb, vex = vn + vfts, vn + vfsb, evaluate_direct(spec, pts, st, tgts)
     mex = float(np.max(np.abs(vex))) + 1e-300
-    l2_sb = float(np.linalg.norm(vfsb)) + 1e-300
-    l2_ex = float(np.linalg.norm(vex)) + 1e-300
     return {
         "pde": spec.kind, "order": int(order),
         "n_surface_sources": int(pts.shape[0]),
@@ -247,12 +241,15 @@ def evaluate_ellipsoid_offgrid_close(
         "avg_n_near_direct": float(np.mean(nn_c)),
         "far_fraction": float(np.mean(nf_c) / pts.shape[0]),
         "n_targets": int(n_targets), "offset_dist": float(offset_dist),
-        "center_shift": float(center_shift),
-        "well_sep_ratio": float(well_sep_ratio),
+        "center_shift": float(center_shift), "well_sep_ratio": float(well_sep_ratio),
         "ts_time_ms": t_ts, "sb_time_ms": t_sb,
         "speedup_ts_vs_sb": float(t_sb / max(t_ts, 1e-12)),
-        "rel_err_ts_vs_sb": float(np.linalg.norm(vfts - vfsb) / l2_sb),
-        "rel_l2_err_ts_vs_exact": float(np.linalg.norm(vts - vex) / l2_ex),
+        "rel_err_ts_vs_sb": float(
+            np.linalg.norm(vfts - vfsb) / (float(np.linalg.norm(vfsb)) + 1e-300)
+        ),
+        "rel_l2_err_ts_vs_exact": float(
+            np.linalg.norm(vts - vex) / (float(np.linalg.norm(vex)) + 1e-300)
+        ),
         "max_rel_err_ts_vs_exact": float(np.max(np.abs(vts - vex)) / mex),
         "max_rel_err_sb_vs_exact": float(np.max(np.abs(vsb - vex)) / mex),
     }

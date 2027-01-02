@@ -11,12 +11,13 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sla, sparse as sps
 
-from volumential.fmm._bie_common.dispatch import as_f64, as_i32
+from volumential.fmm._bie_common.dispatch import as_f64, as_i32, as_i64
 from volumential.fmm._omg_bie_kernels import (
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
 )
 from volumential.fmm.octree_bie_multigrid._assembly_basis import (
-    _eval_vec_l2_at_level,
+    _dof_scale,
+    _eval_l2_at_level,
     _stage0_and_1a,
     _stage1b,
     _stage2_and_3,
@@ -26,18 +27,16 @@ from volumential.fmm.octree_bie_multigrid.kernels import (
     _batch_ras_own_rows,
     _build_bsr_from_box_pairs,
     _compute_block_norm,
+    _cumsum_offs,
     _estimate_complex_smoother_omega,
     _estimate_spd_smoother_omega,
-    _eval_list2_blocks_batched,
     _eval_list2_skel_kernels,
+    _eval_smooth_pair,
     _eval_vec_list2_skel_kernels,
     _safe_invert_small_block,
     _safe_invert_spd_block,
     _safe_invert_spd_pinv_block,
-    eval_multigrid_dl_kernel,
-    eval_multigrid_sl_kernel,
-    eval_multigrid_vec_dl_kernel,
-    eval_multigrid_vec_sl_kernel,
+    _sym,
 )
 from volumential.fmm.octree_bie_multigrid.topology import _unique_grid_vertex_keys
 from volumential.fmm.octree_bie_multigrid.types import (
@@ -48,7 +47,6 @@ from volumential.fmm.octree_bie_multigrid.types import (
     StrongCouplingNorm,
     TrilinearHatLevel,
     _mg_arr_f64,
-    _mg_arr_i64,
 )
 from volumential.tree.occupied import OccupiedBoxTree
 
@@ -57,6 +55,27 @@ _AUTO_COMPLEX_OMEGA_SMOOTHERS: frozenset[str] = frozenset({
     "block_jacobi", "damped_jacobi", "list1_strong_coupling",
     "overlapping_schwarz", "vertex_sheet_block", "sym_gauss_seidel",
 })
+
+
+def _pair_rp_bsr(
+    mat: np.ndarray, pof: np.ndarray, nb_p: int, nb_c: int, r_p: int, r_c: int,
+) -> tuple[sps.bsr_matrix, sps.bsr_matrix]:
+    cix = np.arange(nb_c, dtype=np.int64)
+    return (
+        _build_bsr_from_box_pairs(mat, pof, cix, nb_p, nb_c, r_p, r_c),
+        _build_bsr_from_box_pairs(
+            np.swapaxes(mat, -1, -2), cix, pof, nb_c, nb_p, r_c, r_p,
+        ),
+    )
+
+
+def _r1_slice(
+    st: SimpleNamespace, idx: Any, *, weight_sq: bool = False,
+) -> np.ndarray:
+    v = st.r1_vecs_p[:, idx]
+    if st.config.use_weight_scaling:
+        return v * st.dof_sqrt_w_p[None, idx]
+    return v * (st.dof_sqrt_w_p[None, idx] ** 2) if weight_sq else v
 
 
 def _compute_list1_pair_norms_chunked(
@@ -72,8 +91,8 @@ def _compute_list1_pair_norms_chunked(
         for kp in range(n_pairs):
             norms[kp] = _compute_block_norm(get_block(kp), strong_norm)
         return norms
-    eb = int(np.dtype(dt).itemsize)
-    nm, k0 = (0 if strong_norm == "frobenius" else 1), 0
+    eb, k0 = int(np.dtype(dt).itemsize), 0
+    nm = 0 if strong_norm == "frobenius" else 1
     while k0 < n_pairs:
         parts, nr, nc, off, co, k1 = [], [], [], [], 0, k0
         while k1 < n_pairs:
@@ -86,8 +105,8 @@ def _compute_list1_pair_norms_chunked(
             parts.append(blk.ravel())
             co, k1 = co + int(blk.size), k1 + 1
         cn = np.zeros(k1 - k0, dtype=np.float64)
-        lib_c.mg_compute_block_norms_f64(
-            k1 - k0, np.asarray(nr, np.int64), np.asarray(nc, np.int64),
+        lib_c.norms(
+            np.asarray(nr, np.int64), np.asarray(nc, np.int64),
             np.asarray(off, np.int64),
             np.concatenate(parts) if parts else np.zeros(1, dtype=dt),
             nm, cn, int(n_threads),
@@ -100,8 +119,7 @@ def _strong_coupling_neighbors(
     n_boxes: int, tgt: np.ndarray, src: np.ndarray, pair_norms: np.ndarray,
     strong_tol: float,
 ) -> list[list[tuple[float, int]]]:
-    dn = np.zeros(n_boxes, dtype=np.float64)
-    nm: dict[tuple[int, int], float] = {}
+    dn, nm = np.zeros(n_boxes, dtype=np.float64), {}
     for k in range(int(tgt.size)):
         bt, bs = int(tgt[k]), int(src[k])
         if bt == bs:
@@ -138,10 +156,7 @@ def _solve_schwarz_patches(
 ) -> tuple[list[Any], list[np.ndarray], np.ndarray | None, np.ndarray]:
     patches, invs, mask = [], [], np.zeros(n_boxes, dtype=bool)
     ov = np.zeros(ov_shape) if smode == "as" else None
-    r_bs: list[int] = []
-    r_ms: list[np.ndarray] = []
-    r_os: list[tuple[int, int]] = []
-    r_bytes = 0
+    r_bs, r_ms, r_os, r_bytes = [], [], [], 0
 
     def _flush() -> None:
         nonlocal r_bytes
@@ -184,60 +199,32 @@ def _solve_schwarz_patches(
             if r_bytes >= 32 * 1024 * 1024:
                 _flush()
     _flush()
-    ov_sc = (1.0 / np.sqrt(np.maximum(ov, 1.0))) if ov is not None else None
-    return patches, invs, ov_sc, mask
+    return (
+        patches, invs,
+        (1.0 / np.sqrt(np.maximum(ov, 1.0))) if ov is not None else None, mask,
+    )
 
 
 def _eval_smooth_leaf_pair(st: SimpleNamespace, bt: int, bs: int) -> np.ndarray:
     cfg, tree, nc = st.config, st.tree, st.n_comp
     a0, a1 = int(tree.leaf_starts[bt]), int(tree.leaf_ends[bt])
     b0, b1 = int(tree.leaf_starts[bs]), int(tree.leaf_ends[bs])
-    da0, da1 = int(st.dof_leaf_starts[bt]), int(st.dof_leaf_ends[bt])
-    db0, db1 = int(st.dof_leaf_starts[bs]), int(st.dof_leaf_ends[bs])
-    if st.is_vec:
-        s_t = np.zeros((a1 - a0, b1 - b0, nc, nc))
-        if abs(st.gamma) > 0.0:
-            s_t += float(complex(st.gamma).real) * (
-                eval_multigrid_vec_sl_kernel(
-                    st.pts_p[a0:a1], st.pts_p[b0:b1], st.spec,
-                ) * st.wts_p[None, b0:b1, None, None]
-            )
-        if abs(st.beta) > 0.0 and st.nrms_p is not None:
-            s_t += float(complex(st.beta).real) * (
-                eval_multigrid_vec_dl_kernel(
-                    st.pts_p[a0:a1], st.pts_p[b0:b1], st.nrms_p[b0:b1], st.spec,
-                ) * st.wts_p[None, b0:b1, None, None]
-            )
-        sub = s_t.transpose(0, 2, 1, 3).reshape(nc * (a1 - a0), nc * (b1 - b0))
-    else:
-        sub = np.zeros((a1 - a0, b1 - b0), dtype=st.dt)
-        if abs(st.gamma) > 0.0:
-            gv: Any = st.gamma if st.is_complex else float(complex(st.gamma).real)
-            sub += gv * (
-                eval_multigrid_sl_kernel(
-                    st.pts_p[a0:a1], st.pts_p[b0:b1], st.spec,
-                ) * st.wts_p[None, b0:b1]
-            )
-        if abs(st.beta) > 0.0 and st.nrms_p is not None:
-            bv: Any = st.beta if st.is_complex else float(complex(st.beta).real)
-            sub += bv * (
-                eval_multigrid_dl_kernel(
-                    st.pts_p[a0:a1], st.pts_p[b0:b1], st.nrms_p[b0:b1], st.spec,
-                ) * st.wts_p[None, b0:b1]
-            )
+    sub = _eval_smooth_pair(
+        st.pts_p[a0:a1], st.pts_p[b0:b1],
+        None if st.nrms_p is None else st.nrms_p[b0:b1],
+        st.wts_p[b0:b1], st.spec, st.beta, st.gamma, st.dt,
+    )
     if cfg.use_weight_scaling:
-        swt = np.repeat(st.sqrt_w_p[a0:a1], nc) if st.is_vec else st.sqrt_w_p[a0:a1]
-        isws = (
-            np.repeat(st.inv_sqrt_w_p[b0:b1], nc)
-            if st.is_vec else st.inv_sqrt_w_p[b0:b1]
+        sub = (
+            _dof_scale(st.sqrt_w_p[a0:a1], nc)[:, None] * sub
+            * _dof_scale(st.inv_sqrt_w_p[b0:b1], nc)[None, :]
         )
-        sub = swt[:, None] * sub * isws[None, :]
     if st.r1_vecs_p is not None and abs(st.rank1_stab_alpha) > 0.0:
-        vt, vs = st.r1_vecs_p[:, da0:da1], st.r1_vecs_p[:, db0:db1]
-        if cfg.use_weight_scaling:
-            vt = vt * st.dof_sqrt_w_p[None, da0:da1]
-            vs = vs * st.dof_sqrt_w_p[None, db0:db1]
-        sub = sub + st.rank1_stab_alpha * (vt.T @ vs)
+        st_sl = slice(int(st.dof_leaf_starts[bt]), int(st.dof_leaf_ends[bt]))
+        ss_sl = slice(int(st.dof_leaf_starts[bs]), int(st.dof_leaf_ends[bs]))
+        sub = sub + st.rank1_stab_alpha * (
+            _r1_slice(st, st_sl).T @ _r1_slice(st, ss_sl)
+        )
     return sub
 
 
@@ -256,17 +243,13 @@ def _prefill_missing_vec_patch_pairs(
     lib = _get_mg_compiled_lib() if miss else None
     if lib is None or not miss:
         return
-    mpt, mps = np.array([p[0] for p in miss], np.int64), np.array(
-        [p[1] for p in miss], np.int64,
-    )
+    mpt = np.array([p[0] for p in miss], np.int64)
+    mps = np.array([p[1] for p in miss], np.int64)
     lnsd = nc * (tree.leaf_ends - tree.leaf_starts)
     msz = lnsd[mpt] * lnsd[mps]
     if int(np.sum(msz)) * 8 > 32 * 1024 * 1024:
         return
-    mo = np.zeros(len(miss), np.int64)
-    if len(miss) > 1:
-        np.cumsum(msz[:-1], out=mo[1:])
-    mf = np.empty(max(1, int(np.sum(msz))))
+    mo, mf = _cumsum_offs(msz), np.empty(max(1, int(np.sum(msz))))
     r1c = (
         as_f64(st.r1_vecs_p)
         if (st.r1_vecs_p is not None and abs(st.rank1_stab_alpha) > 0.0) else None
@@ -274,15 +257,19 @@ def _prefill_missing_vec_patch_pairs(
     mu = float(
         st.spec.viscosity if st.spec.family == "stokes" else st.spec.shear_modulus
     )
-    lib.mg_eval_vec_leaf_pairs_f64(
-        0 if st.spec.family == "stokes" else 1, mu, float(st.spec.poisson_ratio),
-        float(complex(st.beta).real), float(complex(st.gamma).real),
-        int(cfg.use_weight_scaling), int(st.r1_n_comp) if r1c is not None else 0,
-        float(st.rank1_stab_alpha), len(miss), mpt, mps,
-        _mg_arr_i64(tree.leaf_starts), _mg_arr_i64(tree.leaf_ends),
-        _mg_arr_f64(st.pts_p), _mg_arr_f64(st.nrms_p), _mg_arr_f64(st.wts_p),
-        _mg_arr_f64(st.sqrt_w_p), _mg_arr_f64(st.inv_sqrt_w_p), _mg_arr_f64(r1c),
-        st.n_fine_dofs_tot, mo, mf, int(cfg.n_threads), dim=st.dim,
+    lib.call(
+        "eval_vec_leaf_pairs", n_threads=cfg.n_threads, dim=st.dim,
+        vec_family=0 if st.spec.family == "stokes" else 1, mu=mu,
+        nu=float(st.spec.poisson_ratio), beta=float(complex(st.beta).real),
+        gamma=float(complex(st.gamma).real),
+        use_weight_scaling=int(cfg.use_weight_scaling),
+        r1_n_comp=int(st.r1_n_comp) if r1c is not None else 0,
+        r1_alpha=float(st.rank1_stab_alpha), pair_tgt=mpt, pair_src=mps,
+        leaf_starts=as_i64(tree.leaf_starts), leaf_ends=as_i64(tree.leaf_ends),
+        xyz_p=as_f64(st.pts_p), nrm_p=as_f64(st.nrms_p), w_p=as_f64(st.wts_p),
+        sw_p=as_f64(st.sqrt_w_p), isw_p=as_f64(st.inv_sqrt_w_p),
+        r1_vecs_p=_mg_arr_f64(r1c).ravel(), n_fine_dofs=st.n_fine_dofs_tot,
+        out_offsets=mo, out_flat=mf,
     )
     for i, (bt, bs) in enumerate(miss):
         o0, nt, ns = int(mo[i]), int(lnsd[bt]), int(lnsd[bs])
@@ -304,17 +291,13 @@ def _stage4a(st: SimpleNamespace) -> None:
     if st.use_hat and cfg.smoother in ("damped_jacobi", "sym_gauss_seidel"):
         ld0_inv: list[np.ndarray] = []
     else:
-        if ex_r1 and st.r1_vecs_p is not None:
-            d0s = []
-            for b, blk in enumerate(st.leaf_d0_blocks):
-                a0, a1 = int(st.dof_leaf_starts[b]), int(st.dof_leaf_ends[b])
-                vb = (
-                    st.r1_vecs_p[:, a0:a1] * st.dof_sqrt_w_p[None, a0:a1]
-                    if cfg.use_weight_scaling else st.r1_vecs_p[:, a0:a1]
-                )
-                d0s.append(blk - st.rank1_stab_alpha * (vb.T @ vb))
-        else:
-            d0s = st.leaf_d0_blocks
+        d0s = [
+            blk - st.rank1_stab_alpha * (vb.T @ vb)
+            for b, blk in enumerate(st.leaf_d0_blocks)
+            for vb in [_r1_slice(
+                st, slice(int(st.dof_leaf_starts[b]), int(st.dof_leaf_ends[b])),
+            )]
+        ] if ex_r1 and st.r1_vecs_p is not None else st.leaf_d0_blocks
         ld0_inv = _batch_invert_blocks(
             d0s, symmetrize=st.sym_enforce, use_compiled_c=cfg.use_compiled_c,
             n_threads=cfg.n_threads,
@@ -349,26 +332,22 @@ def _stage4a(st: SimpleNamespace) -> None:
             pn = np.asarray(nov, np.float64)
         else:
             hr1 = st.r1_vecs_p is not None and abs(st.rank1_stab_alpha) > 0.0
-            r1t, r1s = [], []
-            if hr1:
-                assert st.r1_vecs_p is not None
-                for br in range(st.n_leaves):
-                    a0, a1 = int(st.dof_leaf_starts[br]), int(st.dof_leaf_ends[br])
-                    vt = st.r1_vecs_p[:, a0:a1]
-                    if cfg.use_weight_scaling:
-                        vt = vt * st.dof_sqrt_w_p[None, a0:a1]
-                        vs = vt
-                    else:
-                        vs = vt * (st.dof_sqrt_w_p[None, a0:a1] ** 2)
-                    r1t.append(vt)
-                    r1s.append(vs)
+            r1t = [
+                _r1_slice(st, slice(int(st.dof_leaf_starts[b]), int(st.dof_leaf_ends[b])))  # noqa: E501
+                for b in range(st.n_leaves)
+            ] if hr1 else []
+            r1s = [
+                _r1_slice(
+                    st, slice(int(st.dof_leaf_starts[b]), int(st.dof_leaf_ends[b])),
+                    weight_sq=True,
+                ) for b in range(st.n_leaves)
+            ] if hr1 else []
 
             def _glb(kp: int) -> np.ndarray:
                 bt, bs = int(l0t.list1_tgt[kp]), int(l0t.list1_src[kp])
                 bn = st.leaf_l1_fine[(bt, bs)]
                 return (
-                    bn - st.rank1_stab_alpha * (r1t[bt].T @ r1s[bs])
-                    if hr1 else bn
+                    bn - st.rank1_stab_alpha * (r1t[bt].T @ r1s[bs]) if hr1 else bn
                 )
 
             pn = _compute_list1_pair_norms_chunked(
@@ -382,8 +361,7 @@ def _stage4a(st: SimpleNamespace) -> None:
             _cap_patch_neighbors(
                 b, [nb for _, nb in sorted(sf[b], key=lambda it: (-it[0], it[1]))],
                 dsz, cap_f,
-            )
-            if sf[b] else None
+            ) if sf[b] else None
             for b in range(st.n_leaves)
         ]
         _prefill_missing_vec_patch_pairs(st, cpb)
@@ -430,8 +408,7 @@ def _stage4a(st: SimpleNamespace) -> None:
                 _cap_patch_neighbors(
                     b, [nb for _, nb in sorted(eos[b], key=lambda x: (-x[0], x[1]))],
                     dsz, cap_f,
-                )
-                if eos[b] else None
+                ) if eos[b] else None
                 for b in range(st.n_leaves)
             ]
 
@@ -463,30 +440,27 @@ def _stage4a(st: SimpleNamespace) -> None:
                     elif bt == bs:
                         ap[r0:r1, c0:c1] = st.leaf_d0_blocks[bt]
                     elif st.a_tilde_perm is not None:
-                        db0 = int(st.dof_leaf_starts[bs])
-                        db1 = int(st.dof_leaf_ends[bs])
-                        ap[r0:r1, c0:c1] = st.a_tilde_perm[da0:da1, db0:db1]
+                        ap[r0:r1, c0:c1] = st.a_tilde_perm[
+                            da0:da1,
+                            int(st.dof_leaf_starts[bs]) : int(st.dof_leaf_ends[bs]),
+                        ]
                     elif st.leaf_far_pair_eval is not None:
                         ap[r0:r1, c0:c1] = st.leaf_far_pair_eval(bt, bs)
                     else:
                         ap[r0:r1, c0:c1] = _eval_smooth_leaf_pair(st, bt, bs)
             if ex_r1 and st.r1_vecs_p is not None:
-                vp = (
-                    st.r1_vecs_p[:, pidx] * st.dof_sqrt_w_p[None, pidx]
-                    if cfg.use_weight_scaling else st.r1_vecs_p[:, pidx]
-                )
+                vp = _r1_slice(st, pidx)
                 ap = ap - st.rank1_stab_alpha * (vp.T @ vp)
-            return pidx, (0.5 * (ap + ap.T) if sym_patch else ap), osl
-
-        def _u_ov(b: int, ov: np.ndarray) -> None:
-            ov[int(st.dof_leaf_starts[b]) : int(st.dof_leaf_ends[b])] += 1.0
-
-        def _p_ov(pidx: np.ndarray, ov: np.ndarray) -> None:
-            ov[pidx] += 1.0
+            return pidx, (_sym(ap) if sym_patch else ap), osl
 
         lsw_p, lsw_i, lsw_ov, mf = _solve_schwarz_patches(
             st.n_leaves, smode, st.is_complex, dt, cfg.use_compiled_c,
-            cfg.n_threads, st.n_fine_dofs_tot, _bld_l, _u_ov, _p_ov,
+            cfg.n_threads, st.n_fine_dofs_tot, _bld_l,
+            lambda b, ov: ov.__setitem__(
+                slice(int(st.dof_leaf_starts[b]), int(st.dof_leaf_ends[b])),
+                ov[int(st.dof_leaf_starts[b]) : int(st.dof_leaf_ends[b])] + 1.0,
+            ),
+            lambda pidx, ov: ov.__setitem__(pidx, ov[pidx] + 1.0),
             np.empty(0, np.int64),
         )
         if set_mask:
@@ -520,10 +494,9 @@ def _build_hat_level(
     sm = (np.abs(dg) > 1e-9 * max(mdg, 1.0)) & (ecn > 1e-8 * max(mcn, 1.0))
     dgi = np.where(sm, 1.0 / np.where(sm, dg, 1.0), 0.0)
     vc = st.hat_vert_coords[lev]
-    nv = int(vc.shape[0])
-    nip, nix = as_i32(nh.indptr), as_i32(nh.indices)
+    nv, nip, nix = int(vc.shape[0]), as_i32(nh.indptr), as_i32(nh.indices)
     ndt = np.ascontiguousarray(nh.data, st.dt)
-    vsg, vsi, mkv = [], [], 1
+    vsg, vsi, mkv, ua = [], [], 1, np.zeros(0, np.int64)
     if nv > 0:
         vcs = vc - np.min(vc, axis=0)[None, :]
         vk = _unique_grid_vertex_keys(vcs, int(np.max(vcs)) + 2)
@@ -532,10 +505,8 @@ def _build_hat_level(
         stg, eng = np.concatenate(([0], sp)), np.concatenate((sp, [nv]))
         szg = eng - stg
         sng = np.nonzero(szg == 1)[0]
-        ua = (
-            np.sort(ov[stg[sng]].astype(np.int64))
-            if sng.size > 0 else np.zeros(0, np.int64)
-        )
+        if sng.size > 0:
+            ua = np.sort(ov[stg[sng]].astype(np.int64))
         for mi in np.nonzero(szg > 1)[0]:
             grp = np.sort(ov[int(stg[mi]) : int(eng[mi])].astype(np.int64))
             kv = int(grp.size)
@@ -549,12 +520,9 @@ def _build_hat_level(
                     bv[ri, ok] = ndt[p0 + pv[ok]]
             vsg.append(grp)
             vsi.append(
-                _safe_invert_small_block(bv, symmetrize=False)
-                if st.is_complex
-                else _safe_invert_spd_pinv_block(0.5 * (bv + bv.T), rtol=1e-8)
+                _safe_invert_small_block(bv, symmetrize=False) if st.is_complex
+                else _safe_invert_spd_pinv_block(_sym(bv), rtol=1e-8)
             )
-    else:
-        ua = np.zeros(0, np.int64)
     uinv = (
         np.ascontiguousarray(dgi[ua], st.dt) if ua.size > 0 else np.zeros(0, st.dt)
     )
@@ -563,9 +531,8 @@ def _build_hat_level(
         spl = np.array([int(g.size) for g in vsg], np.int32)
         sgo = np.zeros(nsp + 1, np.int32)
         np.cumsum(spl, out=sgo[1:])
-        sgv, sio = as_i32(np.concatenate(vsg)), np.zeros(nsp, np.int64)
-        if nsp > 1:
-            np.cumsum(spl[:-1].astype(np.int64) ** 2, out=sio[1:])
+        sgv = as_i32(np.concatenate(vsg))
+        sio = _cumsum_offs(spl.astype(np.int64) ** 2)
         sid = np.ascontiguousarray(np.concatenate([x.ravel() for x in vsi]), st.dt)
     else:
         sgo, sgv, sio, sid = (
@@ -597,21 +564,9 @@ def _eval_coarse_pair_fallback(
             np.ix_(st.box_node_idx[lev][bt], st.box_node_idx[lev][bs])
         ]
         return st.fine_to_lev_q[lev][bt].T @ sub @ st.fine_to_lev_q[lev][bs]
-    ta, sa = np.array([bt], np.int64), np.array([bs], np.int64)
-    r1 = None if st.r1_levels is None else st.r1_levels[lev]
-    if st.is_vec:
-        bf = _eval_vec_l2_at_level(st, lev, ta, sa)
-    else:
-        bf = _eval_list2_blocks_batched(
-            st.skel_coords_levels[lev], st.mono_levels[lev],
-            st.mono_src_levels[lev], st.dip_levels[lev], ta, sa, st.spec,
-            complex(st.beta), complex(st.gamma), st.dt,
-            hypersingular_curl_m=(
-                None if st.curl_levels is None else st.curl_levels[lev]
-            ),
-            rank1_vec_levels=r1, rank1_alpha=st.rank1_stab_alpha,
-        )
-    return bf[0, :rt, :rs]
+    return _eval_l2_at_level(
+        st, lev, np.array([bt], np.int64), np.array([bs], np.int64), use_c=True,
+    )[0, :rt, :rs]
 
 
 def _build_energy_detail(
@@ -642,10 +597,9 @@ def _build_energy_detail(
                 ach[r0:r1, c0:c1] = l1_map[(ct, cs)]
         pdet.append((
             np.asarray(bl, np.int64), np.asarray(ml, np.int64),
-            _safe_invert_spd_block(0.5 * (ach + ach.T)), pm,
+            _safe_invert_spd_block(_sym(ach)), pm,
         ))
-    cl = []
-    pof = tl.parent_of
+    cl, pof = [], tl.parent_of
     if pof is not None:
         for kp in range(tl.n_list1_pairs):
             bt, bs = int(tl.list1_tgt[kp]), int(tl.list1_src[kp])
@@ -665,7 +619,7 @@ def _build_energy_detail(
                 np.concatenate([
                     np.arange(rt, dtype=np.int64), np.arange(rs, dtype=np.int64),
                 ]),
-                _safe_invert_spd_block(0.5 * (acr + acr.T)),
+                _safe_invert_spd_block(_sym(acr)),
             ))
     return tuple(pdet), tuple(cl)
 
@@ -716,8 +670,7 @@ def _stage4b(st: SimpleNamespace) -> None:
                 (int(tl.list2_tgt[k]), int(tl.list2_src[k])): l2bl[
                     k, : int(rks[int(tl.list2_tgt[k])]),
                     : int(rks[int(tl.list2_src[k])]),
-                ]
-                for k in range(int(l2bl.shape[0]))
+                ] for k in range(int(l2bl.shape[0]))
             }
             sc: list[list[int]] = [[] for _ in range(nb)]
             if st.want_strong_l1:
@@ -796,15 +749,13 @@ def _stage4b(st: SimpleNamespace) -> None:
                     (np.asarray(bl_, np.int64), np.asarray(ml_, np.int64)), ap, osl,
                 )
 
-            def _cu_ov(b: int, ov: np.ndarray, _rks: np.ndarray = rks) -> None:
-                ov[b, : int(_rks[b])] += 1.0
-
-            def _cp_ov(pidx: tuple[np.ndarray, np.ndarray], ov: np.ndarray) -> None:
-                ov[pidx[0], pidx[1]] += 1.0
-
             cswp, cswi, cswov, cmask = _solve_schwarz_patches(
                 nb, st.schwarz_mode, st.is_complex, dt, cfg.use_compiled_c,
-                cfg.n_threads, (nb, rp), _bld_c, _cu_ov, _cp_ov,
+                cfg.n_threads, (nb, rp), _bld_c,
+                lambda b, ov, _r=rks: ov.__setitem__(
+                    (b, slice(0, int(_r[b]))), ov[b, : int(_r[b])] + 1.0,
+                ),
+                lambda p, ov: ov.__setitem__((p[0], p[1]), ov[p[0], p[1]] + 1.0),
                 (np.empty(0, np.int64), np.empty(0, np.int64)),
             )
             if st.want_strong_l1:
@@ -830,16 +781,12 @@ def _stage4b(st: SimpleNamespace) -> None:
             np.zeros(0, np.int64) if imfv else tl.list2_tgt,
             np.zeros(0, np.int64) if imfv else tl.list2_src, nb, nb, rp, rp,
         )
-        r_bsr = p_bsr = None
-        if lev > 0:
-            tm, clt = st.transfer_levels[lev], tree.levels[lev - 1]
-            pofc = clt.parent_of
-            nc_t, rc_t = clt.n_boxes, st.r_pad_list[lev - 1]
-            cix = np.arange(nc_t, dtype=np.int64)
-            r_bsr = _build_bsr_from_box_pairs(tm, pofc, cix, nb, nc_t, rp, rc_t)
-            p_bsr = _build_bsr_from_box_pairs(
-                np.swapaxes(tm, -1, -2), cix, pofc, nc_t, nb, rc_t, rp,
-            )
+        r_bsr, p_bsr = (
+            _pair_rp_bsr(
+                st.transfer_levels[lev], tree.levels[lev - 1].parent_of, nb,
+                tree.levels[lev - 1].n_boxes, rp, st.r_pad_list[lev - 1],
+            ) if lev > 0 else (None, None)
+        )
         if st.use_hat:
             hl, np_ = _build_hat_level(st, lev, nb, rp, l1_bsr)
             npr += np_
@@ -873,19 +820,12 @@ def _stage4b(st: SimpleNamespace) -> None:
                             st.fine_to_lev_q[lev][bte].T
                             @ sub @ st.fine_to_lev_q[lev][bse]
                         )
-                exop = 0.5 * (em + em.T) if st.sym_enforce else em
+                exop = _sym(em) if st.sym_enforce else em
             elif lev > 0:
-                jm, clt2 = st.skel_j_levels[lev], tree.levels[lev - 1]
-                pof2 = clt2.parent_of
-                nc2, sc2, sp2 = (
-                    clt2.n_boxes, st.s_pad_list[lev - 1], st.s_pad_list[lev],
-                )
-                cix2 = np.arange(nc2, dtype=np.int64)
-                sr_bsr = _build_bsr_from_box_pairs(
-                    jm, pof2, cix2, nb, nc2, sp2, sc2,
-                )
-                sp_bsr = _build_bsr_from_box_pairs(
-                    np.swapaxes(jm, -1, -2), cix2, pof2, nc2, nb, sc2, sp2,
+                sr_bsr, sp_bsr = _pair_rp_bsr(
+                    st.skel_j_levels[lev], tree.levels[lev - 1].parent_of, nb,
+                    tree.levels[lev - 1].n_boxes, st.s_pad_list[lev],
+                    st.s_pad_list[lev - 1],
                 )
                 nsl = (abs(st.gamma) > 0.0) or (st.curl_levels is not None)
                 ndl = abs(st.beta) > 0.0
@@ -961,28 +901,25 @@ def _stage5_and_6(st: SimpleNamespace) -> Any:
                 int(bot.dof_starts[bs]) : int(bot.dof_ends[bs]),
             ] += bl[kp, : int(bot.ranks[bt]), : int(bot.ranks[bs])]
     if st.sym_enforce:
-        ab = 0.5 * (ab + ab.T)
+        ab = _sym(ab)
     hb_pinv = bb_pinv = None
     brd = 0
     if st.use_hat:
         hlb = st.hat_levels_out[-1]
         ebd = hlb.e_mat[bbi * bot.r_pad + bmi, :].toarray()
         abh = ebd.T @ ab @ ebd
-        if st.sym_enforce:
-            hb_pinv = _safe_invert_spd_pinv_block(0.5 * (abh + abh.T))
-        else:
-            pinv_raw: Any = sla.pinv(abh, rtol=1e-11, check_finite=False)
-            hb_pinv = np.asarray(pinv_raw, dtype=dt)
+        hb_pinv = (
+            _safe_invert_spd_pinv_block(_sym(abh)) if st.sym_enforce
+            else np.asarray(sla.pinv(abh, rtol=1e-11, check_finite=False), dtype=dt)
+        )
         nbot, blu = hlb.n_verts, (np.eye(1, dtype=dt), np.zeros(1, dtype=np.int32))
     else:
         nbot, blu = nbb, sla.lu_factor(ab, overwrite_a=False, check_finite=False)
         du = np.abs(np.diag(blu[0]))
         if du.size > 0 and float(np.min(du)) < 1e-10 * max(float(np.max(du)), 1e-30):
             if st.sym_enforce and not st.is_complex:
-                ev = sla.eigvalsh(ab, check_finite=False)
-                brd = int(np.sum(
-                    np.abs(ev) <= 1e-10 * max(float(np.max(np.abs(ev))), 1e-30)
-                ))
+                ev = np.abs(sla.eigvalsh(ab, check_finite=False))
+                brd = int(np.sum(ev <= 1e-10 * max(float(np.max(ev)), 1e-30)))
                 bb_pinv = _safe_invert_spd_pinv_block(ab, rtol=1e-10)
             else:
                 sv = np.asarray(sla.svdvals(ab, check_finite=False), np.float64)
@@ -1046,9 +983,9 @@ def _stage5_and_6(st: SimpleNamespace) -> Any:
         "nodes": st.pts, "normals": st.nrms, "weights": st.wts, "spec": st.spec,
         "alpha": st.alpha, "beta": st.beta, "gamma": st.gamma, "config": cfg,
         "tree": st.tree, "leaf_q_list": st.leaf_q_list,
-        "leaf_d0_inv": st.leaf_d0_inv,
-        "levels": ol, "bottom_lu": blu, "bottom_active_map": (bbi, bmi), "stats": ds,
-        "is_complex": st.is_complex, "fine_matvec": st.fine_matvec,
+        "leaf_d0_inv": st.leaf_d0_inv, "levels": ol, "bottom_lu": blu,
+        "bottom_active_map": (bbi, bmi), "stats": ds, "is_complex": st.is_complex,
+        "fine_matvec": st.fine_matvec,
         "leaf_d0_blocks": (
             st.leaf_d0_blocks if (st.want_sgs or st.use_energy_ortho) else None
         ),
@@ -1080,19 +1017,20 @@ def _stage5_and_6(st: SimpleNamespace) -> Any:
             else _estimate_spd_smoother_omega
         )
         sdir: Any = "sym" if usu else "forward"
-        if st.use_hat:
-            for lc in range(len(obj.hat_levels) - 1):
-                if obj.hat_levels[lc].n_verts > 0:
-                    obj._coarse_sym_omegas[lc] = efn(
-                        obj.hat_levels[lc].n_verts,
-                        lambda x, _l=lc: obj.apply_hat_level_operator(_l, x),
-                        lambda x, _l=lc, _d=sdir: obj._apply_hat_smoother(
-                            _l, x, direction=_d, omega=1.0,
-                        ),
-                        float(cfg.omega), seed=1729 + lc,
-                    )
-        else:
-            for lc in range(len(obj.levels) - 1):
+        n_lv = len(obj.hat_levels) if st.use_hat else len(obj.levels)
+        for lc in range(n_lv - 1):
+            if st.use_hat:
+                if obj.hat_levels[lc].n_verts <= 0:
+                    continue
+                obj._coarse_sym_omegas[lc] = efn(
+                    obj.hat_levels[lc].n_verts,
+                    lambda x, _l=lc: obj.apply_hat_level_operator(_l, x),
+                    lambda x, _l=lc, _d=sdir: obj._apply_hat_smoother(
+                        _l, x, direction=_d, omega=1.0,
+                    ),
+                    float(cfg.omega), seed=1729 + lc,
+                )
+            else:
                 lvc = obj.levels[lc]
                 if lvc.total_dofs <= 0:
                     continue
@@ -1127,13 +1065,14 @@ def _stage5_and_6(st: SimpleNamespace) -> Any:
                 obj._apply_hat_fine_smoother if st.use_hat
                 else obj._apply_leaf_smoother
             )
-            ld_: Any = "sym" if st.use_hat else sdir
             obj._leaf_sym_omega = efn(
                 obj.n_fine_dofs,
                 lambda xp: (
                     obj._sqrt_w * fmv(obj._inv_sqrt_w * xp[obj._dof_inv_perm])
                 )[obj._dof_perm],
-                lambda xp, _f=sf_, _d=ld_: _f(xp, direction=_d, omega=1.0),
+                lambda xp, _f=sf_, _d=("sym" if st.use_hat else sdir): _f(
+                    xp, direction=_d, omega=1.0,
+                ),
                 float(cfg.omega), max_steps=12, seed=1728,
             )
     obj.stats = OctreeMultigridStats(**{
@@ -1171,21 +1110,7 @@ def assemble_from_leaf_near_blocks(
     surface_component_ids: np.ndarray | None = None,
 ) -> Any:
     """Build the complete multilevel orthonormal or trilinear-hat hierarchy."""
-    st = SimpleNamespace(
-        cls=cls, nodes=nodes, normals=normals, weights=weights, spec=spec,
-        alpha=alpha, beta=beta, gamma=gamma, config=config, tree=tree,
-        t_tree_ms=t_tree_ms, leaf_near_builder=leaf_near_builder,
-        is_complex=is_complex, r_rcip_leaf_blocks=r_rcip_leaf_blocks,
-        exact_galerkin_matrix=exact_galerkin_matrix, fine_matvec=fine_matvec,
-        leaf_hypersingular_curl_builder=leaf_hypersingular_curl_builder,
-        rank1_stab_vec=rank1_stab_vec, rank1_stab_alpha=rank1_stab_alpha,
-        leaf_far_pair_eval=leaf_far_pair_eval,
-        leaf_pair_norms_getter=leaf_pair_norms_getter,
-        eff_max_bottom_dofs=eff_max_bottom_dofs, fine_near_csr=fine_near_csr,
-        node_elem=node_elem, element_neighbors=element_neighbors,
-        node_neighbors=node_neighbors, surface_component_ids=surface_component_ids,
-        box_node_idx=[],
-    )
+    st = SimpleNamespace(**locals(), box_node_idx=[])
     _stage0_and_1a(st)
     _stage1b(st)
     _stage2_and_3(st)

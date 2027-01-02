@@ -21,11 +21,13 @@ from volumential.fmm.compressed_bbq import (
     IntrinsicPatchSurface,
     KernelFamily,
     PolarDuffyQuadratureReference,
-    eval_windowed_kernel,
     greens_boundary_data_3d,
     make_wavy_torus_patch_surface,
 )
-from volumential.fmm.fast_surface_bie._backend import NearBackendMode
+from volumential.fmm.fast_surface_bie._backend import (
+    NearBackendMode,
+    _eval_combined_greens_3d,
+)
 from volumential.fmm.fast_surface_bie.far_field import (
     CompiledFarFieldDirect,
     CompiledSurfaceBIEOperator,
@@ -48,8 +50,8 @@ def make_smooth_torus_patch_surface(
         n_u=n_u, n_v=n_v, quad_order=quad_order, major_radius=major_radius,
         minor_radius=minor_radius, wave_amp=0.0, wave_m=1, wave_n=1,
     )
-    nm = f"smooth_torus_R{major_radius:g}_r{minor_radius:g}"
-    return replace(surf, name=f"{nm}_{n_u}x{n_v}_q{quad_order}")
+    nm = f"smooth_torus_R{major_radius:g}_r{minor_radius:g}_{n_u}x{n_v}"
+    return replace(surf, name=f"{nm}_q{quad_order}")
 
 
 @dataclass(frozen=True)
@@ -70,19 +72,6 @@ class SurfaceBIEGMRESResult:
     solution: np.ndarray
 
 
-def _run_right_precond_gmres(
-    n: int, is_complex: bool, apply_fn: Any, rhs: np.ndarray, *,
-    preconditioner: Any = None, tol: float = 1e-10, restart: int = 50,
-    maxiter: int = 200,
-) -> tuple[int, float, list[float], np.ndarray, np.ndarray, float]:
-    """Run right-preconditioned GMRES returning ``(info, ms, hist, x, b, bn)``."""
-    info, ms, hist, x, b, bn, _ = run_right_precond_gmres(
-        n, is_complex, apply_fn, rhs, preconditioner=preconditioner,
-        tol=tol, restart=restart, maxiter=maxiter,
-    )
-    return info, ms, hist, x, b, bn
-
-
 def solve_surface_bie_gmres(
     bie_op: CompiledSurfaceBIEOperator, rhs: np.ndarray, *,
     preconditioner: TwoLevelCoarseBIEPreconditioner | None = None,
@@ -90,7 +79,7 @@ def solve_surface_bie_gmres(
 ) -> SurfaceBIEGMRESResult:
     """Solve a second-kind surface BIE via right-preconditioned GMRES."""
     bie_op.reset_timers()
-    info, ms, hist, x_sol, b, b_norm = _run_right_precond_gmres(
+    info, ms, hist, x_sol, b, b_norm, _ = run_right_precond_gmres(
         bie_op.surface.n_nodes, bie_op.is_complex, bie_op.matvec, rhs,
         preconditioner=preconditioner, tol=tol, restart=restart, maxiter=maxiter,
     )
@@ -111,25 +100,15 @@ def _eval_direct_potential_at_targets(
     kernel_family: KernelFamily, param: float,
     beta_dl: complex | float, gamma_sl: complex | float,
 ) -> np.ndarray:
-    """Evaluate smooth off-surface layer potential at well-separated targets."""
-    sw = density * surface.quad_weights
-    diff = targets[:, None, :] - surface.nodes[None, :, :]
     is_c = (
         kernel_family == "helmholtz" or complex(beta_dl).imag != 0.0
         or complex(gamma_sl).imag != 0.0 or bool(np.iscomplexobj(density))
     )
-    out = np.zeros(len(targets), dtype=np.complex128 if is_c else np.float64)
-    for coeff, kind, nrm in (
-        (beta_dl, "double", surface.normals[None, :, :]),
-        (gamma_sl, "single", None),
-    ):
-        if abs(coeff) > 0.0:
-            cv: Any = complex(coeff) if is_c else float(complex(coeff).real)
-            spec_k: Any = BBQKernelSpec(kernel_family, kind, param)  # pyright: ignore[reportArgumentType]
-            out = out + cv * (
-                eval_windowed_kernel(diff, nrm, spec_k, part="full") @ sw
-            )
-    return out
+    return _eval_combined_greens_3d(
+        targets[:, None, :] - surface.nodes[None, :, :],
+        surface.normals[None, :, :], family=kernel_family, param=param,
+        beta_dl=beta_dl, gamma_sl=gamma_sl, is_complex=is_c,
+    ) @ (density * surface.quad_weights)
 
 
 @dataclass(frozen=True)
@@ -175,7 +154,7 @@ class CompiledNearFieldBenchmark:
     speedup_hybrid_row_id_vs_python: float
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize benchmark record into a JSON-compatible dictionary."""
+        """Serialize benchmark metrics as a plain dictionary."""
         return asdict(self)
 
 
@@ -205,7 +184,6 @@ def benchmark_compiled_near_field(
     p_d, p_id, p_uv = (
         float(np.linalg.norm(y - y_py) / rn) for y in (y_d, y_id, y_uv)
     )
-
     far_dl = CompiledFarFieldDirect.from_operator(op)
     if spec.family == "laplace" and spec.is_double and op_sl_for_greens is None:
         ones = np.ones(surface.n_nodes)
@@ -219,10 +197,11 @@ def benchmark_compiled_near_field(
             op_sl_for_greens, low_rank_format="row_id",
             dense_breakeven=dense_breakeven,
         )
-        sl_far = CompiledFarFieldDirect.from_operator(op_sl_for_greens)
         s_val = (
             sl_nf.apply(dudn_bd, n_threads=n_threads)
-            + sl_far.apply(dudn_bd, n_threads=n_threads)
+            + CompiledFarFieldDirect.from_operator(op_sl_for_greens).apply(
+                dudn_bd, n_threads=n_threads
+            )
         )
         d_val = y_id + far_dl.apply(u_bd, n_threads=n_threads)
         pde_err = float(
@@ -231,9 +210,7 @@ def benchmark_compiled_near_field(
         )
     else:
         pde_err = p_id
-
-    n_py = max(1, min(n_applies, 5))
-    t0 = time.perf_counter()
+    n_py, t0 = max(1, min(n_applies, 5)), time.perf_counter()
     for _ in range(n_py):
         op.apply_near(u_bd)
     py_20 = (time.perf_counter() - t0) * 1e3 * (20.0 / float(n_py))
@@ -303,31 +280,28 @@ class PreconditionedGMRESBenchmark:
     solve_only_speedup: float
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize GMRES comparison record to a JSON-compatible dictionary."""
+        """Serialize benchmark metrics as a plain dictionary."""
         return asdict(self)
 
 
 def _default_source_and_test_points(
     surface: IntrinsicPatchSurface, *, exterior_bvp: bool
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Select well-separated source and verification points for ``surface``."""
-    nodes = surface.nodes
-    mr = float(np.max(np.linalg.norm(nodes, axis=-1)))
-    d0 = float(np.min(np.linalg.norm(nodes, axis=-1)))
-    mid = surface.n_b // 2
+    nodes, mid = surface.nodes, surface.n_b // 2
+    norms = np.linalg.norm(nodes, axis=-1)
+    mr, d0 = float(np.max(norms)), float(np.min(norms))
     if not exterior_bvp:
         src = np.array([2.1 * mr, -1.6 * mr, 1.9 * mr])
         if "torus" in surface.name:
             rm = float(np.mean(np.hypot(nodes[:, 0], nodes[:, 1])))
             th = np.array([0.2, 1.8, 3.5, 5.1])
             return src, np.stack(
-                [rm * np.cos(th), rm * np.sin(th), np.zeros_like(th)], axis=-1
+                [rm * np.cos(th), rm * np.sin(th), np.zeros_like(th)], -1
             )
         if d0 > 0.25 * mr:
-            s = 0.15 * d0
-            return src, np.array([
-                [0.0, 0.0, 0.0], [s, -0.5 * s, 0.3 * s],
-                [-0.6 * s, 0.8 * s, -0.4 * s], [0.3 * s, 0.4 * s, 0.9 * s],
+            return src, (0.15 * d0) * np.array([
+                [0.0, 0.0, 0.0], [1.0, -0.5, 0.3],
+                [-0.6, 0.8, -0.4], [0.3, 0.4, 0.9],
             ])
         st = min(0.35 * surface.mean_panel_h, 0.12 * mr)
         return src, np.stack([
@@ -341,14 +315,14 @@ def _default_source_and_test_points(
         src = np.array([rm * math.cos(th0), rm * math.sin(th0), 0.0])
         if float(np.min(np.linalg.norm(nodes - src[None, :], axis=-1))) < 0.08 * mr:
             src = p0 - 0.15 * mr * n0
-    elif d0 > 0.25 * mr:
-        src = np.array([0.12 * d0, -0.09 * d0, 0.11 * d0])
     else:
-        src = p0 - 0.1 * mr * n0
-    t_pts = mr * np.array([
+        src = (
+            np.array([0.12 * d0, -0.09 * d0, 0.11 * d0])
+            if d0 > 0.25 * mr else (p0 - 0.1 * mr * n0)
+        )
+    return src, mr * np.array([
         [2.2, 0.3, -0.4], [-1.9, 1.5, 0.6], [0.5, -2.1, 1.2], [-0.8, -0.9, -2.0]
     ])
-    return src, t_pts
 
 
 def benchmark_two_level_gmres(
@@ -363,34 +337,29 @@ def benchmark_two_level_gmres(
     alpha: complex | float = 0.5 if is_cfie else -0.5
     beta: complex | float = 1.0
     gamma: complex | float = -1j * max(float(param), 1.0) if is_cfie else 0.0
-    if op_dl is None:
-        cfg_d = CompressedBBQConfig(
-            kernel=BBQKernelSpec(kernel_family, "double", param),
-            tol=tol, windowed_dmk=False,
+
+    def _mk(layer: Any) -> CompressedBBQOperator:
+        return CompressedBBQOperator(
+            surface, CompressedBBQConfig(
+                kernel=BBQKernelSpec(kernel_family, layer, param),
+                tol=tol, windowed_dmk=False,
+            ),
         )
-        op_dl = CompressedBBQOperator(surface, cfg_d)
-    if is_cfie and op_sl is None:
-        cfg_s = CompressedBBQConfig(
-            kernel=BBQKernelSpec(kernel_family, "single", param),
-            tol=tol, windowed_dmk=False,
-        )
-        op_sl = CompressedBBQOperator(surface, cfg_s)
+
+    op_dl = _mk("double") if op_dl is None else op_dl
+    op_s = (_mk("single") if op_sl is None else op_sl) if is_cfie else None
     src_pt, test_pts = _default_source_and_test_points(surface, exterior_bvp=is_cfie)
     se = BBQKernelSpec(kernel_family, "single", param)
     rhs_u, _ = greens_boundary_data_3d(surface.nodes, surface.normals, se, src_pt)
     u_ex, _ = greens_boundary_data_3d(test_pts, np.zeros_like(test_pts), se, src_pt)
-
     bie_op = CompiledSurfaceBIEOperator(
-        alpha=alpha, op_dl=op_dl, beta=beta, op_sl=op_sl if is_cfie else None,
-        gamma=gamma, near_mode=near_mode, n_threads=n_threads,
+        alpha=alpha, op_dl=op_dl, beta=beta, op_sl=op_s, gamma=gamma,
+        near_mode=near_mode, n_threads=n_threads,
     )
-    ru = solve_surface_bie_gmres(
-        bie_op, rhs_u, preconditioner=None, tol=tol, maxiter=maxiter
-    )
+    ru = solve_surface_bie_gmres(bie_op, rhs_u, tol=tol, maxiter=maxiter)
     pc = TwoLevelCoarseBIEPreconditioner(
-        alpha=alpha, op_dl=op_dl, beta=beta, op_sl=op_sl if is_cfie else None,
-        gamma=gamma, q_coarse=q_coarse, use_self_smoother=use_self_smoother,
-        n_threads=n_threads,
+        alpha=alpha, op_dl=op_dl, beta=beta, op_sl=op_s, gamma=gamma,
+        q_coarse=q_coarse, use_self_smoother=use_self_smoother, n_threads=n_threads,
     )
     rp = solve_surface_bie_gmres(
         bie_op, rhs_u, preconditioner=pc, tol=tol, maxiter=maxiter

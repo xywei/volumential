@@ -66,15 +66,14 @@ class CornerVCycleComparisonResult:
 
 def _solve_rcip_mg_pair(
     mat: np.ndarray, rhs: np.ndarray, pts: np.ndarray, nrm: np.ndarray,
-    wts: np.ndarray, spec: MultigridKernelSpec, *, max_leaf: int,
-    max_bot: int, list2_mode: Literal["skeleton", "exact_galerkin"],
-    tol: float, maxiter: int, r_blks: Any = None,
+    wts: np.ndarray, spec: MultigridKernelSpec, *, max_leaf: int, max_bot: int,
+    list2_mode: Literal["skeleton", "exact_galerkin"], tol: float, maxiter: int,
+    r_blks: Any = None,
 ) -> tuple[Any, Any, OctreeBIEMultigrid]:
     ru = solve_bie_gmres_mg(lambda v: mat @ v, rhs, tol=tol, maxiter=maxiter)
     mg = OctreeBIEMultigrid.from_matrix(
-        mat, nodes=pts, normals=nrm, weights=wts, spec=spec, alpha=1.0,
-        beta=-2.0, r_rcip_blocks=r_blks,
-        config=OctreeMultigridConfig(
+        mat, nodes=pts, normals=nrm, weights=wts, spec=spec, alpha=1.0, beta=-2.0,
+        r_rcip_blocks=r_blks, config=OctreeMultigridConfig(
             poly_degree=2, max_leaf_nodes=max_leaf, max_bottom_dofs=max_bot,
             max_tree_depth=5, min_coarse_levels=2, list2_mode=list2_mode,
         ),
@@ -83,6 +82,24 @@ def _solve_rcip_mg_pair(
         lambda v: mat @ v, rhs, preconditioner=mg, tol=tol, maxiter=maxiter,
     )
     return ru, rm, mg
+
+
+def _rcip_3d_result(
+    geom: str, pde: str, param: float, n_sub: int, dof_key: str, n_dofs: int,
+    n_fine: int, ru: Any, rm: Any, mg: OctreeBIEMultigrid,
+    um: Any, ue: Any, **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "geometry": geom, "pde": pde, "param": float(param), "n_sub": int(n_sub),
+        dof_key: int(n_dofs), "n_fine_equiv_dofs": int(n_fine),
+        "unprecond_iters": int(ru.n_iterations),
+        "rcip_vcycle_iters": int(rm.n_iterations),
+        "rcip_vcycle_converged": bool(rm.converged),
+        "rcip_vcycle_levels": int(mg.stats.n_coarse_levels),
+        "rcip_vcycle_setup_ms": float(mg.stats.total_setup_ms),
+        "rcip_vcycle_rel_res": float(rm.final_rel_residual),
+        "err_interior": float(abs(um - ue) / max(abs(ue), 1e-30)), **extra,
+    }
 
 
 def build_2d_graded_corner_bie(
@@ -97,14 +114,13 @@ def build_2d_graded_corner_bie(
         for c in curve.corners for sa, sb in pairwise(edges)
     ]
     pts, nrm = np.vstack([s[0] for s in sh]), np.vstack([s[1] for s in sh])
-    wts = np.concatenate([s[2] for s in sh])
-    crv = np.concatenate([s[3] for s in sh])
+    wts, crv = np.concatenate([s[2] for s in sh]), np.concatenate([s[3] for s in sh])
     k_m = dlp_kernel_2d(pts, pts, nrm, pde=pde, param=param, curvature_diag=crv)
-    a_f = np.eye(pts.shape[0], dtype=dt) - 2.0 * (k_m * wts[None, :])
-    rhs = -2.0 * free_space_green_2d(
-        pts, curve.exterior_source, pde=pde, param=param,
+    return (
+        np.eye(pts.shape[0], dtype=dt) - 2.0 * (k_m * wts[None, :]),
+        -2.0 * free_space_green_2d(pts, curve.exterior_source, pde=pde, param=param),
+        pts, nrm, wts,
     )
-    return a_f, rhs, pts, nrm, wts
 
 
 def build_2d_rcip_compressed_bie(
@@ -141,10 +157,11 @@ def build_2d_rcip_compressed_bie(
                 )
                 a_c[slice(i * ncp, (i + 1) * ncp), sj] += k_ij @ rj
     pts, nrm, wts = np.vstack(cp), np.vstack(cn), np.concatenate(cw)
-    rhs = -2.0 * free_space_green_2d(
-        pts, curve.exterior_source, pde=pde, param=param,
+    return (
+        a_c,
+        -2.0 * free_space_green_2d(pts, curve.exterior_source, pde=pde, param=param),
+        pts, nrm, wts, r_blks,
     )
-    return a_c, rhs, pts, nrm, wts, r_blks
 
 
 def run_2d_corner_vcycle_comparison(
@@ -202,10 +219,11 @@ def _eval_lens_surface_grid(
     p_u: int, *, x_src: np.ndarray | None = None, pde: str = "laplace",
     param: float = 0.0, dtype: Any = np.float64,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    n_sh, ncm = 2 * p_u, len(coarse_ivs) * 2 * p_u
-    phi_n, dw = 2.0 * math.pi * np.arange(n_phi) / n_phi, 2.0 * math.pi / n_phi
-    pts, nrm = np.zeros((n_phi, ncm, 3)), np.zeros((n_phi, ncm, 3))
-    wts = np.zeros((n_phi, ncm))
+    n_sh, ncm, dw = 2 * p_u, len(coarse_ivs) * 2 * p_u, 2.0 * math.pi / n_phi
+    phi_n = dw * np.arange(n_phi)
+    pts, nrm, wts = (
+        np.zeros((n_phi, ncm, 3)), np.zeros((n_phi, ncm, 3)), np.zeros((n_phi, ncm)),
+    )
     rhs = np.zeros((n_phi, ncm), dtype=dtype) if x_src is not None else None
     for i, (ua, ub) in enumerate(coarse_ivs):
         un, wn = gl_panel(p_u, ua, ub)
@@ -232,8 +250,7 @@ def run_3d_lens_rcip_vcycle(
     lens = SphericalLens3D(half_angle_deg=0.5 * float(dihedral_deg))
     dt = np.complex128 if pde == "helmholtz" else np.float64
     u_edge, caps_u = 0.5, ((0.5, 0.75), (0.75, 1.0))
-    x_src = np.array([1.25, -0.75, 0.95])
-    n_sh, n_m = 2 * p_u, n_phi // 2 + 1
+    x_src, n_sh, n_m = np.array([1.25, -0.75, 0.95]), 2 * p_u, n_phi // 2 + 1
     p2, pw2 = _build_2side_step_ops(p_u)
 
     def _amb(ti: tuple[float, float], si: tuple[float, float]) -> np.ndarray:
@@ -245,16 +262,15 @@ def run_3d_lens_rcip_vcycle(
         dp = np.arange(nq) * wp + (0.5 * wp if same else 0.0)
         bp = np.zeros((nq, n_sh, n_sh), dtype=dt)
         for itc, ct in enumerate((+1, -1)):
-            rt, zt, _, _, _ = lens.eval_meridian(ct, ut)
+            rt, zt = lens.eval_meridian(ct, ut)[:2]
             for isc, cs in enumerate((+1, -1)):
                 rs, zs, nrs, nzs, js = lens.eval_meridian(cs, us)
-                kv = _dlp_axi_3d(
-                    rt[None, :, None], zt[None, :, None], rs[None, None, :],
-                    zs[None, None, :], nrs[None, None, :], nzs[None, None, :],
-                    dp[:, None, None], pde, param,
-                )
                 bp[:, itc * p_u : (itc + 1) * p_u, isc * p_u : (isc + 1) * p_u] = (
-                    kv * (js * ws)[None, None, :] * wp
+                    _dlp_axi_3d(
+                        rt[None, :, None], zt[None, :, None], rs[None, None, :],
+                        zs[None, None, :], nrs[None, None, :], nzs[None, None, :],
+                        dp[:, None, None], pde, param,
+                    ) * (js * ws)[None, None, :] * wp
                 )
         md = np.tensordot(
             np.exp(-1j * np.arange(n_m)[:, None] * dp[None, :]), bp, axes=([1], [0]),
@@ -288,15 +304,15 @@ def run_3d_lens_rcip_vcycle(
             r_cb[m] = schur_rcip_step(r_cb[m], kcbo[m], kocb[m], moo[m], p2, pw2)[0]
         rad *= 2.0
     eivs = [(0.0, 0.5 * u_edge), (0.5 * u_edge, u_edge)]
-    dec, dce = _grid_blk(eivs, caps_u), _grid_blk(caps_u, eivs)
-    dcap = _grid_blk(caps_u, caps_u)
+    dec, dce, dcap = (
+        _grid_blk(eivs, caps_u), _grid_blk(caps_u, eivs), _grid_blk(caps_u, caps_u),
+    )
     ecap = np.eye(len(caps_u) * n_sh, dtype=dt)
     am = np.array([
         np.block([
             [e2, -2.0 * dec[m]],
             [-2.0 * (dce[m] @ r_cb[m]), ecap - 2.0 * dcap[m]],
-        ])
-        for m in range(n_m)
+        ]) for m in range(n_m)
     ], dtype=dt)
     civs, ncm = [*eivs, *caps_u], (2 + len(caps_u)) * n_sh
     n_p = n_phi * ncm
@@ -309,13 +325,12 @@ def run_3d_lens_rcip_vcycle(
     apc = np.einsum("ik,kab,kj->iajb", fd.conj().T, af, fd, optimize=True).reshape(
         n_p, n_p,
     )
-    ap = apc.real if dt is np.float64 else apc
     spec = MultigridKernelSpec(
         family=pde, dim=3, param=float(param),  # type: ignore[arg-type]
     )
     ru, rm, mg = _solve_rcip_mg_pair(
-        ap, rp.reshape(n_p), pp.reshape(n_p, 3), np_.reshape(n_p, 3),
-        wp.reshape(n_p), spec, max_leaf=48, max_bot=192,
+        apc.real if dt is np.float64 else apc, rp.reshape(n_p), pp.reshape(n_p, 3),
+        np_.reshape(n_p, 3), wp.reshape(n_p), spec, max_leaf=48, max_bot=192,
         list2_mode="exact_galerkin", tol=tol, maxiter=150,
     )
     sh = np.fft.fft(rm.solution.reshape(n_phi, ncm), axis=0)
@@ -337,24 +352,16 @@ def run_3d_lens_rcip_vcycle(
     um = (eval_multigrid_dl_kernel(
         xi, pe.reshape(-1, 3), ne.reshape(-1, 3), spec,
     ) @ (sev.reshape(-1) * we.reshape(-1)))[0]
-    ue = free_space_green_3d(xi, x_src, pde=pde, param=param)[0]
     ref = _solve_3d_lens_recursive_rcip(
         lens, pde=pde, param=param, n_phi=n_phi, p_u=p_u, n_sub=n_sub,
         u_edge=u_edge, caps_u=caps_u, near_edge_distance=1e-4, x_src=x_src, rtol=tol,
     )
-    return {
-        "geometry": f"spherical_lens_{dihedral_deg:g}deg", "pde": pde,
-        "param": float(param), "n_sub": int(n_sub), "n_phys_dofs": int(n_p),
-        "n_fine_equiv_dofs": int(ref.n_fine),
-        "unprecond_iters": int(ru.n_iterations),
-        "rcip_vcycle_iters": int(rm.n_iterations),
-        "rcip_vcycle_converged": bool(rm.converged),
-        "rcip_vcycle_levels": int(mg.stats.n_coarse_levels),
-        "rcip_vcycle_setup_ms": float(mg.stats.total_setup_ms),
-        "rcip_vcycle_rel_res": float(rm.final_rel_residual),
-        "err_interior": float(abs(um - ue) / max(abs(ue), 1e-30)),
-        "reference_err_interior": float(ref.err_interior),
-    }
+    return _rcip_3d_result(
+        f"spherical_lens_{dihedral_deg:g}deg", pde, param, n_sub, "n_phys_dofs",
+        n_p, ref.n_fine, ru, rm, mg, um,
+        free_space_green_3d(xi, x_src, pde=pde, param=param)[0],
+        reference_err_interior=float(ref.err_interior),
+    )
 
 
 def run_3d_cube_vertex_rcip_vcycle(
@@ -363,9 +370,7 @@ def run_3d_cube_vertex_rcip_vcycle(
 ) -> dict[str, Any]:
     """Run 3D Octree V-cycle on the RCIP-compressed 3D cube vertex system."""
     dom = make_recursive_cube_domain() if domain is None else domain
-    dt = np.complex128 if pde == "helmholtz" else np.float64
-    cache: dict[str, Any] = {}
-    comps = []
+    dt, cache, comps = np.complex128 if pde == "helmholtz" else np.float64, {}, []
     for cl in dom.clusters:
         if cl.congruence_key not in cache:
             cache[cl.congruence_key] = _compress_cluster_3d(
@@ -428,16 +433,8 @@ def run_3d_cube_vertex_rcip_vcycle(
                 ) @ sc[os_ : os_ + qo * qo]
             )[0]
             os_ += qo * qo
-    ue = free_space_green_3d(tgt, dom.exterior_source, pde=pde, param=param)[0]
-    return {
-        "geometry": dom.name, "pde": pde, "param": float(param), "n_sub": int(n_sub),
-        "n_rcip_dofs": int(cur),
-        "n_fine_equiv_dofs": int(sum(c.n_fine_cluster for c in comps)),
-        "unprecond_iters": int(ru.n_iterations),
-        "rcip_vcycle_iters": int(rm.n_iterations),
-        "rcip_vcycle_converged": bool(rm.converged),
-        "rcip_vcycle_levels": int(mg.stats.n_coarse_levels),
-        "rcip_vcycle_setup_ms": float(mg.stats.total_setup_ms),
-        "rcip_vcycle_rel_res": float(rm.final_rel_residual),
-        "err_interior": float(abs(un - ue) / max(abs(ue), 1e-30)),
-    }
+    return _rcip_3d_result(
+        dom.name, pde, param, n_sub, "n_rcip_dofs", cur,
+        sum(c.n_fine_cluster for c in comps), ru, rm, mg, un,
+        free_space_green_3d(tgt, dom.exterior_source, pde=pde, param=param)[0],
+    )

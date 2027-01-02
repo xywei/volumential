@@ -33,10 +33,13 @@ from volumential.fmm.universal_target_specific._zonal import (
     ScalarZonalTable,
     _auto_build_table_for_data,
 )
+from volumential.kernels.greens import (
+    eval_scalar_dl_grad_y,
+    eval_scalar_sl_greens,
+)
 
 
 def _out_dtype(spec: UniversalPDESpec, real_dt: np.dtype[Any]) -> np.dtype[Any]:
-    """Return output NumPy dtype matching ``(spec, real_dt)``."""
     return (
         np.dtype(np.complex64 if real_dt == np.float32 else np.complex128)
         if spec.is_complex else real_dt
@@ -46,7 +49,6 @@ def _out_dtype(spec: UniversalPDESpec, real_dt: np.dtype[Any]) -> np.dtype[Any]:
 def _split_opt_complex(
     arr: np.ndarray | None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Split optional complex array into contiguous ``(real, imag)`` views."""
     if arr is None:
         return None, None
     return as_f64(np.real(arr)).ravel(), as_f64(np.imag(arr)).ravel()
@@ -58,13 +60,11 @@ def _compute_grad_via_dispatch(
     t_off: np.ndarray, *, normals: np.ndarray | None, dipoles: np.ndarray | None,
     real_dt: np.dtype[Any],
 ) -> np.ndarray:
-    """Compute target gradient ``grad_x u(x)`` across all 11 PDEs."""
     nt, out_dt = int(t_arr.shape[0]), _out_dtype(spec, real_dt)
     if nt == 0:
         return np.zeros((0, 3, 3) if spec.is_vector else (0, 3), dtype=out_dt)
     if (
-        not spec.is_vector
-        and not (normals is not None and dipoles is not None)
+        not spec.is_vector and not (normals is not None and dipoles is not None)
         and strengths is not None
     ):
         neg_q, grad = -np.asarray(strengths), np.empty((nt, 3), dtype=out_dt)
@@ -73,8 +73,9 @@ def _compute_grad_via_dispatch(
             ed[:, d] = 1.0
             grad[:, d] = eval_scalar_fn(ed, neg_q)
         return grad
-    rad_m = float(np.mean(np.linalg.norm(s_arr - np.mean(t_arr, 0), axis=1)))
-    h = 1e-4 * max(rad_m, 0.1)
+    h = 1e-4 * max(
+        float(np.mean(np.linalg.norm(s_arr - np.mean(t_arr, 0), axis=1))), 0.1
+    )
     grad = np.zeros((nt, 3, 3) if spec.is_vector else (nt, 3), dtype=out_dt)
     for d in range(3):
         sh = np.zeros((1, 3), dtype=np.float64)
@@ -91,8 +92,6 @@ def _compute_grad_via_dispatch(
 
 @dataclass(frozen=True)
 class _EvalCtx:
-    """Bundled normalized inputs for internal UTS evaluation dispatch."""
-
     spec: UniversalPDESpec
     p: int
     c_arr: np.ndarray
@@ -101,8 +100,8 @@ class _EvalCtx:
     t_arr: np.ndarray
     s_off: np.ndarray | None
     t_off: np.ndarray
-    n_balls: int
-    n_src_shared: int
+    nb: int
+    nss: int
     normals: np.ndarray | None
     dipoles: np.ndarray | None
     nt_threads: int
@@ -111,59 +110,33 @@ class _EvalCtx:
     real_dt: np.dtype[Any]
 
 
-def _eval_helmholtz_aot(
-    aot: Any, stage: str, ctx: _EvalCtx, na: np.ndarray | None,
-    nt: int, out_dt: np.dtype[Any],
-) -> np.ndarray:
-    """Shared TS/SB complex Helmholtz StageBundle dispatch."""
-    qr, qi = _split_opt_complex(ctx.strengths)
-    dr, di = _split_opt_complex(ctx.dipoles)
-    ore, oim = np.zeros(nt), np.zeros(nt)
-    aot[stage](
-        ctx.n_balls, ctx.p, float(ctx.spec.wavenumber), ctx.c_arr, ctx.s_arr,
-        qr, qi, na, dr, di, ctx.s_off, ctx.n_src_shared, ctx.t_arr, ctx.t_off,
-        ctx.nt_threads, ore, oim,
-    )
-    return (ore + 1j * oim).astype(out_dt, copy=False)
-
-
-def _eval_rke_zonal(ctx: _EvalCtx, *, shared_ball: bool) -> np.ndarray:
-    """Shared TS/SB windowed-RKE automatic zonal table dispatch."""
-    tbl = ctx.zonal_table or _auto_build_table_for_data(
-        ctx.spec, ctx.p, ctx.c_arr, ctx.s_arr, ctx.t_arr, ctx.s_off, ctx.t_off
-    )
-    fn = (
-        AutomaticZonalExtractor.evaluate_scalar_shared_ball
-        if shared_ball else AutomaticZonalExtractor.evaluate_scalar
-    )
-    return fn(
-        tbl, ctx.s_arr, ctx.strengths, ctx.t_arr, ctx.c_arr,
-        normals=ctx.normals, dipoles=ctx.dipoles, src_offsets=ctx.s_off,
-        tgt_offsets=ctx.t_off, n_threads=ctx.nt_threads, use_c=ctx.use_c,
-    ).astype(_out_dtype(ctx.spec, ctx.real_dt), copy=False)
-
-
-def _eval_ts_values(ctx: _EvalCtx) -> np.ndarray:
-    """Internal target-specific O(p) value evaluator (fp64 or fp32)."""
+def _eval_values(ctx: _EvalCtx, *, shared_ball: bool) -> np.ndarray:
     spec, p = ctx.spec, ctx.p
     nt, out_dt = int(ctx.t_arr.shape[0]), _out_dtype(spec, ctx.real_dt)
     if spec.kind == "windowed_rke_erf":
-        return _eval_rke_zonal(ctx, shared_ball=False)
-
-    use_l = bool(ctx.use_c and native_c_available())
+        tbl = ctx.zonal_table or _auto_build_table_for_data(
+            spec, p, ctx.c_arr, ctx.s_arr, ctx.t_arr, ctx.s_off, ctx.t_off
+        )
+        return AutomaticZonalExtractor._eval_scalar(
+            tbl, ctx.s_arr, ctx.strengths, ctx.t_arr, ctx.c_arr,
+            normals=ctx.normals, dipoles=ctx.dipoles, src_offsets=ctx.s_off,
+            tgt_offsets=ctx.t_off, n_threads=ctx.nt_threads, use_c=ctx.use_c,
+            shared_ball=shared_ball,
+        ).astype(out_dt, copy=False)
     aot = _load_uts_aot_helpers() if ctx.use_c else None
     zero_dr = (
         spec.kind == "advection_diffusion"
         and float(np.linalg.norm(np.asarray(spec.drift, dtype=np.float64))) <= 1e-15
     )
-    is_poly = (
+    is_poly = not shared_ball and (
         spec.kind in (
             "laplace", "anisotropic_diffusion", "biharmonic",
             "stokes", "navier_elasticity", "fractional_laplacian",
-        )
-        or zero_dr
+        ) or zero_dr
     )
-    if (is_poly and not use_l) or (not is_poly and aot is None):
+    if (is_poly and not (ctx.use_c and native_c_available())) or (
+        not is_poly and aot is None
+    ):
         dt64 = np.complex128 if spec.is_complex else np.float64
         q_fb = (
             None if ctx.strengths is None else np.asarray(ctx.strengths, dtype=dt64)
@@ -182,164 +155,160 @@ def _eval_ts_values(ctx: _EvalCtx) -> np.ndarray:
         ).astype(out_dt, copy=False)
 
     na = None if ctx.normals is None else as_f64(ctx.normals).reshape(-1, 3)
-    par = ctx.nt_threads > 1 and ctx.n_balls >= 2
-    if par and is_poly:
-        _set_uts_omp_threads(ctx.nt_threads)
     if spec.is_vector:
         if ctx.strengths is None:
-            raise ValueError(
-                f"{spec.kind} requires force strengths of shape (N_s, 3)"
-            )
+            raise ValueError(f"{spec.kind} requires force strengths (N_s, 3)")
         if nt == 0 or ctx.s_arr.shape[0] == 0:
             return np.zeros((nt, 3), dtype=out_dt)
         c1, c2 = spec.c1_c2
-        f_arr = np.ascontiguousarray(ctx.strengths, dtype=ctx.real_dt).reshape(-1, 3)
+        if shared_ball:
+            assert aot is not None
+            ov = np.zeros((nt, 3))
+            aot.sb_elasticity(
+                ctx.nb, p, float(c1), float(c2), ctx.c_arr, ctx.s_arr,
+                as_f64(ctx.strengths).reshape(-1, 3), ctx.s_off, ctx.nss,
+                ctx.t_arr, ctx.t_off, ctx.nt_threads, ov,
+            )
+            return ov.astype(out_dt, copy=False)
+        par = ctx.nt_threads > 1 and ctx.nb >= 2
+        if par:
+            _set_uts_omp_threads(ctx.nt_threads)
         return _run_uts_poly_kernel(
-            "ts_elasticity_3d", parallel=par, has_ord1=(p >= 1),
-            n_balls=ctx.n_balls, n_src_shared=ctx.n_src_shared, s_off=ctx.s_off,
-            t_off=ctx.t_off, n_rec=p + 1, centers=ctx.c_arr, sources=ctx.s_arr,
-            targets=ctx.t_arr, forces=f_arr,
+            "ts_elasticity_3d", parallel=par, has_ord1=(p >= 1), n_balls=ctx.nb,
+            n_src_shared=ctx.nss, s_off=ctx.s_off, t_off=ctx.t_off, n_rec=p + 1,
+            centers=ctx.c_arr, sources=ctx.s_arr, targets=ctx.t_arr,
+            forces=np.ascontiguousarray(ctx.strengths, dtype=ctx.real_dt).reshape(
+                -1, 3
+            ),
             scalars=(("c1", float(c1)), ("c2", float(c2)), ("ord_f", float(p))),
             dtype=ctx.real_dt,
         )
     if spec.is_complex:
-        return _eval_helmholtz_aot(aot, "ts_helmholtz_3d", ctx, na, nt, out_dt)
+        assert aot is not None
+        qr, qi = _split_opt_complex(ctx.strengths)
+        dr, di = _split_opt_complex(ctx.dipoles)
+        ore, oim = np.zeros(nt), np.zeros(nt)
+        aot.bessel(
+            "sb_helmholtz_3d" if shared_ball else "ts_helmholtz_3d",
+            ctx.nb, p, float(spec.wavenumber), ctx.c_arr, ctx.s_arr, qr, qi, na,
+            dr, di, ctx.s_off, ctx.nss, ctx.t_arr, ctx.t_off, ctx.nt_threads,
+            ore, oim,
+        )
+        return (ore + 1j * oim).astype(out_dt, copy=False)
     if nt == 0 or ctx.s_arr.shape[0] == 0:
         return np.zeros(nt, dtype=out_dt)
+
     qa = None if ctx.strengths is None else as_f64(ctx.strengths).ravel()
     da = None if ctx.dipoles is None else as_f64(ctx.dipoles).ravel()
     hd = na is not None and da is not None
-    pc: dict[str, Any] = {
-        "parallel": par, "has_ord1": (p >= 1), "n_balls": ctx.n_balls,
-        "n_src_shared": ctx.n_src_shared, "s_off": ctx.s_off, "t_off": ctx.t_off,
-        "n_rec": max(0, p - 1),
-        "charges": (
-            np.zeros(ctx.s_arr.shape[0], dtype=ctx.real_dt) if qa is None else qa
-        ),
-        "normals": na if hd else None, "dipoles": da if hd else None,
-        "dtype": ctx.real_dt,
-    }
-    if spec.kind in ("laplace", "anisotropic_diffusion") or zero_dr:
-        if spec.kind == "anisotropic_diffusion":
-            mm = spec.whitening_matrix
-            cu, su, tu = ctx.c_arr @ mm.T, ctx.s_arr @ mm.T, ctx.t_arr @ mm.T
-            pc["normals"] = None if not hd or na is None else (na @ mm.T)
-            pref = _INV_4PI / spec.det_a_sqrt
-        else:
-            cu, su, tu, pref = ctx.c_arr, ctx.s_arr, ctx.t_arr, _INV_4PI
-        return _run_uts_poly_kernel(
-            "ts_laplace_3d", centers=cu, sources=su, targets=tu,
-            scalars=(("prefactor", float(pref)),), **pc,
-        )
-    if spec.kind == "biharmonic":
-        return _run_uts_poly_kernel(
-            "ts_biharmonic_3d", centers=ctx.c_arr, sources=ctx.s_arr,
-            targets=ctx.t_arr, **pc,
-        )
-    if spec.kind == "fractional_laplacian":
-        sc = (
-            ("lam", float(spec.fractional_lambda)),
-            ("c_s", float(spec.fractional_prefactor)),
-        )
-        return _run_uts_poly_kernel(
-            "ts_fractional_laplacian_3d", centers=ctx.c_arr, sources=ctx.s_arr,
-            targets=ctx.t_arr, scalars=sc, **pc,
-        )
-    assert aot is not None
-    out64 = np.zeros(nt)
-    com = (
-        ctx.c_arr, ctx.s_arr, qa, na, da, ctx.s_off, ctx.n_src_shared,
-        ctx.t_arr, ctx.t_off,
-    )
-    if spec.kind in ("yukawa", "advection_diffusion"):
-        bv = None if spec.kind == "yukawa" else as_f64(spec.drift)
-        kap = float(spec.kappa) if bv is None else float(np.linalg.norm(bv))
-        aot["ts_yukawa_3d"](ctx.n_balls, p, kap, *com, bv, ctx.nt_threads, out64)
-    elif spec.kind == "modified_biharmonic":
-        ol = _eval_ts_values(replace(
-            ctx, spec=UniversalPDESpec("laplace"), real_dt=np.dtype(np.float64)
-        ))
-        oy = np.zeros(nt)
-        aot["ts_yukawa_3d"](
-            ctx.n_balls, p, float(spec.kappa), *com, None, ctx.nt_threads, oy
-        )
-        out64[:] = (ol - oy) / (spec.kappa * spec.kappa)
-    return out64.astype(out_dt, copy=False)
-
-
-def _eval_sb_values(ctx: _EvalCtx) -> np.ndarray:
-    """Internal shared-ball O(p^2) value evaluator (fp64 or fp32)."""
-    spec, p = ctx.spec, ctx.p
-    nt, out_dt = int(ctx.t_arr.shape[0]), _out_dtype(spec, ctx.real_dt)
-    if spec.kind == "windowed_rke_erf":
-        return _eval_rke_zonal(ctx, shared_ball=True)
-    aot = _load_uts_aot_helpers() if ctx.use_c else None
-    if aot is None:
-        return _eval_ts_values(replace(ctx, use_c=False))
-    na = None if ctx.normals is None else as_f64(ctx.normals).reshape(-1, 3)
-    if spec.is_vector:
-        if ctx.strengths is None:
-            raise ValueError(
-                f"{spec.kind} requires force strengths of shape (N_s, 3)"
+    if is_poly:
+        par = ctx.nt_threads > 1 and ctx.nb >= 2
+        if par:
+            _set_uts_omp_threads(ctx.nt_threads)
+        pc: dict[str, Any] = {
+            "parallel": par, "has_ord1": (p >= 1), "n_balls": ctx.nb,
+            "n_src_shared": ctx.nss, "s_off": ctx.s_off, "t_off": ctx.t_off,
+            "n_rec": max(0, p - 1),
+            "charges": (
+                np.zeros(ctx.s_arr.shape[0], dtype=ctx.real_dt) if qa is None else qa
+            ),
+            "normals": na if hd else None, "dipoles": da if hd else None,
+            "dtype": ctx.real_dt,
+        }
+        if spec.kind in ("laplace", "anisotropic_diffusion") or zero_dr:
+            if spec.kind == "anisotropic_diffusion":
+                mm = spec.whitening_matrix
+                cu, su, tu = ctx.c_arr @ mm.T, ctx.s_arr @ mm.T, ctx.t_arr @ mm.T
+                pc["normals"] = None if not hd or na is None else (na @ mm.T)
+                pref = _INV_4PI / spec.det_a_sqrt
+            else:
+                cu, su, tu, pref = ctx.c_arr, ctx.s_arr, ctx.t_arr, _INV_4PI
+            return _run_uts_poly_kernel(
+                "ts_laplace_3d", centers=cu, sources=su, targets=tu,
+                scalars=(("lam", 0.5), ("c_s", float(pref))), **pc,
             )
-        ov, (c1, c2) = np.zeros((nt, 3)), spec.c1_c2
-        aot["sb_elasticity_3d"](
-            ctx.n_balls, p, float(c1), float(c2), ctx.c_arr, ctx.s_arr,
-            as_f64(ctx.strengths).reshape(-1, 3), ctx.s_off, ctx.n_src_shared,
-            ctx.t_arr, ctx.t_off, ctx.nt_threads, ov,
+        is_b = spec.kind == "biharmonic"
+        kn = "ts_biharmonic_3d" if is_b else "ts_fractional_laplacian_3d"
+        sc = (
+            (("lam", 0.5), ("c_s", -_INV_8PI)) if is_b
+            else (
+                ("lam", float(spec.fractional_lambda)),
+                ("c_s", float(spec.fractional_prefactor)),
+            )
         )
-        return ov.astype(out_dt, copy=False)
-    if spec.is_complex:
-        return _eval_helmholtz_aot(aot, "sb_helmholtz_3d", ctx, na, nt, out_dt)
-    qa = None if ctx.strengths is None else as_f64(ctx.strengths).ravel()
-    da = None if ctx.dipoles is None else as_f64(ctx.dipoles).ravel()
+        return _run_uts_poly_kernel(
+            kn, centers=ctx.c_arr, sources=ctx.s_arr, targets=ctx.t_arr,
+            scalars=sc, **pc,
+        )
+
+    assert aot is not None
     out = np.zeros(nt)
     com = (
-        ctx.c_arr, ctx.s_arr, qa, na, da, ctx.s_off, ctx.n_src_shared,
-        ctx.t_arr, ctx.t_off,
+        ctx.c_arr, ctx.s_arr, qa, na, da, ctx.s_off, ctx.nss, ctx.t_arr, ctx.t_off
     )
-    if spec.kind in ("laplace", "anisotropic_diffusion"):
+    if spec.kind in ("laplace", "anisotropic_diffusion") or zero_dr:
         mm = spec.whitening_matrix if spec.kind == "anisotropic_diffusion" else None
         pf = _INV_4PI / (spec.det_a_sqrt if mm is not None else 1.0)
-        aot["sb_laplace_3d"](ctx.n_balls, p, *com, mm, pf, ctx.nt_threads, out)
+        kw = (
+            {"aux_flag": 1, "aux_vec": as_f64(mm).reshape(9)}
+            if mm is not None else {}
+        )
+        aot.sb_scalar(
+            "sb_laplace_3d", ctx.nb, p, com, ctx.nt_threads, out, p0=pf, **kw
+        )
     elif spec.kind in ("yukawa", "advection_diffusion"):
         bv = None if spec.kind == "yukawa" else as_f64(spec.drift)
-        bn = float(spec.kappa) if bv is None else float(np.linalg.norm(bv))
-        if bv is not None and bn <= 1e-15:
-            aot["sb_laplace_3d"](
-                ctx.n_balls, p, *com, None, _INV_4PI, ctx.nt_threads, out
+        kap = float(spec.kappa) if bv is None else float(np.linalg.norm(bv))
+        if shared_ball:
+            kw = {}
+            if bv is not None:
+                av = np.zeros(9)
+                av[:3] = bv[:3]
+                kw = {"aux_flag": 1, "aux_vec": av}
+            aot.sb_scalar(
+                "sb_yukawa_3d", ctx.nb, p, com, ctx.nt_threads, out, p0=kap, **kw
             )
         else:
-            aot["sb_yukawa_3d"](ctx.n_balls, p, bn, *com, bv, ctx.nt_threads, out)
+            aot.bessel(
+                "ts_yukawa_3d", ctx.nb, p, kap, ctx.c_arr, ctx.s_arr, qa, None,
+                na, da, None, ctx.s_off, ctx.nss, ctx.t_arr, ctx.t_off,
+                ctx.nt_threads, out, drift=bv,
+            )
     elif spec.kind == "biharmonic":
-        aot["sb_biharmonic_3d"](ctx.n_balls, p, *com, ctx.nt_threads, out)
+        aot.sb_scalar("sb_biharmonic_3d", ctx.nb, p, com, ctx.nt_threads, out)
     elif spec.kind == "modified_biharmonic":
-        ol, oy = np.zeros(nt), np.zeros(nt)
-        aot["sb_laplace_3d"](
-            ctx.n_balls, p, *com, None, _INV_4PI, ctx.nt_threads, ol
+        ol = _eval_values(
+            replace(
+                ctx, spec=UniversalPDESpec("laplace"), real_dt=np.dtype(np.float64)
+            ),
+            shared_ball=shared_ball,
         )
-        aot["sb_yukawa_3d"](
-            ctx.n_balls, p, float(spec.kappa), *com, None, ctx.nt_threads, oy
+        oy = _eval_values(
+            replace(
+                ctx, spec=UniversalPDESpec("yukawa", kappa=spec.kappa),
+                real_dt=np.dtype(np.float64),
+            ),
+            shared_ball=shared_ball,
         )
         out[:] = (ol - oy) / (spec.kappa * spec.kappa)
     elif spec.kind == "fractional_laplacian":
         gam = _gegenbauer_to_legendre_matrix(p, spec.fractional_lambda)
-        aot["sb_fractional_laplacian_3d"](
-            ctx.n_balls, p, spec.fractional_lambda, spec.fractional_prefactor,
-            gam, *com, ctx.nt_threads, out,
+        aot.sb_scalar(
+            "sb_fractional_laplacian_3d", ctx.nb, p, com, ctx.nt_threads, out,
+            p0=spec.fractional_lambda, p1=spec.fractional_prefactor,
+            gamma_mat=as_f64(gam).ravel(),
         )
     return out.astype(out_dt, copy=False)
 
 
 def _eval_expansion_public(
-    eval_fn: Any, spec: UniversalPDESpec, sources: np.ndarray,
+    shared_ball: bool, spec: UniversalPDESpec, sources: np.ndarray,
     strengths: np.ndarray | None, targets: np.ndarray, centers: np.ndarray,
     order: int, *, normals: np.ndarray | None, dipoles: np.ndarray | None,
     src_offsets: np.ndarray | None, tgt_offsets: np.ndarray | None,
     n_threads: int, use_c: bool, zonal_table: ScalarZonalTable | None,
     precision: str, return_grad: bool,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    """Shared validation, precision inference, and optional gradient wrapper."""
     p = int(order)
     if p < 0 or p > 60:
         raise ValueError(f"order must lie in [0, 60], got {p}")
@@ -353,14 +322,18 @@ def _eval_expansion_public(
         spec, p, ca, sa, strengths, ta, so, to, nb, nss, normals, dipoles,
         max(1, int(n_threads)), use_c, zonal_table, rdt,
     )
-    val = eval_fn(ctx)
+    val = _eval_values(ctx, shared_ball=shared_ball)
     if not return_grad:
         return val
     return val, _compute_grad_via_dispatch(
         spec,
-        lambda ed, nq: eval_fn(replace(ctx, strengths=None, normals=ed, dipoles=nq)),
-        lambda ts, tos: eval_fn(
-            replace(ctx, t_arr=ts, t_off=tos, real_dt=np.dtype(np.float64))
+        lambda ed, nq: _eval_values(
+            replace(ctx, strengths=None, normals=ed, dipoles=nq),
+            shared_ball=shared_ball,
+        ),
+        lambda ts, tos: _eval_values(
+            replace(ctx, t_arr=ts, t_off=tos, real_dt=np.dtype(np.float64)),
+            shared_ball=shared_ball,
         ),
         sa, strengths, ta, to, normals=normals, dipoles=dipoles, real_dt=rdt,
     )
@@ -377,7 +350,7 @@ def evaluate_target_specific(
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Evaluate the universal :math:`O(p)` target-specific local expansion."""
     return _eval_expansion_public(
-        _eval_ts_values, spec, sources, strengths, targets, centers, order,
+        False, spec, sources, strengths, targets, centers, order,
         normals=normals, dipoles=dipoles, src_offsets=src_offsets,
         tgt_offsets=tgt_offsets, n_threads=n_threads, use_c=use_c,
         zonal_table=zonal_table, precision=precision, return_grad=return_grad,
@@ -395,7 +368,7 @@ def evaluate_shared_ball(
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Evaluate the :math:`O(p^2)` orthonormal sphere local expansion baseline."""
     return _eval_expansion_public(
-        _eval_sb_values, spec, sources, strengths, targets, centers, order,
+        True, spec, sources, strengths, targets, centers, order,
         normals=normals, dipoles=dipoles, src_offsets=src_offsets,
         tgt_offsets=tgt_offsets, n_threads=n_threads, use_c=use_c,
         zonal_table=zonal_table, precision=precision, return_grad=return_grad,
@@ -405,36 +378,26 @@ def evaluate_shared_ball(
 def _direct_scalar_kernel_pair(
     spec: UniversalPDESpec, disp: np.ndarray, nb_a: np.ndarray | None, hd: bool,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Evaluate direct scalar ``(G_sl, G_dl)`` kernel matrices for one ball."""
     k = spec.kind
-    if k == "anisotropic_diffusion":
-        mm = spec.whitening_matrix
-        dw = np.einsum("ab,ijb->ija", mm, disp)
-        r, pref = np.linalg.norm(dw, axis=-1), _INV_4PI / spec.det_a_sqrt
-        nd = (
-            np.einsum("jb,ijb->ij", nb_a @ mm.T, dw)
-            if (hd and nb_a is not None) else None
+    if k in ("laplace", "yukawa", "helmholtz", "anisotropic_diffusion"):
+        kw: dict[str, Any] = {"dim": 3, "family": k, "diag_tol_sq": 0.0}
+        if k == "anisotropic_diffusion":
+            mm = spec.whitening_matrix
+            kw["aniso_metric_inv"], kw["aniso_prefactor"] = (
+                mm.T @ mm, _INV_4PI / spec.det_a_sqrt
+            )
+        elif k in ("yukawa", "helmholtz"):
+            kw["param"] = float(spec.kappa if k == "yukawa" else spec.wavenumber)
+        g_sl = eval_scalar_sl_greens(disp, **kw)
+        if not (hd and nb_a is not None):
+            return g_sl, None
+        gy = eval_scalar_dl_grad_y(disp, **kw)
+        n_eff = (
+            nb_a @ kw["aniso_metric_inv"] if k == "anisotropic_diffusion" else nb_a
         )
-        return pref / r, None if nd is None else (pref * nd / (r**3))
+        return g_sl, np.einsum("ijb,jb->ij", gy, n_eff)
     r = np.linalg.norm(disp, axis=-1)
     nd = np.einsum("jb,ijb->ij", nb_a, disp) if (hd and nb_a is not None) else None
-    if k == "laplace":
-        return _INV_4PI / r, None if nd is None else (_INV_4PI * nd / (r**3))
-    if k in ("yukawa", "helmholtz"):
-        p = float(spec.wavenumber) if k == "helmholtz" else float(spec.kappa)
-        z = (1j * p) if k == "helmholtz" else (-p)
-        ek = _INV_4PI * np.exp(z * r)
-        return ek / r, None if nd is None else (ek * (1.0 - z * r) * nd / (r**3))
-    if k == "biharmonic":
-        return -_INV_8PI * r, None if nd is None else (_INV_8PI * nd / r)
-    if k == "modified_biharmonic":
-        kap = float(spec.kappa)
-        ik2, em1 = 1.0 / (kap * kap), np.expm1(-kap * r)
-        g_dl = (
-            None if nd is None
-            else (_INV_4PI * ik2 * (-em1 - kap * r * np.exp(-kap * r)) * nd / (r**3))
-        )
-        return -_INV_4PI * ik2 * em1 / r, g_dl
     if k == "advection_diffusion":
         bv = np.asarray(spec.drift, dtype=np.float64)
         bn = float(np.linalg.norm(bv))
@@ -444,17 +407,24 @@ def _direct_scalar_kernel_pair(
             else g_sl * ((1.0 + bn * r) * nd / (r * r) - (nb_a @ bv)[None, :])
         )
         return g_sl, g_dl
-    if k == "fractional_laplacian":
-        lam, cs = spec.fractional_lambda, spec.fractional_prefactor
-        g_dl = (
-            None if nd is None
-            else (2.0 * lam * cs * np.power(r, -2.0 * lam - 2.0) * nd)
-        )
-        return cs * np.power(r, -2.0 * lam), g_dl
-    sig, u = float(spec.sigma), r / float(spec.sigma)
-    c_erf = 2.0 / (math.sqrt(math.pi) * sig)
-    dg = _INV_4PI * (c_erf * np.exp(-(u * u)) * r - special.erf(u)) / (r * r)
-    return spec.radial_kernel_scalar(r), None if nd is None else (-dg * nd / r)
+    g_sl = spec.radial_kernel_scalar(r)
+    if nd is None:
+        return g_sl, None
+    if k == "biharmonic":
+        dg: Any = -_INV_8PI
+    elif k == "modified_biharmonic":
+        kap = float(spec.kappa)
+        dg = -_INV_4PI / (kap * kap) * (
+            -np.expm1(-kap * r) - kap * r * np.exp(-kap * r)
+        ) / (r * r)
+    elif k == "fractional_laplacian":
+        lam = spec.fractional_lambda
+        dg = -2.0 * lam * spec.fractional_prefactor * np.power(r, -2.0 * lam - 1.0)
+    else:
+        sig, u = float(spec.sigma), r / float(spec.sigma)
+        c_erf = 2.0 / (math.sqrt(math.pi) * sig)
+        dg = _INV_4PI * (c_erf * np.exp(-(u * u)) * r - special.erf(u)) / (r * r)
+    return g_sl, -dg * nd / r
 
 
 def _eval_direct_values(
@@ -462,7 +432,6 @@ def _eval_direct_values(
     t_arr: np.ndarray, *, normals: np.ndarray | None, dipoles: np.ndarray | None,
     s_off: np.ndarray | None, t_off: np.ndarray, real_dt: np.dtype[Any],
 ) -> np.ndarray:
-    """Internal direct Green's function reference evaluator."""
     nt, nb = t_arr.shape[0], len(t_off) - 1
     hd = normals is not None and dipoles is not None
     na = (
@@ -473,8 +442,8 @@ def _eval_direct_values(
     out = np.zeros((nt, 3) if spec.is_vector else nt, dtype=dt64)
     for b in range(nb):
         s0, s1 = (
-            (0, s_arr.shape[0])
-            if s_off is None else (int(s_off[b]), int(s_off[b + 1]))
+            (0, s_arr.shape[0]) if s_off is None
+            else (int(s_off[b]), int(s_off[b + 1]))
         )
         t0, t1 = int(t_off[b]), int(t_off[b + 1])
         if t1 <= t0 or s1 <= s0:
@@ -487,22 +456,14 @@ def _eval_direct_values(
                 np.asarray(strengths, dtype=np.float64).reshape(-1, 3)[s0:s1],
             )
             continue
-        qb = (
-            None if strengths is None
-            else np.asarray(strengths, dtype=dt64).ravel()[s0:s1]
-        )
-        db = (
-            None if dipoles is None
-            else np.asarray(dipoles, dtype=dt64).ravel()[s0:s1]
-        )
         g_sl, g_dl = _direct_scalar_kernel_pair(
             spec, disp, None if na is None else na[s0:s1], hd
         )
         res = np.zeros(t1 - t0, dtype=dt64)
-        if qb is not None:
-            res += g_sl @ qb
-        if g_dl is not None and db is not None:
-            res += g_dl @ db
+        if strengths is not None:
+            res += g_sl @ np.asarray(strengths, dtype=dt64).ravel()[s0:s1]
+        if g_dl is not None and dipoles is not None:
+            res += g_dl @ np.asarray(dipoles, dtype=dt64).ravel()[s0:s1]
         out[t0:t1] = res
     return out.astype(_out_dtype(spec, real_dt), copy=False)
 

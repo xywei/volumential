@@ -14,16 +14,15 @@ from volumential.fmm._surface_bie_kernels import (
     native_c_surface_bie_kernel as _surface_bie_kernel,
 )
 from volumential.fmm.compressed_bbq import (
-    BBQKernelSpec,
     CompressedBBQOperator,
     IntrinsicPatchSurface,
     KernelFamily,
-    eval_windowed_kernel,
 )
 from volumential.fmm.fast_surface_bie._backend import (
     _FAMILY_TO_CODE,
     LowRankFormat,
     NearBackendMode,
+    _eval_combined_greens_3d,
     _pack_far_csr,
     compiled_backend_available,
 )
@@ -72,10 +71,7 @@ class CompiledFarFieldDirect:
     ) -> CompiledFarFieldDirect:
         """Build a :class:`CompiledFarFieldDirect` matching ``op``."""
         if op.config.windowed_dmk:
-            raise ValueError(
-                "CompiledFarFieldDirect requires direct-G_full mode "
-                "(windowed_dmk=False)"
-            )
+            raise ValueError("CompiledFarFieldDirect requires windowed_dmk=False")
         if beta_dl is None and gamma_sl is None:
             beta_dl, gamma_sl = (1.0, 0.0) if op.spec.is_double else (0.0, 1.0)
         return cls(
@@ -87,7 +83,6 @@ class CompiledFarFieldDirect:
     def _get_bound_plan(
         self, *, is_helmholtz: bool, parallel: bool
     ) -> tuple[Any, ...]:
-        """Return cached bound Loopty callable + staging buffers."""
         key = (bool(is_helmholtz), bool(parallel))
         if key in self._bound_plans:
             return self._bound_plans[key]
@@ -99,8 +94,7 @@ class CompiledFarFieldDirect:
             "ny": self._ny.reshape(n_p, n_b), "nz": self._nz.reshape(n_p, n_b),
             "param": float(self.param),
         }
-        sw_re = np.empty((n_p, n_b), dtype=np.float64)
-        out_re = np.empty((n_p, n_b), dtype=np.float64)
+        sw_re, out_re = np.empty((n_p, n_b)), np.empty((n_p, n_b))
         if not is_helmholtz:
             fn = _surface_bie_kernel(
                 "far_direct_apply_real", "<f8", parallel=parallel,
@@ -111,8 +105,7 @@ class CompiledFarFieldDirect:
             )
             plan: tuple[Any, ...] = (sw_re, None, out_re, None, fn)
         else:
-            sw_im = np.empty((n_p, n_b), dtype=np.float64)
-            out_im = np.empty((n_p, n_b), dtype=np.float64)
+            sw_im, out_im = np.empty((n_p, n_b)), np.empty((n_p, n_b))
             fn = _surface_bie_kernel(
                 "far_direct_apply_helmholtz", "<f8", parallel=parallel
             ).bind(
@@ -132,36 +125,29 @@ class CompiledFarFieldDirect:
         """Evaluate the panel-excluding far-field layer potential on ``density``."""
         n_p, n_b = self.surface.n_panels, self.surface.n_b
         n_tot, vec = n_p * n_b, np.asarray(density).reshape(n_p * n_b)
-        use_c = bool(use_compiled) and compiled_backend_available()
-        has_work = (
-            abs(self.beta_dl) > 0.0 or abs(self.gamma_sl) > 0.0
-        ) and self.far_src.size > 0
-        par = int(n_threads) != 1 and n_p >= 4
         if not self.is_complex and bool(np.iscomplexobj(vec)):
-            re = self.apply(
-                np.real(vec), n_threads=n_threads, use_compiled=use_compiled
+            kw = {"n_threads": n_threads, "use_compiled": use_compiled}
+            return (
+                self.apply(np.real(vec), **kw) + 1j * self.apply(np.imag(vec), **kw)
             )
-            im = self.apply(
-                np.imag(vec), n_threads=n_threads, use_compiled=use_compiled
-            )
-            return re + 1j * im
-        if not self.is_complex and use_c:
-            if not has_work:
-                return np.zeros(n_tot, dtype=np.float64)
-            sw_re, _, out_re, _, fn = self._get_bound_plan(
-                is_helmholtz=False, parallel=par
-            )
-            np.multiply(
-                vec.astype(np.float64, copy=False), self._weights, out=sw_re.ravel()
-            )
-            fn()
-            return out_re.reshape(n_tot).copy()
-        if self.kernel_family == "helmholtz" and use_c:
-            if not has_work:
-                return np.zeros(n_tot, dtype=np.complex128)
+        use_c = bool(use_compiled) and compiled_backend_available()
+        if use_c and (not self.is_complex or self.kernel_family == "helmholtz"):
+            is_h = self.is_complex
+            if not (
+                (abs(self.beta_dl) > 0.0 or abs(self.gamma_sl) > 0.0)
+                and self.far_src.size > 0
+            ):
+                return np.zeros(n_tot, dtype=np.complex128 if is_h else np.float64)
             sw_re, sw_im, out_re, out_im, fn = self._get_bound_plan(
-                is_helmholtz=True, parallel=par
+                is_helmholtz=is_h, parallel=(int(n_threads) != 1 and n_p >= 4)
             )
+            if not is_h:
+                np.multiply(
+                    vec.astype(np.float64, copy=False), self._weights,
+                    out=sw_re.ravel(),
+                )
+                fn()
+                return out_re.reshape(n_tot).copy()
             swc = vec.astype(np.complex128, copy=False) * self._weights
             np.copyto(sw_re.ravel(), np.real(swc))
             np.copyto(sw_im.ravel(), np.imag(swc))
@@ -170,16 +156,11 @@ class CompiledFarFieldDirect:
         return self._apply_numpy(vec)
 
     def _apply_numpy(self, vec: np.ndarray) -> np.ndarray:
-        """Pure-NumPy fallback for panel-excluding direct far-field apply."""
         n_p, n_b = self.surface.n_panels, self.surface.n_b
         is_c = self.is_complex or bool(np.iscomplexobj(vec))
         dt = np.complex128 if is_c else np.float64
         sw = (vec.astype(dt, copy=False) * self._weights).reshape(n_p, n_b)
         out = np.zeros((n_p, n_b), dtype=dt)
-        bv: Any = self.beta_dl if is_c else float(self.beta_dl.real)
-        gv: Any = self.gamma_sl if is_c else float(self.gamma_sl.real)
-        s_dl = BBQKernelSpec(self.kernel_family, "double", self.param)
-        s_sl = BBQKernelSpec(self.kernel_family, "single", self.param)
         for i, f_idx in enumerate(self.far_neighbors):
             if not f_idx:
                 continue
@@ -188,16 +169,11 @@ class CompiledFarFieldDirect:
                 self.surface.panel_nodes[i][:, None, :]
                 - self.surface.panel_nodes[fa].reshape(-1, 3)[None, :, :]
             )
-            s_w = sw[fa].reshape(-1)
-            if abs(self.beta_dl) > 0.0:
-                nrm = self.surface.panel_normals[fa].reshape(-1, 3)[None, :, :]
-                out[i] += bv * (
-                    eval_windowed_kernel(diff, nrm, s_dl, part="full") @ s_w
-                )
-            if abs(self.gamma_sl) > 0.0:
-                out[i] += gv * (
-                    eval_windowed_kernel(diff, None, s_sl, part="full") @ s_w
-                )
+            out[i] = _eval_combined_greens_3d(
+                diff, self.surface.panel_normals[fa].reshape(-1, 3)[None, :, :],
+                family=self.kernel_family, param=self.param,
+                beta_dl=self.beta_dl, gamma_sl=self.gamma_sl, is_complex=is_c,
+            ) @ sw[fa].reshape(-1)
         return out.reshape(n_p * n_b)
 
 
@@ -233,26 +209,25 @@ class CompiledSurfaceBIEOperator:
             or self.beta.imag != 0.0 or self.gamma.imag != 0.0
         )
 
-        def _pack(op: CompressedBBQOperator | None) -> Any:
-            if op is None:
+        def _pack(op: CompressedBBQOperator | None, cf: complex) -> Any:
+            if op is None or abs(cf) == 0.0:
                 return None
             return (
-                CompiledDenseNearField.from_operator(op)
-                if near_mode == "dense"
+                CompiledDenseNearField.from_operator(op) if near_mode == "dense"
                 else CompiledHybridNearField.from_operator(
                     op, low_rank_format=low_rank_format,
                     dense_breakeven=dense_breakeven,
                 )
             )
 
-        self.near_dl = _pack(op_dl) if abs(self.beta) > 0.0 else None
-        self.near_sl = _pack(op_sl) if abs(self.gamma) > 0.0 else None
+        self.near_dl, self.near_sl = (
+            _pack(op_dl, self.beta), _pack(op_sl, self.gamma)
+        )
         self.far = CompiledFarFieldDirect(
             self.surface, ref._far_neighbors, kernel_family=ref.spec.family,
             param=ref.spec.param, beta_dl=self.beta, gamma_sl=self.gamma,
         )
-        self.total_near_ms = self.total_far_ms = 0.0
-        self.n_matvecs = 0
+        self.reset_timers()
 
     def reset_timers(self) -> None:
         """Reset accumulated near/far apply timers and matvec counter."""
@@ -263,11 +238,11 @@ class CompiledSurfaceBIEOperator:
         """Apply ``alpha * x + beta * D[x] + gamma * S[x]``."""
         vec = np.asarray(x).reshape(self.surface.n_nodes)
         is_c = self.is_complex or bool(np.iscomplexobj(vec))
-        av: Any = self.alpha if is_c else float(self.alpha.real)
-        bv: Any = self.beta if is_c else float(self.beta.real)
-        gv: Any = self.gamma if is_c else float(self.gamma.real)
-        out = av * vec
-        t0 = time.perf_counter()
+        av, bv, gv = (
+            (c if is_c else float(c.real))
+            for c in (self.alpha, self.beta, self.gamma)
+        )
+        out, t0 = av * vec, time.perf_counter()
         for nf, cf in ((self.near_dl, bv), (self.near_sl, gv)):
             if nf is not None:
                 out = out + cf * nf.apply(
@@ -288,9 +263,9 @@ class CompiledSurfaceBIEOperator:
         """Diagnostic check of ``D[1] == expected`` to catch under-resolved rows."""
         if self.spec.family != "laplace" or abs(self.beta) == 0.0:
             raise ValueError("Constant-1 DL identity requires Laplace beta != 0")
-        a0, b0 = float(self.alpha.real), float(self.beta.real)
         if abs(self.gamma) != 0.0:
             raise ValueError("Constant-1 DL identity requires gamma == 0")
+        a0, b0 = float(self.alpha.real), float(self.beta.real)
         return check_dl_constant_identity(
             lambda v: (self.matvec(v) - a0 * v) / b0,
             self.surface.n_nodes, expected=expected, tol=tol,

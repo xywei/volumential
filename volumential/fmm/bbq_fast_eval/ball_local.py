@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Matrix-free BBQ base, BallLocal, TargetSpecific, and CompiledQBX evaluators."""
+"""Matrix-free BBQ base, BallLocal, TargetSpecific, and CompiledQBX."""
 
 from __future__ import annotations
 
@@ -8,8 +8,18 @@ import time
 from typing import Any, Literal
 
 import numpy as np
+from scipy.special import spherical_in, spherical_kn
 
+from volumential.fmm._bie_common.bbq_core import (
+    eval_bbq_outgoing_and_grad,
+    eval_bbq_regular_basis,
+    eval_windowed_kernel,
+)
 from volumential.fmm._bie_common.dispatch import as_f64, as_i32
+from volumential.fmm._bie_common.patch_surface import (
+    IntrinsicPatchSurface,
+    closest_point_on_patch_batch,
+)
 from volumential.fmm._bie_common.quadrature import cached_leggauss
 from volumential.fmm.bbq_fast_eval._backend import (
     _apply_smooth_rows_rc,
@@ -29,21 +39,13 @@ from volumential.fmm.bbq_fast_eval.specs import (
     FastBBQOperatorSpec,
     ReduciblePDEKind,
 )
-from volumential.fmm.compressed_bbq import (
-    BBQKernelSpec,
-    IntrinsicPatchSurface,
-    closest_point_on_patch_batch,
-    eval_bbq_outgoing_and_grad,
-    eval_bbq_regular_basis,
-    eval_windowed_kernel,
-)
+from volumential.fmm.compressed_bbq import BBQKernelSpec
 from volumential.kernels.greens import eval_addition_theorem_layer_3d
 
 
 def _pack_csr_rows_generic(
     n_p: int, i_arr: np.ndarray, *payloads: np.ndarray
 ) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Pack per-panel row task arrays into contiguous CSR format."""
     ptr = np.zeros(n_p + 1, dtype=np.int32)
     if i_arr.size == 0:
         return ptr, [np.ascontiguousarray(p) for p in payloads]
@@ -55,7 +57,6 @@ def _pack_csr_rows_generic(
 def _init_out_alpha(
     n_tot: int, dens: np.ndarray, alpha: complex | float, is_c: bool
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Allocate ``(out_r, out_i)`` initialized to ``alpha * dens``."""
     out_r, out_i = np.zeros(n_tot), (np.zeros(n_tot) if is_c else None)
     ac = complex(alpha)
     if abs(ac) > 0.0:
@@ -71,7 +72,6 @@ def _add_rc(
     out_r: np.ndarray, out_i: np.ndarray | None, val: np.ndarray,
     sl: slice | None = None,
 ) -> None:
-    """Accumulate real or complex ``val`` into ``(out_r, out_i)``."""
     s = slice(None) if sl is None else sl
     out_r[s] += np.real(val)
     if out_i is not None:
@@ -83,7 +83,6 @@ def _eval_addthm_numpy_pair(
     src_normals: np.ndarray, src_weights: np.ndarray,
     spec: FastBBQOperatorSpec, order: int,
 ) -> np.ndarray:
-    """Pure-NumPy ``O(p)`` Legendre addition-theorem fallback evaluator."""
     return eval_addition_theorem_layer_3d(
         targets, centers, sources, src_normals, src_weights,
         family=spec.family, param=float(spec.param),
@@ -98,9 +97,7 @@ def eval_reducible_pde_addition_theorem(
     param: float = 2.0, aniso_matrix: np.ndarray | None = None,
     drift_vec: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate ``O(p)`` Legendre addition-theorem sums for reducible 3D PDEs."""
-    from scipy.special import spherical_in, spherical_kn
-
+    """Evaluate ``O(p)`` Legendre addition-theorem sums for reducible PDEs."""
     x, c, y = (np.asarray(a, float) for a in (targets, centers, sources))
     w = np.asarray(weights, float).reshape(-1)
     if c.ndim == 1:
@@ -141,8 +138,11 @@ def eval_reducible_pde_addition_theorem(
     pm2, pm1 = np.zeros_like(mu), np.ones_like(mu)
     for ell in range(order + 1):
         pl = (
-            np.ones_like(mu) if ell == 0 else (
-                mu if ell == 1
+            np.ones_like(mu)
+            if ell == 0
+            else (
+                mu
+                if ell == 1
                 else ((2 * ell - 1) * mu * pm1 - (ell - 1) * pm2) / float(ell)
             )
         )
@@ -152,7 +152,8 @@ def eval_reducible_pde_addition_theorem(
             acc += rl * pl
             yacc += (
                 (pref_y * (2 * ell + 1) * spherical_in(ell, kap * rx)[:, None])
-                * spherical_kn(ell, kap * ry) * pl
+                * spherical_kn(ell, kap * ry)
+                * pl
             )
         rl, pm2, pm1 = rl * rho, pm1, pl
     if pde == "biharmonic":
@@ -163,7 +164,6 @@ def eval_reducible_pde_addition_theorem(
 def _iter_active_layers(
     spec: FastBBQOperatorSpec, is_c: bool
 ) -> list[tuple[Any, Literal["single", "double"]]]:
-    """Return active ``(coeff, layer_kind)`` pairs for pure-NumPy fallbacks."""
     out: list[tuple[Any, Literal["single", "double"]]] = []
     for raw, kind in ((spec.beta_dl, "double"), (spec.gamma_sl, "single")):
         c = complex(raw)
@@ -175,12 +175,14 @@ def _iter_active_layers(
 class _BBQMatrixFreeBase:
     """Shared octree, upsampling, closest-point, and singular-rule BBQ base."""
 
+    setup_ms: float
+    storage_floats: int
+
     def _init_octree_leaf_reg(
         self, surface: IntrinsicPatchSurface, spec: FastBBQOperatorSpec, *,
         tol: float, order: int | None, cache_m2l: bool = False,
         build_leaf_reg: bool = True, n_threads: int = 0, use_compiled: bool = True,
     ) -> Any:
-        """Initialize octree far field and leaf regular basis matrices."""
         self.surface, self.spec, self.tol = surface, spec, float(tol)
         self.n_threads = int(n_threads)
         self.ball_order = _select_ball_order(tol) if order is None else int(order)
@@ -209,7 +211,6 @@ class _BBQMatrixFreeBase:
         cache_m2l: bool = False, build_leaf_reg: bool = True,
         build_mid_flat: bool = True, n_threads: int = 0, use_compiled: bool = True,
     ) -> Any:
-        """Initialize octree, polar-sinh/mid-upsampling tables, and leaf L2P."""
         lib = self._init_octree_leaf_reg(
             surface, spec, tol=tol, order=ball_order, cache_m2l=cache_m2l,
             build_leaf_reg=build_leaf_reg, n_threads=n_threads,
@@ -217,7 +218,8 @@ class _BBQMatrixFreeBase:
         )
         self.p2l_ratio_cutoff = (
             (0.35 if tol <= 5e-9 else 0.42)
-            if p2l_ratio_cutoff is None else float(p2l_ratio_cutoff)
+            if p2l_ratio_cutoff is None
+            else float(p2l_ratio_cutoff)
         )
         q = surface.quad_order
         (
@@ -238,14 +240,50 @@ class _BBQMatrixFreeBase:
         self._mid_src6: tuple[np.ndarray, ...] = (
             (*(as_f64(mn[:, :, a].ravel()) for a in range(3)),
              *(as_f64(mnrm[:, :, a].ravel()) for a in range(3)))
-            if build_mid_flat else (np.empty(0),) * 6
+            if build_mid_flat
+            else (np.empty(0),) * 6
         )
         return lib
+
+    def _make_apply_stats(
+        self, mode: str, t0: float, far_ms: float, p2l_ms: float, l2p_ms: float,
+        sing_ms: float, near_ms: float, near_ke: int, far_ke: int,
+        n_balls: int, n_modes: int,
+    ) -> FastBBQApplyStats:
+        return FastBBQApplyStats(
+            mode, float(self.setup_ms), float((time.perf_counter() - t0) * 1e3),
+            float(far_ms), float(p2l_ms), float(l2p_ms), float(sing_ms),
+            float(near_ms), int(near_ke), int(far_ke), int(n_balls),
+            int(self.ball_order), int(n_modes), int(self.storage_floats),
+            float(self.storage_floats * 8 / (1024.0 * 1024.0)),
+        )
+
+    def _pack_panel_lists_csr(
+        self, by_i: list[list[int]], repeat_per_panel: int = 1
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_rows = len(by_i) * repeat_per_panel
+        ptr, src = np.zeros(n_rows + 1, np.int32), []
+        for i, lst in enumerate(by_i):
+            for r in range(repeat_per_panel):
+                src.extend(lst)
+                ptr[i * repeat_per_panel + r + 1] = len(src)
+        return ptr, as_i32(src)
+
+    def _begin_apply(
+        self, density: np.ndarray, n_threads: int | None, alpha: complex | float
+    ) -> tuple[
+        int, np.ndarray, bool, Any, np.ndarray, np.ndarray, np.ndarray | None
+    ]:
+        nt = self.n_threads if n_threads is None else int(n_threads)
+        dens = np.asarray(density).reshape(self.surface.n_nodes)
+        is_c = self.spec.is_complex or bool(np.iscomplexobj(dens))
+        lib = _get_bbq_fast_lib() if self.use_compiled else None
+        out_r, out_i = _init_out_alpha(self.surface.n_nodes, dens, alpha, is_c)
+        return nt, dens, is_c, lib, dens * self.surface.quad_weights, out_r, out_i
 
     def _eval_reg_mats_into(
         self, lib: Any, centers: np.ndarray, radii: np.ndarray, out: np.ndarray
     ) -> None:
-        """Populate ``(n_p, n_b, n_modes)`` regular basis matrices for all panels."""
         if lib is not None:
             lib.eval_reg_basis_balls(
                 self.ball_order, self.spec.kernel_code, float(self.spec.param),
@@ -262,7 +300,6 @@ class _BBQMatrixFreeBase:
         self, lib: Any, close_tgt: list[int], close_src: list[int],
         sm_direct_pairs: list[tuple[int, int]],
     ) -> None:
-        """Classify close pairs via closest-point Newton and pack near CSR."""
         surf, n_cp = self.surface, len(close_tgt)
         n_p, q, n_b = surf.n_panels, surf.quad_order, surf.n_b
         cp_tgt, cp_src = as_i32(close_tgt), as_i32(close_src)
@@ -292,7 +329,8 @@ class _BBQMatrixFreeBase:
             msm = dl >= self._d_mid_cut
             mmid, msh = (~msm) & (dl >= self._d_sinh_cut), dl < self._d_sinh_cut
             smi, smj, sma = (
-                np.concatenate([sdi, pig[msm]]), np.concatenate([sdj, pjg[msm]]),
+                np.concatenate([sdi, pig[msm]]),
+                np.concatenate([sdj, pjg[msm]]),
                 np.concatenate([sda, nag[msm]]),
             )
             mi, mj, ma = pig[mmid], pjg[mmid], nag[mmid]
@@ -310,7 +348,6 @@ class _BBQMatrixFreeBase:
     def _upsample_density(
         self, dens_pan: np.ndarray, l1d: np.ndarray, weights: np.ndarray
     ) -> np.ndarray:
-        """Separably upsample patch density via BLAS and scale by weights."""
         n_p, q = self.surface.n_panels, self.surface.quad_order
         tmp = np.matmul(l1d[None], dens_pan.reshape(n_p, q, q))
         return np.matmul(tmp, l1d.T[None]).reshape(n_p, weights.shape[1]) * weights
@@ -319,7 +356,6 @@ class _BBQMatrixFreeBase:
         self, dens: np.ndarray, out_r: np.ndarray, out_i: np.ndarray | None,
         lib: Any, nt: int,
     ) -> float:
-        """Run octree far-field FMM + fused leaf-box L2P, returning wall ms."""
         t0 = time.perf_counter()
         if self._octree.enabled:
             llr, lli = self._octree.compute_leaf_locals(dens, n_threads=nt)
@@ -340,7 +376,6 @@ class _BBQMatrixFreeBase:
         src_nrms: np.ndarray, swp: np.ndarray, out_r: np.ndarray,
         out_i: np.ndarray | None, ke: np.ndarray, lib: Any, nt: int,
     ) -> None:
-        """Dispatch compiled or NumPy ``O(p)`` addition-theorem stage."""
         if src_idx.size == 0:
             return
         surf, is_c = self.surface, out_i is not None
@@ -374,7 +409,6 @@ class _BBQMatrixFreeBase:
         out_i: np.ndarray | None, ke_counter: np.ndarray, lib: Any, nt: int, *,
         include_self: bool, csrs: tuple[tuple[np.ndarray, ...], ...],
     ) -> float:
-        """Unified compiled + NumPy evaluator for self, sinh, mid, smooth rows."""
         t0 = time.perf_counter()
         surf, is_c = self.surface, out_i is not None
         n_p, n_b, q = surf.n_panels, surf.n_b, surf.quad_order
@@ -399,7 +433,8 @@ class _BBQMatrixFreeBase:
                 _add_rc(out_r, out_i, os_)
             mw_u = (
                 self._upsample_density(da, self._mid_l1d, self._mid_weights).ravel()
-                if mid_csr[1].size > 0 else np.empty(0, dt)
+                if mid_csr[1].size > 0
+                else np.empty(0, dt)
             )
             f_src6 = (*self._octree._s_xyz, *self._octree._s_nrm)
             for c3, ms, s6, wa in (
@@ -421,7 +456,6 @@ class _BBQMatrixFreeBase:
         self, dens: np.ndarray, out_r: np.ndarray, out_i: np.ndarray | None, *,
         include_self: bool, csrs: tuple[tuple[np.ndarray, ...], ...],
     ) -> int:
-        """Pure-NumPy fallback for self + sinh + mid + smooth row rules."""
         from volumential.fmm.compressed_bbq import (
             _build_self_patch_blocks,
             _eval_separable_sinh_row,
@@ -433,7 +467,12 @@ class _BBQMatrixFreeBase:
         dp = dens.reshape(n_p, n_b).astype(dt, copy=False)
         acc = np.zeros((n_p, n_b), dt)
         (sh_p, sh_l, sh_j, sh_u, sh_v, sh_d), mid_c, sm_c = csrs
-        msw = self._upsample_density(dp, self._mid_l1d, self._mid_weights)
+        has_mid = mid_c[1].size > 0
+        msw = (
+            self._upsample_density(dp, self._mid_l1d, self._mid_weights)
+            if has_mid
+            else np.empty(0, dt)
+        )
         swp, tot_ke = dp * surf.panel_weights, 0
         for coeff, lkt in _iter_active_layers(self.spec, is_c):
             ks = BBQKernelSpec(self.spec.family, lkt, self.spec.param)
@@ -455,10 +494,14 @@ class _BBQMatrixFreeBase:
                     )
                     acc[i, a] += coeff * np.dot(rv, dp[j])
                     tot_ke += int(nqu)
-                for (ptr, tl, sp_), pts, nrms, wts, mc in (
-                    (mid_c, self._mid_nodes, self._mid_nrms, msw, self._m_mid),
-                    (sm_c, surf.panel_nodes, surf.panel_normals, swp, n_b),
-                ):
+                pairs: list[tuple[Any, Any, Any, Any, int]] = [
+                    (sm_c, surf.panel_nodes, surf.panel_normals, swp, n_b)
+                ]
+                if has_mid:
+                    pairs.insert(
+                        0, (mid_c, self._mid_nodes, self._mid_nrms, msw, self._m_mid)
+                    )
+                for (ptr, tl, sp_), pts, nrms, wts, mc in pairs:
                     for k in range(int(ptr[i]), int(ptr[i + 1])):
                         a, j = int(tl[k]), int(sp_[k])
                         kv = eval_windowed_kernel(
@@ -473,9 +516,7 @@ class _BBQMatrixFreeBase:
     def _classify_near_panels(
         self, accept_fn: Any
     ) -> tuple[list[list[int]], list[int], list[int], list[tuple[int, int]]]:
-        """Partition near panels into accepted ball/TS, smooth-direct, and close."""
-        surf = self.surface
-        n_p = surf.n_panels
+        surf, n_p = self.surface, self.surface.n_panels
         nf = 0.65 * self._d_mid_cut * max(1.0, min(surf.metric_anisotropy, 3.5))
         acc_by_i: list[list[int]] = [[] for _ in range(n_p)]
         cl_t, cl_s, sm_d = [], [], []
@@ -484,7 +525,8 @@ class _BBQMatrixFreeBase:
             ci, ri = surf.panel_centers[i], float(surf.panel_radii[i])
             cds = (
                 np.linalg.norm(surf.panel_centers[as_i32(ni)] - ci[None], axis=-1)
-                if ni else np.empty(0)
+                if ni
+                else np.empty(0)
             )
             for idx_n, j in enumerate(ni):
                 cd, rj = float(cds[idx_n]), float(surf.panel_radii[j])
@@ -533,11 +575,7 @@ class BallLocalExpansionBBQ(_BBQMatrixFreeBase):
             return dm > 0.0 and (ri / dm) <= self.p2l_ratio_cutoff
 
         p2l_by_i, cl_t, cl_s, sm_d = self._classify_near_panels(_ok_p2l)
-        p2l_ptr, p2l_src = np.zeros(n_p + 1, np.int32), []
-        for i, lst in enumerate(p2l_by_i):
-            p2l_src.extend(lst)
-            p2l_ptr[i + 1] = len(p2l_src)
-        self._p2l_ptr, self._p2l_src = p2l_ptr, as_i32(p2l_src)
+        self._p2l_ptr, self._p2l_src = self._pack_panel_lists_csr(p2l_by_i)
         self._pack_close_pairs(lib, cl_t, cl_s, sm_d)
         self.storage_floats = int(
             self._reg_mats.size
@@ -550,17 +588,14 @@ class BallLocalExpansionBBQ(_BBQMatrixFreeBase):
     def apply(
         self, density: np.ndarray, *, n_threads: int | None = None
     ) -> np.ndarray:
-        """Apply ``alpha*I + beta*D + gamma*S`` via Ball-Expansion-to-Local BBQ."""
+        """Apply ``alpha*I + beta*D + gamma*S`` via Ball-Expansion BBQ."""
         t0 = time.perf_counter()
-        nt = self.n_threads if n_threads is None else int(n_threads)
-        surf = self.surface
-        n_p, n_b, n_tot = surf.n_panels, surf.n_b, surf.n_nodes
-        dens = np.asarray(density).reshape(n_tot)
-        is_c = self.spec.is_complex or bool(np.iscomplexobj(dens))
-        lib = _get_bbq_fast_lib() if self.use_compiled else None
-        out_r, out_i = _init_out_alpha(n_tot, dens, self.spec.alpha, is_c)
+        nt, dens, is_c, lib, sw, out_r, out_i = self._begin_apply(
+            density, n_threads, self.spec.alpha
+        )
+        n_p, n_b = self.surface.n_panels, self.surface.n_b
         far_ms = self._apply_far_l2p(dens, out_r, out_i, lib, nt)
-        tp0, sw = time.perf_counter(), dens * surf.quad_weights
+        tp0 = time.perf_counter()
         blr = np.zeros((n_p, self.n_modes))
         bli = np.zeros_like(blr) if is_c else None
         if self._p2l_src.size > 0:
@@ -588,20 +623,15 @@ class BallLocalExpansionBBQ(_BBQMatrixFreeBase):
             dens, sw, out_r, out_i, ke, lib, nt,
             include_self=True, csrs=self._near_csrs,
         )
-        self.last_stats = FastBBQApplyStats(
-            "ball_local_expansion_bbq", float(self.setup_ms),
-            float((time.perf_counter() - t0) * 1e3), float(far_ms), float(p2l_ms),
-            float(l2p_ms), float(sing_ms), float(p2l_ms + l2p_ms + sing_ms),
-            int(ke[0]), 0, int(self.n_balls), int(self.ball_order),
-            int(self.n_modes), int(self.storage_floats),
-            float(self.storage_floats * 8 / (1024.0 * 1024.0)),
+        self.last_stats = self._make_apply_stats(
+            "ball_local_expansion_bbq", t0, far_ms, p2l_ms, l2p_ms, sing_ms,
+            p2l_ms + l2p_ms + sing_ms, int(ke[0]), 0, self.n_balls, self.n_modes,
         )
         return (out_r + 1j * out_i) if (is_c and out_i is not None) else out_r
 
     def _p2l_numpy(
         self, sw: np.ndarray, loc_r: np.ndarray, loc_i: np.ndarray | None
     ) -> None:
-        """Pure-NumPy fallback for near-smooth P2L into BBQ balls."""
         n_p, n_b, is_c = self.surface.n_panels, self.surface.n_b, loc_i is not None
         swp = sw.reshape(n_p, n_b)
         bc, gc = complex(self.spec.beta_dl), complex(self.spec.gamma_sl)
@@ -623,8 +653,9 @@ class BallLocalExpansionBBQ(_BBQMatrixFreeBase):
             if abs(gc) > 0.0:
                 acc += (gc if is_c else gc.real) * (ov.T @ w)
             if abs(bc) > 0.0:
-                dn = np.sum(og * nrm[:, None, :], axis=-1)
-                acc += (bc if is_c else bc.real) * (dn.T @ w)
+                acc += (bc if is_c else bc.real) * (
+                    np.sum(og * nrm[:, None, :], axis=-1).T @ w
+                )
             loc_r[i] += np.real(acc)
             if loc_i is not None:
                 loc_i[i] += np.imag(acc)
@@ -680,18 +711,14 @@ class TargetSpecificBBQ(_BBQMatrixFreeBase):
             ci_sl = ctrs[i * n_b : (i + 1) * n_b, None]
             df = (
                 surface.panel_nodes[j] - surface.panel_centers[i][None]
-                if is_pc else (ci_sl - surface.panel_nodes[j][None])
+                if is_pc
+                else (ci_sl - surface.panel_nodes[j][None])
             )
             dm = float(np.min(np.linalg.norm(df, axis=-1)))
             return dm > 0.0 and rn / dm <= self.p2l_ratio_cutoff
 
         ts_by_i, cl_t, cl_s, sm_d = self._classify_near_panels(_ok_ts)
-        ts_ptr, ts_src = np.zeros(n_tot + 1, np.int32), []
-        for i, lst in enumerate(ts_by_i):
-            for a in range(n_b):
-                ts_src.extend(lst)
-                ts_ptr[i * n_b + a + 1] = len(ts_src)
-        self._ts_ptr, self._ts_src = ts_ptr, as_i32(ts_src)
+        self._ts_ptr, self._ts_src = self._pack_panel_lists_csr(ts_by_i, n_b)
         self._n_ts_panel_pairs = sum(len(lst) for lst in ts_by_i)
         self._pack_close_pairs(lib, cl_t, cl_s, sm_d)
         self.storage_floats = int(
@@ -705,23 +732,20 @@ class TargetSpecificBBQ(_BBQMatrixFreeBase):
     def apply(
         self, density: np.ndarray, *, n_threads: int | None = None
     ) -> np.ndarray:
-        """Apply ``alpha*I + beta*D + gamma*S`` via ``O(p)`` Target-Specific BBQ."""
+        """Apply ``alpha*I + beta*D + gamma*S`` via ``O(p)`` Target-Specific."""
         t0 = time.perf_counter()
-        nt = self.n_threads if n_threads is None else int(n_threads)
+        nt, dens, is_c, lib, sw, out_r, out_i = self._begin_apply(
+            density, n_threads, self.spec.alpha
+        )
         surf = self.surface
-        n_p, n_b, n_tot = surf.n_panels, surf.n_b, surf.n_nodes
-        dens = np.asarray(density).reshape(n_tot)
-        is_c = self.spec.is_complex or bool(np.iscomplexobj(dens))
-        lib = _get_bbq_fast_lib() if self.use_compiled else None
-        sw = dens * surf.quad_weights
-        out_r, out_i = _init_out_alpha(n_tot, dens, self.spec.alpha, is_c)
         ke = np.zeros(1, dtype=np.int64)
         far_ms = self._apply_far_l2p(dens, out_r, out_i, lib, nt)
         tts0 = time.perf_counter()
         self._apply_addthm_stage(
             self.ball_order, self._ts_ptr, self._ts_src, self._octree._s_xyz,
             self._ctr3, self._octree._s_src6, surf.panel_nodes,
-            surf.panel_normals, sw.reshape(n_p, n_b), out_r, out_i, ke, lib, nt,
+            surf.panel_normals, sw.reshape(surf.n_panels, surf.n_b),
+            out_r, out_i, ke, lib, nt,
         )
         ts_ms = (time.perf_counter() - tts0) * 1e3
         sing_ms = self._apply_row_rules(
@@ -730,12 +754,9 @@ class TargetSpecificBBQ(_BBQMatrixFreeBase):
         )
         kev = int(ke[0])
         self.total_runtime_near_kernel_evals += kev
-        self.last_stats = FastBBQApplyStats(
-            f"target_specific_{self.ball_center_mode}", self.setup_ms,
-            (time.perf_counter() - t0) * 1e3, far_ms, ts_ms, 0.0, sing_ms,
-            ts_ms + sing_ms, kev, 0, self.n_balls, self.ball_order,
-            self.ball_order + 1, self.storage_floats,
-            self.storage_floats * 8.0 / (1024.0 * 1024.0),
+        self.last_stats = self._make_apply_stats(
+            f"target_specific_{self.ball_center_mode}", t0, far_ms, ts_ms, 0.0,
+            sing_ms, ts_ms + sing_ms, kev, 0, self.n_balls, self.ball_order + 1,
         )
         return (out_r + 1j * out_i) if (is_c and out_i is not None) else out_r
 
@@ -756,7 +777,8 @@ class CompiledQBXBaseline(_BBQMatrixFreeBase):
         self.order_qbx = self.ball_order
         self.q_up = (
             max(2 * surface.quad_order + 10, 32 if tol <= 5e-9 else 24)
-            if q_up is None else int(q_up)
+            if q_up is None
+            else int(q_up)
         )
         self.m_up = self.q_up**2
         n_p, n_b, n_tot = surface.n_panels, surface.n_b, surface.n_nodes
@@ -778,8 +800,8 @@ class CompiledQBXBaseline(_BBQMatrixFreeBase):
                     smt.extend(range(n_b))
                     sms.extend([j] * n_b)
             sptr[i + 1] = len(smt)
-            wi = float(surface.panel_widths[i])
-            rc = float(radius_factor) * wi
+            wi, rc = float(surface.panel_widths[i]), float(radius_factor)
+            rc *= wi
             chk = surface.panel_nodes[ti].reshape(-1, 3)
             for a in range(n_b):
                 tidx, xt, ntv, ru = (
@@ -799,7 +821,15 @@ class CompiledQBXBaseline(_BBQMatrixFreeBase):
         ctrs = surface.nodes + qrad[:, None] * surface.normals
         self._ctr3 = tuple(as_f64(ctrs[:, a]) for a in range(3))
         self._near_ptr, self._near_panels = nptr, as_i32(npans)
-        self._sm_csr = (sptr, as_i32(smt), as_i32(sms))
+        e32, e64 = np.empty(0, np.int32), np.empty(0)
+        zp = np.zeros(n_p + 1, np.int32)
+        self._sm_csrs = (
+            (zp, e32, e32, e64, e64, e64),
+            (zp, e32, e32),
+            (sptr, as_i32(smt), as_i32(sms)),
+        )
+        self._m_mid = 0
+        self._mid_src6 = (np.empty(0),) * 6
         self.setup_ms, self.last_apply_ms = (time.perf_counter() - t0) * 1e3, 0.0
 
     def apply(
@@ -807,49 +837,19 @@ class CompiledQBXBaseline(_BBQMatrixFreeBase):
     ) -> np.ndarray:
         """Apply the one-sided compiled QBX baseline."""
         t0 = time.perf_counter()
-        nt = self.n_threads if n_threads is None else int(n_threads)
-        surf = self.surface
-        n_p, n_b, n_tot = surf.n_panels, surf.n_b, surf.n_nodes
-        dens = np.asarray(density).reshape(n_tot)
-        is_c = self.spec.is_complex or bool(np.iscomplexobj(dens))
+        nt, dens, is_c, lib, sw, out_r, out_i = self._begin_apply(
+            density, n_threads, 0.0
+        )
         dt = np.complex128 if is_c else np.float64
-        lib = _get_bbq_fast_lib() if self.use_compiled else None
         usw = self._upsample_density(dens, self._up_l1d, self._up_weights).astype(
             dt, copy=False
         )
-        sw = (dens * surf.quad_weights).astype(dt, copy=False)
-        out_r, out_i = _init_out_alpha(n_tot, dens, 0.0, is_c)
         self._apply_far_l2p(dens, out_r, out_i, lib, nt)
         ked = np.zeros(1, np.int64)
-        if lib is not None and (not is_c or self.spec.family == "helmholtz"):
-            if self._sm_csr[1].size > 0:
-                f_src6 = (*self._octree._s_xyz, *self._octree._s_nrm)
-                _apply_smooth_rows_rc(
-                    n_p, n_b, n_b, self.spec.layer_tuple(is_c), self._sm_csr,
-                    self._octree._s_xyz, f_src6, sw, out_r, out_i, ked, nt,
-                )
-        else:
-            swp, layers = sw.reshape(n_p, n_b), _iter_active_layers(self.spec, is_c)
-            sptr, _, ssrc = self._sm_csr
-            for i in range(n_p):
-                s0, s1 = int(sptr[i]), int(sptr[i + 1])
-                if s0 < s1:
-                    sp = np.unique(ssrc[s0:s1])
-                    df = (
-                        surf.panel_nodes[i][:, None]
-                        - surf.panel_nodes[sp].reshape(-1, 3)[None]
-                    )
-                    swt, nrm_sp = (
-                        swp[sp].ravel(), surf.panel_normals[sp].reshape(-1, 3)[None]
-                    )
-                    vsm = np.zeros(n_b, dt)
-                    for coeff, lkt in layers:
-                        vsm += coeff * (eval_windowed_kernel(
-                            df, nrm_sp if lkt == "double" else None,
-                            BBQKernelSpec(self.spec.family, lkt, self.spec.param),
-                            part="full",
-                        ) @ swt)
-                    _add_rc(out_r, out_i, vsm, slice(i * n_b, (i + 1) * n_b))
+        self._apply_row_rules(
+            dens, sw, out_r, out_i, ked, lib, nt,
+            include_self=False, csrs=self._sm_csrs,
+        )
         self._apply_addthm_stage(
             self.order_qbx, self._near_ptr, self._near_panels, self._octree._s_xyz,
             self._ctr3, self._up_src6, self._up_nodes, self._up_nrms, usw,
@@ -858,8 +858,6 @@ class CompiledQBXBaseline(_BBQMatrixFreeBase):
         corr = complex(self.spec.alpha) - 0.5 * complex(self.spec.beta_dl)
         self.last_apply_ms = (time.perf_counter() - t0) * 1e3
         if is_c and out_i is not None:
-            return (
-                (out_r + 1j * out_i)
-                + corr * dens.astype(np.complex128, copy=False)
-            )
+            dc = dens.astype(np.complex128, copy=False)
+            return (out_r + 1j * out_i) + corr * dc
         return out_r + corr.real * dens.astype(np.float64, copy=False)

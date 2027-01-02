@@ -110,10 +110,8 @@ def _partition_normal_sheets(
             c0, c1, mask = ng[i0].copy(), ng[j0].copy(), np.ones(g.size, bool)
             for it in range(6):
                 nm = (ng @ c0) >= (ng @ c1)
-                if (
-                    not np.any(nm) or np.all(nm)
-                    or (it > 0 and np.array_equal(nm, mask))
-                ):
+                if (not np.any(nm) or np.all(nm)
+                        or (it > 0 and np.array_equal(nm, mask))):
                     break
                 mask = nm
                 m0, m1 = np.sum(ng[mask], axis=0), np.sum(ng[~mask], axis=0)
@@ -174,8 +172,8 @@ def _prefilter_entity_neighbors_csr(
         ) >= float(crease_cos)
         if not bool(np.all(k)):
             keep = (src_e, k)
+    ip = np.zeros(n_ent + 1, np.int32)
     if keep is None:
-        ip = np.zeros(n_ent + 1, np.int32)
         np.cumsum(deg, out=ip[1:])
         nt = (
             entity_neighbors
@@ -186,7 +184,6 @@ def _prefilter_entity_neighbors_csr(
         return nt, ip, as_i32(dst_e)
     src_e, k = keep
     kdst = as_i32(dst_e[k])
-    ip = np.zeros(n_ent + 1, np.int32)
     np.cumsum(np.bincount(src_e[k], minlength=n_ent), out=ip[1:])
     dl, ipl = kdst.tolist(), ip.tolist()
     return tuple(tuple(dl[ipl[i] : ipl[i + 1]]) for i in range(n_ent)), ip, kdst
@@ -230,6 +227,21 @@ def _refine_component_normal_wrap(
     return [g_idx] if len(sub) <= 1 else [g_idx[sg] for sg in sub]
 
 
+def _finalize_sheet_groups(
+    n_items: int, adj: Sequence[Sequence[int] | set[int]],
+    nrms: np.ndarray | None, normal_threshold: float, max_splits: int,
+) -> list[np.ndarray]:
+    groups = [
+        sg for comp in _connected_components_from_adj(n_items, adj)
+        for sg in _refine_component_normal_wrap(
+            np.asarray(comp, np.int64), nrms,
+            normal_threshold=normal_threshold, max_splits=max_splits,
+        )
+    ]
+    groups.sort(key=lambda a: int(a[0]) if a.size > 0 else -1)
+    return groups
+
+
 def _partition_mesh_topology_sheets(
     orig_idx: np.ndarray, normals_loc: np.ndarray | None, *,
     node_elem: np.ndarray | None,
@@ -246,22 +258,23 @@ def _partition_mesh_topology_sheets(
     raw: list[tuple[np.ndarray, frozenset[int], int]] = []
     use_elem = node_elem is not None and element_neighbors is not None
     if use_elem or node_neighbors is not None:
-        ents = (
-            node_elem[orig_idx]
-            if (use_elem and node_elem is not None) else orig_idx
-        )
+        ents = node_elem[orig_idx] if (use_elem and node_elem is not None) else orig_idx  # noqa: E501
         nbrs = element_neighbors if use_elem else node_neighbors
         assert nbrs is not None
         e2p: dict[int, list[int]] = {}
         for pos in range(m):
             e2p.setdefault(int(ents[pos]), []).append(pos)
-        loc_e = sorted(e2p)
-        loc_s = set(loc_e)
+        loc_e, loc_s = sorted(e2p), set(e2p)
         c_of = (
-            {e: int(surface_component_ids[orig_idx[pl[0]]])
-             for e, pl in e2p.items()}
+            {e: int(surface_component_ids[orig_idx[pl[0]]]) for e, pl in e2p.items()}
             if surface_component_ids is not None else {}
         )
+
+        def _enrm(e: int) -> np.ndarray | None:
+            if use_elem and elem_normals is not None:
+                return elem_normals[e]
+            return u_nrm[e2p[e][0]] if (not use_elem and u_nrm is not None) else None
+
         vis: set[int] = set()
         for e0 in loc_e:
             if e0 in vis:
@@ -271,26 +284,16 @@ def _partition_mesh_topology_sheets(
             while st:
                 ec = st.pop()
                 ce.append(ec)
-                na = (
-                    elem_normals[ec] if (use_elem and elem_normals is not None)
-                    else (u_nrm[e2p[ec][0]]
-                          if (not use_elem and u_nrm is not None) else None)
-                )
+                na = _enrm(ec)
                 for en in nbrs[ec]:
                     ei = int(en)
-                    if ei in vis or ei not in loc_s:
+                    if (ei in vis or ei not in loc_s
+                            or (surface_component_ids is not None
+                                and c_of.get(ei, -1) != c0)):
                         continue
-                    if (surface_component_ids is not None
-                            and c_of.get(ei, -1) != c0):
-                        continue
-                    nb_ = (
-                        elem_normals[ei] if (use_elem and elem_normals is not None)
-                        else (u_nrm[e2p[ei][0]]
-                              if (not use_elem and u_nrm is not None) else None)
-                    )
-                    if na is not None and nb_ is not None and (
-                        float(np.dot(na, nb_)) < crease_cos
-                    ):
+                    nb_ = _enrm(ei)
+                    if (na is not None and nb_ is not None
+                            and float(np.dot(na, nb_)) < crease_cos):
                         continue
                     vis.add(ei)
                     st.append(ei)
@@ -343,8 +346,9 @@ def _partition_point_cloud_6d_sheets(
         vg = mg[np.isfinite(mg)]
         if vg.size > 0:
             dn_cap = 0.45 * float(np.percentile(vg, 25))
-    valid = aligned & (emid <= 0.45) & (
-        (dn <= dn_cap) if math.isfinite(dn_cap) else True
+    valid = (
+        aligned & (emid <= 0.45)
+        & ((dn <= dn_cap) if math.isfinite(dn_cap) else True)
     )
     fin = np.min(np.where(valid, dist, np.inf), axis=1)
     fin = fin[np.isfinite(fin)]
@@ -355,18 +359,13 @@ def _partition_point_cloud_6d_sheets(
         sp, r_loc = 0.25 * float(box_extent), 0.5 * float(box_extent)
     adj = valid & (dist <= r_loc)
     adj |= adj.T
-    groups = [
-        sg
-        for comp in _connected_components_from_adj(
-            m, [np.nonzero(adj[u])[0].tolist() for u in range(m)],
-        )
-        for sg in _refine_component_normal_wrap(
-            np.asarray(comp, np.int64), u_nrm,
-            normal_threshold=normal_threshold, max_splits=max_splits,
-        )
-    ]
-    groups.sort(key=lambda a: int(a[0]) if a.size > 0 else -1)
-    return groups, sp, dn_cap
+    return (
+        _finalize_sheet_groups(
+            m, [np.nonzero(adj[u])[0].tolist() for u in range(m)], u_nrm,
+            normal_threshold, max_splits,
+        ),
+        sp, dn_cap,
+    )
 
 
 def _group_child_sheets_topology(
@@ -404,8 +403,9 @@ def _group_child_sheets_topology(
                     tgts = e2s.get(nb)
                     if not tgts or (
                         entity_normals is not None
-                        and float(np.dot(entity_normals[eid], entity_normals[nb]))
-                        < crease_cos
+                        and float(
+                            np.dot(entity_normals[eid], entity_normals[nb])
+                        ) < crease_cos
                     ):
                         continue
                     for ej in tgts:
@@ -453,16 +453,7 @@ def _group_child_sheets_topology(
         np.vstack([m.mean_nrm for _, m in child_entries])
         if nrms_p is not None else None
     )
-    groups = [
-        sg
-        for comp in _connected_components_from_adj(n_ent, adj)
-        for sg in _refine_component_normal_wrap(
-            np.asarray(comp, np.int64), cs_n,
-            normal_threshold=normal_threshold, max_splits=max_splits,
-        )
-    ]
-    groups.sort(key=lambda a: int(a[0]) if a.size > 0 else -1)
-    return groups
+    return _finalize_sheet_groups(n_ent, adj, cs_n, normal_threshold, max_splits)
 
 
 def _trilinear_corner_offsets(dim: int) -> np.ndarray:
@@ -527,8 +518,7 @@ def _build_trilinear_hat_topology(
         keys = _unique_grid_vertex_keys(va, int(1 << (tl.tree_depth + 1)) + 2)
         _, fi, inv = np.unique(keys, return_index=True, return_inverse=True)
         vu = as_i64(va[fi])
-        nv = int(vu.shape[0])
-        bv = as_i64(inv.reshape(tl.n_boxes, n_c))
+        nv, bv = int(vu.shape[0]), as_i64(inv.reshape(tl.n_boxes, n_c))
         ec = _csr_from_coo(
             np.ones(tl.n_boxes * n_c), np.arange(tl.n_boxes * n_c), bv.ravel(),
             (tl.n_boxes * n_c, nv),
@@ -538,13 +528,9 @@ def _build_trilinear_hat_topology(
         e_mats.append(ec)
         e_mats_t.append(ec.T.tocsr())
         v_maps.append({tuple(int(c) for c in vu[i]): i for i in range(nv)})
-    p_l: list[sps.csr_matrix | None] = []
-    r_l: list[sps.csr_matrix | None] = []
-    for lev in range(n_eff_levels):
-        if lev == n_eff_levels - 1:
-            p_l.append(None)
-            r_l.append(None)
-            continue
+    p_l: list[sps.csr_matrix | None] = [None] * n_eff_levels
+    r_l: list[sps.csr_matrix | None] = [None] * n_eff_levels
+    for lev in range(n_eff_levels - 1):
         vc, pm, pr, pc, pv = v_coords[lev], v_maps[lev + 1], [], [], []
         for vi in range(int(vc.shape[0])):
             for p_c, wv in _dyadic_parent_stencil(vc[vi], dim):
@@ -554,8 +540,7 @@ def _build_trilinear_hat_topology(
         p_csr = _csr_from_coo(
             pv, pr, pc, (int(vc.shape[0]), int(v_coords[lev + 1].shape[0])),
         )
-        p_l.append(p_csr)
-        r_l.append(p_csr.T.tocsr())
+        p_l[lev], r_l[lev] = p_csr, p_csr.T.tocsr()
     return v_coords, b_vids_l, e_mats, e_mats_t, p_l, r_l
 
 
@@ -568,15 +553,13 @@ def _sheets_connected_at_vertex(
 ) -> bool:
     if has_comp_ids and mi.comp_id != mj.comp_id:
         return False
-    if nrms_p is not None and float(
-        np.dot(mi.mean_nrm, mj.mean_nrm)
-    ) < float(normal_threshold):
+    if (nrms_p is not None
+            and float(np.dot(mi.mean_nrm, mj.mean_nrm)) < float(normal_threshold)):
         return False
     if sheet_mode == "normal":
         return True
     if has_mesh_adj and entity_neighbors is not None:
-        bi = mi.boundary_elem_ids or mi.elem_ids
-        bj = mj.boundary_elem_ids or mj.elem_ids
+        bi, bj = mi.boundary_elem_ids or mi.elem_ids, mj.boundary_elem_ids or mj.elem_ids  # noqa: E501
         if not bi or not bj:
             return False
         if not bi.isdisjoint(bj):
@@ -585,18 +568,14 @@ def _sheets_connected_at_vertex(
         return any(
             nb in ot and (
                 entity_normals is None
-                or float(np.dot(entity_normals[eid], entity_normals[nb]))
-                >= crease_cos
-            )
-            for eid in sm for nb in entity_neighbors[eid]
+                or float(np.dot(entity_normals[eid], entity_normals[nb])) >= crease_cos  # noqa: E501
+            ) for eid in sm for nb in entity_neighbors[eid]
         )
     if nrms_p is not None:
         ii, ij = mi.node_idx, mj.node_idx
         if ii is None or ij is None or ii.size == 0 or ij.size == 0:
             return False
-        rm = min(
-            0.75 * float(box_extent), 3.0 * max(mi.spacing, mj.spacing, 1e-12),
-        )
+        rm = min(0.75 * float(box_extent), 3.0 * max(mi.spacing, mj.spacing, 1e-12))
         return _pairs_coplanar_6d(
             pts_p, nrms_p, ii, ij, rm, crease_cos, min(mi.dn_cap, mj.dn_cap),
         )
@@ -647,19 +626,16 @@ def _build_sheet_split_trilinear_hat_topology(
                         (bi, si, bj, sj) if (bi, si) < (bj, sj)
                         else (bj, sj, bi, si)
                     )
-                    conn = pcache.get(pk)
-                    if conn is None:
-                        conn = _sheets_connected_at_vertex(
+                    if pk not in pcache:
+                        pcache[pk] = _sheets_connected_at_vertex(
                             sh_l[bi][si], sh_l[bj][sj], sheet_mode=sheet_mode,
                             box_extent=float(tl.box_extent), pts_p=pts_p,
                             nrms_p=nrms_p, has_mesh_adj=has_mesh_adj,
                             entity_neighbors=entity_neighbors,
-                            entity_normals=entity_normals,
-                            has_comp_ids=has_comp_ids, crease_cos=crease_cos,
-                            normal_threshold=normal_threshold,
+                            entity_normals=entity_normals, has_comp_ids=has_comp_ids,
+                            crease_cos=crease_cos, normal_threshold=normal_threshold,
                         )
-                        pcache[pk] = conn
-                    if conn:
+                    if pcache[pk]:
                         adj[i].append(j)
                         adj[j].append(i)
             for cid, comp in enumerate(_connected_components_from_adj(m, adj)):
@@ -699,8 +675,7 @@ def _build_sheet_split_trilinear_hat_topology(
                 sig = tuple(
                     pmap[(pb, ps, sum(
                         (pvt[a] - int(pg[a])) << (dim - 1 - a) for a in range(dim)
-                    ))]
-                    for pvt, _ in supp
+                    ))] for pvt, _ in supp
                 )
                 ref.setdefault((cnat[(b, si, ci)], sig), []).append((b, si, ci))
             for gkey in sorted(ref):

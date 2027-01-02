@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from loopty import Rows, Schedule, StageBundle
+from loopty import PrecisionBudget, Rows, Schedule, StageBundle
 from loopty.runtime import num_threads as _loopty_num_threads
 
 from volumential._runtime.native_c_backend import (
@@ -124,20 +124,22 @@ def compile_stage_bundle(
     extra_flags: tuple[str, ...] = DEFAULT_EXTRA_CFLAGS,
     use_from_stages: bool = False,
     compose_inner_contracts: bool = False,
+    precision_budget: PrecisionBudget | None = None,
+    target_tol: float | None = None,
 ) -> tuple[Any | None, bool]:
     """Compile a Loopty ``StageBundle`` with graceful OpenMP/native fallback."""
     for omp, nat in ((True, True), (False, True), (False, False)):
         try:
             kw: dict[str, Any] = {
-                "name": name,
-                "openmp": omp,
-                "opt_level": 3,
-                "native": nat,
-                "extra_flags": extra_flags,
-                "cache": True,
+                "name": name, "openmp": omp, "opt_level": 3, "native": nat,
+                "extra_flags": extra_flags, "cache": True,
             }
             if compose_inner_contracts:
                 kw["compose_inner_contracts"] = True
+            if precision_budget is not None:
+                kw["precision_budget"] = precision_budget
+            if target_tol is not None:
+                kw["target_tol"] = float(target_tol)
             bundle = (
                 StageBundle.from_stages(stages, **kw)
                 if use_from_stages

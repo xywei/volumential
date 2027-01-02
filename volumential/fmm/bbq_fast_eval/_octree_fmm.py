@@ -6,8 +6,14 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from scipy import special as sp
 
+from volumential.fmm._bie_common.bbq_core import (
+    eval_bbq_outgoing_and_grad,
+    eval_bbq_regular_basis,
+)
 from volumential.fmm._bie_common.dispatch import as_f64, as_i32
+from volumential.fmm._bie_common.patch_surface import IntrinsicPatchSurface
 from volumential.fmm.bbq_fast_eval._backend import (
     _cached_check_sphere_basis,
     _can_use_compiled,
@@ -16,11 +22,6 @@ from volumential.fmm.bbq_fast_eval._backend import (
     _select_ball_order,
 )
 from volumential.fmm.bbq_fast_eval.specs import FastBBQOperatorSpec
-from volumential.fmm.compressed_bbq import (
-    IntrinsicPatchSurface,
-    eval_bbq_outgoing_and_grad,
-    eval_bbq_regular_basis,
-)
 
 
 class _CompiledOctreeFarField:
@@ -74,7 +75,6 @@ class _CompiledOctreeFarField:
         self._build_hierarchy(orig, ext, lev)
 
     def _build_hierarchy(self, orig: np.ndarray, ext: float, lev: int) -> None:
-        """Build octree boxes, interaction lists, M2L groups, and transfers."""
         s = self.surface
         n_p, n_b, nb, side = s.n_panels, s.n_b, 1 << lev, ext / float(1 << lev)
         ijk = np.clip(
@@ -148,8 +148,11 @@ class _CompiledOctreeFarField:
                 for ci, pi in enumerate(ld["parent_of"]):
                     ch_of.setdefault(int(pi), []).append(ci)
                 cands = [
-                    [a for pa in coll[int(ld["parent_of"][b])]
-                     for a in ch_of.get(pa, ())]
+                    [
+                        a
+                        for pa in coll[int(ld["parent_of"][b])]
+                        for a in ch_of.get(pa, ())
+                    ]
                     for b in range(nc)
                 ]
             for b in range(nc):
@@ -162,8 +165,10 @@ class _CompiledOctreeFarField:
             ld["m2l_pairs"], coll = m2l_p, n_coll
         for i in range(n_p):
             ns = sorted(
-                int(pid) for bj in coll[int(self.panel_to_leaf[i])]
-                for pid in ord_p[lptr[bj] : lptr[bj + 1]] if int(pid) != i
+                int(pid)
+                for bj in coll[int(self.panel_to_leaf[i])]
+                for pid in ord_p[lptr[bj] : lptr[bj + 1]]
+                if int(pid) != i
             )
             nlu = set(ns) | {i}
             self.near_panels.append(tuple(ns))
@@ -190,13 +195,10 @@ class _CompiledOctreeFarField:
             self._levels_data.append(ld)
 
     def _build_check_proj(self, rad: float) -> tuple[np.ndarray, np.ndarray, int]:
-        """Build exact orthogonal check-sphere projection ``(N_modes, N_chk)``."""
         uw, yt = self._chk_wts, self._y_chk_T
         if self.spec.family != "helmholtz":
             pr = as_f64(yt * uw[None])
             return pr, np.zeros_like(pr), 0
-        from scipy import special as sp
-
         kr = self.spec.param * rad
         ur, df, pz = (1 if kr >= 2.0 else 0), 1.0, 1.0
         isc = np.empty(self.n_modes, np.complex128)
@@ -214,7 +216,6 @@ class _CompiledOctreeFarField:
         return as_f64(pc.real), as_f64(pc.imag), ur
 
     def _eval_reg_fast(self, pts: np.ndarray, radius: float) -> np.ndarray:
-        """Evaluate regular local basis at ``pts`` using compiled backend."""
         lib = _get_bbq_fast_lib() if self.use_compiled else None
         if lib is not None:
             out = np.empty((1, int(pts.shape[0]), self.n_modes))
@@ -232,7 +233,6 @@ class _CompiledOctreeFarField:
     def _build_octant_transfers(
         self, cside: float, crad: float, prad: float
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Build the 8 exact octant M2M and L2L translation matrices."""
         up, uw, yt = self._chk_dirs, self._chk_wts, self._y_chk_T
         dt = np.complex128 if self.spec.is_complex else np.float64
         m2m = np.empty((8, self.n_modes, self.n_modes), dt)
@@ -262,7 +262,6 @@ class _CompiledOctreeFarField:
         return m2m, l2l
 
     def _pack_m2l_groups(self, ld: dict[str, Any]) -> None:
-        """Group level List-2 pairs by unique integer translation offset."""
         nb, ijk, side = ld["n_boxes"], ld["ijk"], ld["side"]
         smap: dict[tuple[int, ...], int] = {}
         shs: list[tuple[float, float, float]] = []
@@ -286,7 +285,6 @@ class _CompiledOctreeFarField:
         )
 
     def _precompute_m2l_mats(self, ld: dict[str, Any]) -> None:
-        """Precompute compact ``(n_groups, n_modes, n_modes)`` M2L matrices."""
         lib = _get_bbq_fast_lib() if self.use_compiled else None
         if lib is None or ld["n_groups"] <= 0:
             return
@@ -338,9 +336,8 @@ class _CompiledOctreeFarField:
                     sw.astype(dt, copy=False), mleaf,
                 )
             else:
-                swr, swi, tmp = as_f64(sw.real), as_f64(sw.imag), np.zeros(
-                    (nl, self.n_modes)
-                )
+                swr, swi = as_f64(np.real(sw)), as_f64(np.imag(sw))
+                tmp = np.zeros((nl, self.n_modes))
 
                 def _pr(bs: float, gs: float, wa: np.ndarray) -> np.ndarray:
                     tmp.fill(0.0)
@@ -387,7 +384,6 @@ class _CompiledOctreeFarField:
     def _apply_level_m2l(
         self, ld: dict[str, Any], mc: np.ndarray, lcur: np.ndarray, lib: Any, nt: int
     ) -> None:
-        """Accumulate level M2L translations into ``lcur`` in place."""
         is_c, is_h = bool(np.iscomplexobj(lcur)), self.spec.family == "helmholtz"
         if lib is None:
             self._m2l_numpy(ld, mc, lcur)
@@ -402,14 +398,16 @@ class _CompiledOctreeFarField:
                     as_f64(lcur), None, nt,
                 )
             else:
-                lr, li = as_f64(lcur.real), as_f64(lcur.imag)
+                lr, li = as_f64(np.real(lcur)), as_f64(np.imag(lcur))
                 if is_h and ti is not None:
                     _loopty_octree_m2l_apply_mats(
                         nb, nm, tp, ps, pg, tr, as_f64(ti),
-                        as_f64(mc.real), as_f64(mc.imag), lr, li, nt,
+                        as_f64(np.real(mc)), as_f64(np.imag(mc)), lr, li, nt,
                     )
                 else:
-                    for mp, lp in ((as_f64(mc.real), lr), (as_f64(mc.imag), li)):
+                    for mp, lp in (
+                        (as_f64(np.real(mc)), lr), (as_f64(np.imag(mc)), li)
+                    ):
                         _loopty_octree_m2l_apply_mats(
                             nb, nm, tp, ps, pg, tr, None, mp, None, lp, None, nt
                         )
@@ -429,15 +427,14 @@ class _CompiledOctreeFarField:
         if not is_c or is_h:
             _cm(mc, lcur)
         else:
-            lr, li = as_f64(lcur.real), as_f64(lcur.imag)
-            _cm(as_f64(mc.real), lr)
-            _cm(as_f64(mc.imag), li)
+            lr, li = as_f64(np.real(lcur)), as_f64(np.imag(lcur))
+            _cm(as_f64(np.real(mc)), lr)
+            _cm(as_f64(np.imag(mc)), li)
             lcur[:] = lr + 1j * li
 
     def _p2m_numpy(
         self, lld: dict[str, Any], swp: np.ndarray, out: np.ndarray
     ) -> None:
-        """Pure-NumPy fallback for real or complex octree P2M."""
         is_c = bool(np.iscomplexobj(out))
         bc, gc = complex(self.spec.beta_dl), complex(self.spec.gamma_sl)
         bd: Any = bc if is_c else bc.real
@@ -454,8 +451,9 @@ class _CompiledOctreeFarField:
             val, grd = eval_bbq_regular_basis(
                 pts, rad, self.order_fmm, family=fam, param=par
             )
-            acc = gs * (val.T @ w) if abs(gs) > 0 else np.zeros(
-                self.n_modes, out.dtype
+            acc = (
+                gs * (val.T @ w) if abs(gs) > 0
+                else np.zeros(self.n_modes, out.dtype)
             )
             if abs(bd) > 0.0:
                 if grd is None:
@@ -478,7 +476,6 @@ class _CompiledOctreeFarField:
     def _m2l_numpy(
         self, ld: dict[str, Any], mc: np.ndarray, lcur: np.ndarray
     ) -> None:
-        """Pure-NumPy fallback for grouped spherical-harmonic M2L."""
         rad, urob = float(ld["radius"]), bool(ld["use_robin"])
         is_c = bool(np.iscomplexobj(lcur))
         proj: Any = (ld["proj_r"] + 1j * ld["proj_i"]) if is_c else ld["proj_r"]

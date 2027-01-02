@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from volumential.fmm.compressed_bbq._off_surface import (
+from volumential.fmm._bie_common.bbq_core import (
     LocalBallExpansion,
     eval_bbq_outgoing_and_grad,
     eval_bbq_regular_basis,

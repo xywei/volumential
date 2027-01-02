@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unified BBQ (Ball + RKE) solver across smooth, edge, and vertex 3D domains."""
+"""Unified BBQ (Ball + RKE) solver across smooth, edge, and vertex 3D."""
 
 from __future__ import annotations
 
@@ -10,19 +10,19 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Literal
 
 import numpy as np
-from scipy.sparse.linalg import LinearOperator, gmres
 
+from volumential.fmm._bie_common.bbq_core import (
+    apply_sym6_vec as _apply_sym6_vec,
+    eval_windowed_kernel,
+    evaluate_off_surface_bbq as _evaluate_off_surface_impl,
+    greens_boundary_data_3d,
+)
+from volumential.fmm._bie_common.patch_surface import IntrinsicPatchSurface
+from volumential.fmm._bie_common.solvers import run_right_precond_gmres
 from volumential.fmm.compressed_bbq import (
     BBQKernelSpec,
     CompressedBBQConfig,
     CompressedBBQOperator,
-    IntrinsicPatchSurface,
-    eval_windowed_kernel,
-    greens_boundary_data_3d,
-)
-from volumential.fmm.compressed_bbq._off_surface import (
-    _apply_sym6_vec,
-    _evaluate_off_surface_impl,
 )
 from volumential.fmm.fast_surface_bie import (
     CompiledSurfaceBIEOperator,
@@ -69,7 +69,6 @@ from volumential.fmm.vertex_rcip_hardening import (
 def _cat_2x2(
     a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray
 ) -> np.ndarray:
-    """Assemble batched 2x2 block matrix along axes (-2, -1)."""
     return np.concatenate(
         [np.concatenate([a, b], -1), np.concatenate([c, d], -1)], -2
     )
@@ -135,24 +134,27 @@ class _AxisymmetricLensRKERecipBackend:
         dec = np.concatenate([
             np.concatenate(
                 [_sh(0, uh, ua, ub), _sh(uh, self.u_edge, ua, ub, adj=(i == 0))], 1
-            ) for i, (ua, ub) in enumerate(self.caps_u)
+            )
+            for i, (ua, ub) in enumerate(self.caps_u)
         ], 2)
         dce = np.concatenate([
             np.concatenate(
                 [_sh(ua, ub, 0, uh), _sh(ua, ub, uh, self.u_edge, adj=(i == 0))], 2
-            ) for i, (ua, ub) in enumerate(self.caps_u)
+            )
+            for i, (ua, ub) in enumerate(self.caps_u)
         ], 1)
         dcp = np.concatenate([
             np.concatenate([
                 _sh(uat, ubt, uas, ubs, same=(i == j), adj=(abs(i - j) == 1))
                 for j, (uas, ubs) in enumerate(self.caps_u)
-            ], 2) for i, (uat, ubt) in enumerate(self.caps_u)
+            ], 2)
+            for i, (uat, ubt) in enumerate(self.caps_u)
         ], 1)
-        a_m = _cat_2x2(
+        self.a_modes = _cat_2x2(
             np.broadcast_to(e2s, (nm, 2 * n_sh, 2 * n_sh)), -2.0 * dec,
             -2.0 * (dce @ r_cb), np.eye(nc * n_sh, dtype=dt) - 2.0 * dcp,
         )
-        self.m_base, self.r_cb, self.recon, self.a_modes = m_base, r_cb, recon, a_m
+        self.m_base, self.r_cb, self.recon = m_base, r_cb, recon
         self.n_coarse = self.n_phi * self.n_c_mode
         self.n_fine = self.n_phi * (self.n_sub + 1 + nc) * n_sh
         self.setup_time_s = time.perf_counter() - t0
@@ -161,7 +163,7 @@ class _AxisymmetricLensRKERecipBackend:
         self, source_coords: Sequence[np.ndarray], targets: np.ndarray,
         *, rtol: float = 1e-13,
     ) -> tuple[np.ndarray, list[int], float, float]:
-        """Solve modal GMRES for all sources and evaluate batched close targets."""
+        """Solve modal GMRES for all sources and evaluate close targets."""
         ns, nph, pu = len(source_coords), self.n_phi, self.p_u
         nsh, ncm = self.n_sh, self.n_c_mode
         phis = 2.0 * np.pi * np.arange(nph) / nph
@@ -189,16 +191,14 @@ class _AxisymmetricLensRKERecipBackend:
                 ])
             r_hat, mit = np.fft.fft(rhs, axis=0), 0
             for kf in range(nph):
-                mi, itm = min(kf, nph - kf), [0]
-                sk, info = gmres(
-                    self.a_modes[mi], r_hat[kf], rtol=rtol, atol=0.0,
-                    restart=min(60, ncm),
-                    callback=lambda _r, _i=itm: _i.__setitem__(0, _i[0] + 1),
-                    callback_type="pr_norm",
+                mi = min(kf, nph - kf)
+                info, _, hist, sk, _, _, _ = run_right_precond_gmres(
+                    ncm, True, lambda v, m=self.a_modes[mi]: m @ v, r_hat[kf],
+                    tol=rtol, restart=min(60, ncm),
                 )
                 if info != 0:
                     raise RuntimeError(f"Lens mode {kf} GMRES failed (info={info})")
-                s_hat[si, kf], mit = sk, max(mit, itm[0])
+                s_hat[si, kf], mit = sk, max(mit, len(hist))
             iters.append(mit)
         solve_s, te0 = time.perf_counter() - ts0, time.perf_counter()
 
@@ -223,8 +223,10 @@ class _AxisymmetricLensRKERecipBackend:
         shells.extend([
             (self.h0, 2.0 * self.h0, sbp[:, :, nsh:].reshape(sh_sh)),
             (0.0, self.h0, sbp[:, :, :nsh].reshape(sh_sh)),
-            *((ua, ub, sp[:, :, (2 + ic) * nsh : (3 + ic) * nsh].reshape(sh_sh))
-              for ic, (ua, ub) in enumerate(self.caps_u)),
+            *(
+                (ua, ub, sp[:, :, (2 + ic) * nsh : (3 + ic) * nsh].reshape(sh_sh))
+                for ic, (ua, ub) in enumerate(self.caps_u)
+            ),
         ])
         ta, sy = np.atleast_2d(np.asarray(targets, float)), self.lens.arc_scale
         u_out = np.zeros((ns, len(ta)), self.dtype)
@@ -242,34 +244,36 @@ class _AxisymmetricLensRKERecipBackend:
                     eu = 1e-6 * du
                     for _ in range(10):
                         up_, um_ = min(ub, ucl + eu), max(ua, ucl - eu)
-                        u3 = np.array([ucl, up_, um_])
-                        r3, z3 = self.lens.eval_meridian(cap, u3)[:2]
+                        r3, z3 = self.lens.eval_meridian(
+                            cap, np.array([ucl, up_, um_])
+                        )[:2]
                         iv = 1.0 / max(up_ - um_, 1e-30)
                         dr, dz = float(r3[1] - r3[2]) * iv, float(z3[1] - z3[2]) * iv
                         den = dr * dr + dz * dz
                         if den < 1e-30:
                             break
-                        stp = (
-                            (rt - float(r3[0])) * dr + (zt - float(z3[0])) * dz
-                        ) / den
+                        stp = ((rt - float(r3[0])) * dr + (zt - float(z3[0])) * dz)
+                        stp /= den
                         ucl = float(np.clip(ucl + stp, ua, ub))
                         if abs(stp) < 1e-13 * du:
                             break
                     rcl, zcl = self.lens.eval_meridian(cap, np.array([ucl]))[:2]
                     md = math.hypot(rt - float(rcl[0]), zt - float(zcl[0]))
-                    rsc = max(float(rcl[0]), 0.05 * self.lens.radius)
-                    dph = min(0.5 * math.pi, max(md / rsc, 1e-13))
-                    n_ph = 96 if dph < 1e-3 else 64
-                    dphi, wphi = sinh_quad_1d(-math.pi, math.pi, 0.0, dph, n_ph)
+                    rmn = max(float(rcl[0]), 0.05 * self.lens.radius)
+                    dph = min(0.5 * math.pi, max(md / rmn, 1e-13))
+                    dphi, wphi = sinh_quad_1d(
+                        -math.pi, math.pi, 0.0, dph, 96 if dph < 1e-3 else 64
+                    )
                     lph = trigonometric_interp_matrix(nph, pht + dphi)
                     close = md < 2.0 * sy * du
-                    if close:
-                        nu = 40 if md < 0.2 * sy * du else 28
-                        uq, wuq = sinh_quad_1d(
-                            ua, ub, ucl, max(md / sy, 1e-13 * du), nu
+                    uq, wuq = (
+                        sinh_quad_1d(
+                            ua, ub, ucl, max(md / sy, 1e-13 * du),
+                            40 if md < 0.2 * sy * du else 28,
                         )
-                    else:
-                        uq, wuq = un, wn
+                        if close
+                        else (un, wn)
+                    )
                     rs, zs, nrs, nzs, js = self.lens.eval_meridian(cap, uq)
                     kv = _dlp_axi_3d(
                         rt, zt, rs[None], zs[None], nrs[None], nzs[None],
@@ -324,7 +328,7 @@ class UnifiedBBQConfig:
 
 @dataclass(frozen=True)
 class UnifiedBBQResult:
-    """Unified accuracy, iteration, timing, and cost summary for all geometries."""
+    """Unified accuracy, iteration, timing, and cost summary."""
 
     geometry_name: str
     classification: BBQFeatureClassification
@@ -351,7 +355,7 @@ class UnifiedBBQResult:
     cost_summary: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize scalar metrics and cost diagnostics to a JSON-friendly dict."""
+        """Serialize scalar metrics and cost diagnostics to a dict."""
         skip = {
             "classification", "kernel", "gmres_iters_per_source",
             "potentials", "rel_errors",
@@ -371,7 +375,6 @@ class UnifiedBBQResult:
 def _apply_adjoint_dl_operator(
     op_dl: CompressedBBQOperator, sigma: np.ndarray
 ) -> np.ndarray:
-    """Apply discrete adjoint double-layer operator ``K* = W^{-1} D^T W``."""
     s = op_dl.surface
     np_, nb, nt = s.n_panels, s.n_b, s.n_nodes
     is_c = op_dl.spec.is_complex or bool(np.iscomplexobj(sigma))
@@ -438,7 +441,8 @@ class UnifiedBBQSurfaceSolver:
             if (
                 self.classification.dominant_class == "smooth"
                 or self.config.allow_unrefined_bbq
-                or self.config.bvp_kind == "neumann" or an is None
+                or self.config.bvp_kind == "neumann"
+                or an is None
             ):
                 self._init_smooth_bbq(geometry)
             elif isinstance(an, SphericalLens3D):
@@ -457,7 +461,6 @@ class UnifiedBBQSurfaceSolver:
         self.setup_time_s = time.perf_counter() - t0
 
     def _to_patch_surface(self, g: GeometryInput) -> IntrinsicPatchSurface:
-        """Return an ``IntrinsicPatchSurface`` representation for any geometry."""
         if isinstance(g, IntrinsicPatchSurface):
             return g
         q_ed = max(6, min(self.config.p_u, 8))
@@ -474,7 +477,6 @@ class UnifiedBBQSurfaceSolver:
     def _make_bbq_op(
         self, surf: IntrinsicPatchSurface, spec: BBQKernelSpec
     ) -> CompressedBBQOperator:
-        """Build a single-level ``CompressedBBQOperator`` with solver config."""
         bo = self.config.bbq_order
         p = int(bo) if bo is not None else (20 if self.config.tol <= 1e-9 else 16)
         return CompressedBBQOperator(
@@ -484,7 +486,6 @@ class UnifiedBBQSurfaceSolver:
         )
 
     def _init_smooth_bbq(self, surface: IntrinsicPatchSurface) -> None:
-        """Assemble single-level CompressedBBQ and optional coarse preconditioner."""
         self._mode = "smooth_bbq"
         ospec = (
             BBQKernelSpec(self.spec.family, "double", self.spec.param)
@@ -509,7 +510,6 @@ class UnifiedBBQSurfaceSolver:
                 )
 
     def _init_lens_rke_rcip(self, lens: SphericalLens3D) -> None:
-        """Assemble reusable nested dyadic RKE-shell RCIP for SphericalLens3D."""
         self._mode = "lens_rke_rcip"
         self._lens_backend = _AxisymmetricLensRKERecipBackend(
             lens, pde=self.spec.family, param=self.spec.param,
@@ -517,7 +517,6 @@ class UnifiedBBQSurfaceSolver:
         )
 
     def _init_ridge_rke_rcip(self, ridge: VariableDihedralRidge3D) -> None:
-        """Assemble hybrid top-L_top + Chebyshev-in-(theta, log gamma) RKE-RCIP."""
         self._mode = "ridge_cheb_rke_rcip"
         self._ridge_op = build_3d_ridge_chebyshev_rcip_operator(
             ridge, pde=self.spec.family, param=self.spec.param,
@@ -535,7 +534,6 @@ class UnifiedBBQSurfaceSolver:
     def _eval_off(
         self, op: CompressedBBQOperator, targets: np.ndarray, densities: np.ndarray
     ) -> tuple[np.ndarray, int]:
-        """Evaluate close & far targets for 1+ densities via shared BBQ core."""
         out, nb = _evaluate_off_surface_impl(
             op, targets, densities, order=op._bbq_order,
             return_ball_count=True, ball_radius_scale=self.config.ball_radius_scale,
@@ -545,7 +543,7 @@ class UnifiedBBQSurfaceSolver:
     def evaluate_smooth_layer_potential(
         self, density: np.ndarray, targets: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray | None, int]:
-        """Evaluate a BBQ layer potential on & off surface (scalar or Stokeslet)."""
+        """Evaluate a BBQ layer potential on and off surface."""
         if self._bbq_op is None:
             raise RuntimeError("Requires a patch BBQ operator.")
         on_s = self._bbq_op.evaluate(density)
@@ -563,16 +561,19 @@ class UnifiedBBQSurfaceSolver:
         self, sources: Sequence[dict[str, Any] | np.ndarray], targets: np.ndarray,
         ci: np.ndarray | None, cn: np.ndarray | None,
     ) -> tuple[Any, ...]:
-        """Normalize source dicts/coords and prepend optional canonical targets."""
         sc, sd = [], []
         for idx, s in enumerate(sources):
             raw = s["coord"] if isinstance(s, dict) else s
             co = np.asarray(raw, float).reshape(3)
             sc.append(co)
-            sd.append(dict(s) if isinstance(s, dict) else {
-                "name": f"source_{idx}", "coord": co,
-                "dist_to_boundary": float("nan"), "dist_over_h": float("nan"),
-            })
+            sd.append(
+                dict(s)
+                if isinstance(s, dict)
+                else {
+                    "name": f"source_{idx}", "coord": co,
+                    "dist_to_boundary": float("nan"), "dist_over_h": float("nan"),
+                }
+            )
         if not sc:
             raise ValueError("sources must be non-empty")
         tr = np.atleast_2d(np.asarray(targets, float))
@@ -592,7 +593,6 @@ class UnifiedBBQSurfaceSolver:
         n_local_balls: int = 0, cost_summary: dict[str, Any],
         precomputed_errs: tuple[Any, ...] | None = None,
     ) -> UnifiedBBQResult:
-        """Assemble a ``UnifiedBBQResult`` from errors, timings, and cost dict."""
         if precomputed_errs is not None:
             rr = None
             ei, en, me, p95, mxe, s0m, s0x, bands = precomputed_errs
@@ -601,8 +601,11 @@ class UnifiedBBQSurfaceSolver:
             en = float(np.max(rel_all[:, 1 if has_int else 0])) if has_near else None
             rr = rel_all[:, offset_rand:]
             fl = rr.ravel()
-            me, p95 = float(np.median(fl)), float(np.percentile(fl, 95.0))
-            mxe = float(np.max(fl))
+            me, p95, mxe = (
+                float(np.median(fl)),
+                float(np.percentile(fl, 95.0)),
+                float(np.max(fl)),
+            )
             s0m, s0x = float(np.median(rr[0])), float(np.max(rr[0]))
             bands: dict[str, dict[str, float]] = {}
             if band_labels:
@@ -621,7 +624,8 @@ class UnifiedBBQSurfaceSolver:
             bands = {}
         cs = {
             "mean_gmres_iters": float(np.mean(iters_list)),
-            "max_gmres_iters": int(max(iters_list)), **cost_summary,
+            "max_gmres_iters": int(max(iters_list)),
+            **cost_summary,
         }
         return UnifiedBBQResult(
             self.classification.geometry_name, self.classification, self.spec,
@@ -634,7 +638,6 @@ class UnifiedBBQSurfaceSolver:
     def _scalar_rel_errors(
         self, u_num: np.ndarray, sc: Sequence[np.ndarray], all_t: np.ndarray
     ) -> np.ndarray:
-        """Compute exact scalar Green's function relative errors."""
         rel = np.empty((len(sc), len(all_t)))
         for i, xs in enumerate(sc):
             ue = free_space_green_3d(
@@ -644,20 +647,16 @@ class UnifiedBBQSurfaceSolver:
         return rel
 
     def _gmres_one(
-        self, linop: LinearOperator, rhs: np.ndarray,
+        self, n: int, is_c: bool, matvec: Any, rhs: np.ndarray,
         *, rtol: float, check_info: bool,
     ) -> tuple[np.ndarray, int]:
-        """Run GMRES on one RHS and return ``(solution, iterations)``."""
-        cnt = [0]
-        sol, info = gmres(
-            linop, rhs, rtol=rtol, atol=0.0, restart=self.config.gmres_restart,
-            maxiter=self.config.gmres_maxiter,
-            callback=lambda _r, _c=cnt: _c.__setitem__(0, _c[0] + 1),
-            callback_type="pr_norm",
+        info, _, hist, sol, _, _, _ = run_right_precond_gmres(
+            n, is_c, matvec, rhs, tol=rtol,
+            restart=self.config.gmres_restart, maxiter=self.config.gmres_maxiter,
         )
         if check_info and info != 0:
             raise RuntimeError(f"GMRES failed to converge (info={info})")
-        return sol, cnt[0]
+        return sol, len(hist)
 
     def solve_dirichlet_for_sources(
         self, sources: Sequence[dict[str, Any] | np.ndarray], targets: np.ndarray,
@@ -694,7 +693,7 @@ class UnifiedBBQSurfaceSolver:
         canonical_near_feature: np.ndarray | None = None,
         band_labels: Sequence[str] | None = None,
     ) -> UnifiedBBQResult:
-        """Solve the 2nd-kind interior Neumann BIE ``(0.5*I + K*) sigma = dn_u``."""
+        """Solve the 2nd-kind interior Neumann BIE ``(0.5*I + K*) sigma = g``."""
         if self.spec.is_stokeslet:
             raise ValueError("Neumann BVP is defined for scalar PDEs only.")
         sc, _, all_t, ctx, _ = self._norm_st(
@@ -703,28 +702,27 @@ class UnifiedBBQSurfaceSolver:
         ctx["band_labels"] = band_labels
         surf = (
             self._bbq_op.surface
-            if self._bbq_op else self._to_patch_surface(self.geometry)
+            if self._bbq_op
+            else self._to_patch_surface(self.geometry)
         )
         dl_sp = BBQKernelSpec(self.spec.family, "double", self.spec.param)
         sl_sp = BBQKernelSpec(self.spec.family, "single", self.spec.param)
         op_dl = (
-            self._bbq_op if (self._bbq_op and self._bbq_op.spec.is_double)
+            self._bbq_op
+            if (self._bbq_op and self._bbq_op.spec.is_double)
             else self._make_bbq_op(surf, dl_sp)
         )
         if self._sl_bbq_op is None:
             self._sl_bbq_op = self._make_bbq_op(surf, sl_sp)
         op_sl, nt = self._sl_bbq_op, surf.n_nodes
-        dt = np.complex128 if op_dl.spec.is_complex else np.float64
+        is_c = op_dl.spec.is_complex
+        dt = np.complex128 if is_c else np.float64
         w, is_lap = surf.quad_weights, self.spec.family == "laplace"
         area = float(np.sum(w))
-        linop_cls: Any = LinearOperator
-        linop: LinearOperator = linop_cls(
-            (nt, nt),
-            matvec=lambda v: (
-                0.5 * v + _apply_adjoint_dl_operator(op_dl, v)
-                + ((np.dot(w, v) / area) if is_lap else 0.0)
-            ),
-            dtype=dt,
+        mv = lambda v: (  # noqa: E731
+            0.5 * v
+            + _apply_adjoint_dl_operator(op_dl, v)
+            + ((np.dot(w, v) / area) if is_lap else 0.0)
         )
         ts0, ub_l, its = time.perf_counter(), [], []
         dens = np.empty((len(sc), nt), dt)
@@ -732,7 +730,7 @@ class UnifiedBBQSurfaceSolver:
             ub, dudn = greens_boundary_data_3d(surf.nodes, surf.normals, sl_sp, xs)
             ub_l.append(ub)
             sol, ni = self._gmres_one(
-                linop, dudn.astype(dt, copy=False),
+                nt, is_c, mv, dudn.astype(dt, copy=False),
                 rtol=self.config.gmres_tol, check_info=True,
             )
             dens[i] = sol
@@ -764,16 +762,10 @@ class UnifiedBBQSurfaceSolver:
         self, sc: Sequence[np.ndarray], sd: list[dict[str, Any]],
         all_t: np.ndarray, ctx: dict[str, Any],
     ) -> UnifiedBBQResult:
-        """Solve 1st-kind 3D Stokeslet interior Dirichlet BVP on any geometry."""
         assert self._bbq_op is not None
         op, surf = self._bbq_op, self._bbq_op.surface
         nd = 3 * surf.n_nodes
-        linop_cls: Any = LinearOperator
-        linop: LinearOperator = linop_cls(
-            (nd, nd),
-            matvec=lambda v: op.evaluate(v.reshape(surf.n_nodes, 3)).ravel(),
-            dtype=np.float64,
-        )
+        mv = lambda v: op.evaluate(v.reshape(surf.n_nodes, 3)).ravel()  # noqa: E731
         ts0, dens, forces, its = time.perf_counter(), [], [], []
         df0 = np.array([1.0, -0.5, 0.25])
         for i, xs in enumerate(sc):
@@ -783,7 +775,7 @@ class UnifiedBBQSurfaceSolver:
                 surf.nodes[:, None] - xs[None, None], None, self.spec, part="full"
             )
             sol, ni = self._gmres_one(
-                linop, _apply_sym6_vec(k6, f0[None]).ravel(),
+                nd, False, mv, _apply_sym6_vec(k6, f0[None]).ravel(),
                 rtol=max(self.config.gmres_tol, 1e-10), check_info=False,
             )
             dens.append(sol.reshape(surf.n_nodes, 3))
@@ -812,7 +804,6 @@ class UnifiedBBQSurfaceSolver:
     def _solve_smooth_bbq(
         self, sc: Sequence[np.ndarray], all_t: np.ndarray, ctx: dict[str, Any]
     ) -> UnifiedBBQResult:
-        """Execute smooth single-level BBQ + two-level preconditioned GMRES."""
         assert self._bbq_op is not None and self._bie_op is not None
         surf = self._bbq_op.surface
         sp_ev = BBQKernelSpec(self.spec.family, "single", self.spec.param)
@@ -854,7 +845,6 @@ class UnifiedBBQSurfaceSolver:
     def _solve_lens_rke_rcip(
         self, sc: Sequence[np.ndarray], all_t: np.ndarray, ctx: dict[str, Any]
     ) -> UnifiedBBQResult:
-        """Execute nested RKE-shell RCIP on SphericalLens3D."""
         assert self._lens_backend is not None
         be = self._lens_backend
         un, its, solve_s, eval_s = be.solve_and_evaluate(
@@ -885,7 +875,6 @@ class UnifiedBBQSurfaceSolver:
     def _solve_ridge_cheb_rke_rcip(
         self, sc: Sequence[np.ndarray], all_t: np.ndarray, ctx: dict[str, Any]
     ) -> UnifiedBBQResult:
-        """Execute hybrid top-L_top + Chebyshev-in-(theta, log gamma) RKE-RCIP."""
         assert self._ridge_op is not None
         op, t0 = self._ridge_op, time.perf_counter()
         results = op.solve_for_sources(
@@ -934,7 +923,6 @@ class UnifiedBBQSurfaceSolver:
     def _solve_vertex_rke_rcip(
         self, sd: list[dict[str, Any]], n_targets_per_band: int
     ) -> UnifiedBBQResult:
-        """Execute two-stage edge-first + nested RKE vertex-shell RCIP."""
         assert self._vertex_hdom is not None
         res = solve_hardened_3d_vertex_rcip(
             self._vertex_hdom, pde=self.spec.family, param=self.spec.param,
@@ -980,7 +968,7 @@ class UnifiedBBQSurfaceSolver:
 
 @dataclass(frozen=True)
 class LensComparisonResult:
-    """Side-by-side unrefined BBQ vs. Unified RKE-RCIP BBQ on the 60-deg lens."""
+    """Side-by-side unrefined BBQ vs. Unified RKE-RCIP BBQ on the lens."""
 
     pde: str
     param: float
@@ -1020,7 +1008,7 @@ def compare_lens_unrefined_vs_unified_bbq(
     sources: Sequence[dict[str, Any] | np.ndarray] | None = None,
     n_targets_per_band: int = 30, seed: int = 20261226, tol: float = 1e-10,
 ) -> LensComparisonResult:
-    """Compare unrefined BBQ vs. Unified RKE-RCIP BBQ on the 60-degree lens."""
+    """Compare unrefined BBQ vs. Unified RKE-RCIP BBQ on the 60-deg lens."""
     lens = SphericalLens3D(radius=0.5, half_angle_deg=30.0)
     lsurf = make_lens_patch_surface(
         lens, subdivisions=subdivisions, quad_order=quad_order
@@ -1028,7 +1016,8 @@ def compare_lens_unrefined_vs_unified_bbq(
     spec = BBQKernelSpec(family=pde, layer_kind="double", param=param)
     srcs = (
         make_five_exterior_sources_for_geometry(lens)
-        if sources is None else list(sources)
+        if sources is None
+        else list(sources)
     )
     tgts, _, blab, ci, cn = sample_stratified_targets_for_geometry(
         lens, n_per_band=n_targets_per_band, seed=seed

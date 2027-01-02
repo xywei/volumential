@@ -16,11 +16,9 @@ from volumential.fmm._bie_common.dispatch import (
 
 
 _n_panels, _n_b, _n_c, _n_dblks, _n_modes = dims("n_panels n_b n_c n_dblks n_modes")
-_r_dense = Ragged("sbie_dense")
-_r_uv = Ragged("sbie_uv")
-_r_id_skel = Ragged("sbie_id_skel")
-_r_id_rest = Ragged("sbie_id_rest")
-_r_far = Ragged("sbie_far")
+_r_dense, _r_uv, _r_id, _r_far = (
+    Ragged("sbie_dense"), Ragged("sbie_uv"), Ragged("sbie_id"), Ragged("sbie_far"),
+)
 _T_sbie, _T_r = DType("T_sbie"), DType("T_r")
 _INV_4PI: float = 1.0 / (4.0 * math.pi)
 
@@ -38,8 +36,7 @@ def dense_csr_apply_kernel(
         for a in y.dom[0]:
             y[i, a] = 0.0
         for k in blk_src.dom[i]:
-            j = let(blk_src[i, k])
-            b = let(blk_id[i, k])
+            j, b = let(blk_src[i, k]), let(blk_id[i, k])
             for c in x.dom[0]:
                 xc = let(x[j, c])
                 for a in y.dom[0]:
@@ -76,30 +73,17 @@ def uv_modes_csr_accum_kernel(
 
 
 @kernel
-def row_id_skel_csr_add_kernel(
-    skel_row: Arr[Fin[_n_panels], _r_id_skel, Fin[_n_b]],  # pyright: ignore
-    skel_mid: Arr[Fin[_n_panels], _r_id_skel, Fin[_n_modes]],  # pyright: ignore
+def row_id_csr_add_kernel(
+    row_idx: Arr[Fin[_n_panels], _r_id, Fin[_n_b]],  # pyright: ignore
+    mid_idx: Arr[Fin[_n_panels], _r_id, Fin[_n_modes]],  # pyright: ignore
+    val: Arr[Fin[_n_panels], _r_id, _T_sbie],  # pyright: ignore
     z: Arr[Fin[_n_modes], _T_sbie],  # pyright: ignore
     y: Arr[Fin[_n_panels], Fin[_n_b], _T_sbie],  # pyright: ignore
 ):
-    """Accumulate Row-ID skeleton entries ``y[i, skel] += z[m]``."""
+    """Accumulate Row-ID skeleton (``val=1``) and interpolative entries."""
     for i in y.dom:
-        for e in skel_row.dom[i]:
-            y[i, let(skel_row[i, e])] += z[let(skel_mid[i, e])]
-
-
-@kernel
-def row_id_rest_csr_add_kernel(
-    rest_row: Arr[Fin[_n_panels], _r_id_rest, Fin[_n_b]],  # pyright: ignore
-    rest_mid: Arr[Fin[_n_panels], _r_id_rest, Fin[_n_modes]],  # pyright: ignore
-    t_val: Arr[Fin[_n_panels], _r_id_rest, _T_sbie],  # pyright: ignore
-    z: Arr[Fin[_n_modes], _T_sbie],  # pyright: ignore
-    y: Arr[Fin[_n_panels], Fin[_n_b], _T_sbie],  # pyright: ignore
-):
-    """Accumulate Row-ID interpolative entries ``y[i, rest] += T * z[m]``."""
-    for i in y.dom:
-        for e in rest_row.dom[i]:
-            y[i, let(rest_row[i, e])] += t_val[i, e] * z[let(rest_mid[i, e])]
+        for e in row_idx.dom[i]:
+            y[i, let(row_idx[i, e])] += val[i, e] * z[let(mid_idx[i, e])]
 
 
 @kernel
@@ -112,9 +96,7 @@ def far_direct_apply_real_kernel(
     ny: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     nz: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     sw: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_dl: _T_r,  # pyright: ignore
-    gamma_sl: _T_r,  # pyright: ignore
+    param: _T_r, beta_dl: _T_r, gamma_sl: _T_r,  # pyright: ignore
     out: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     *,
     is_yukawa: Const[bool] = False,  # pyright: ignore
@@ -128,8 +110,7 @@ def far_direct_apply_real_kernel(
                 j = let(far_src[i, k])
                 for c in px.dom[0]:
                     dx = let(tx - px[j, c])
-                    dy = let(ty - py[j, c])
-                    dz = let(tz - pz[j, c])
+                    dy, dz = let(ty - py[j, c]), let(tz - pz[j, c])
                     r2 = let(dx * dx + dy * dy + dz * dz)
                     valid = let(r2 > 1e-28)
                     sr2 = let(where(valid, r2, 1.0))
@@ -138,9 +119,7 @@ def far_direct_apply_real_kernel(
                     if is_yukawa:
                         kr = let(param * sr2 * ir)
                         em = let(exp(-kr) * _INV_4PI * ir)
-                        kv = let(
-                            gamma_sl * em + beta_dl * em * (1.0 + kr) * nd * ir2
-                        )
+                        kv = let(em * (gamma_sl + beta_dl * (1.0 + kr) * nd * ir2))
                     else:
                         kv = let(_INV_4PI * ir * (gamma_sl + beta_dl * nd * ir2))
                     out[i, a] += where(valid, kv * sw[j, c], 0.0)
@@ -157,11 +136,8 @@ def far_direct_apply_helmholtz_kernel(
     nz: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     sw_re: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     sw_im: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_re: _T_r,  # pyright: ignore
-    beta_im: _T_r,  # pyright: ignore
-    gamma_re: _T_r,  # pyright: ignore
-    gamma_im: _T_r,  # pyright: ignore
+    param: _T_r, beta_re: _T_r, beta_im: _T_r,  # pyright: ignore
+    gamma_re: _T_r, gamma_im: _T_r,  # pyright: ignore
     out_re: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
     out_im: Arr[Fin[_n_panels], Fin[_n_b], _T_r],  # pyright: ignore
 ):
@@ -175,8 +151,7 @@ def far_direct_apply_helmholtz_kernel(
                 j = let(far_src[i, k])
                 for c in px.dom[0]:
                     dx = let(tx - px[j, c])
-                    dy = let(ty - py[j, c])
-                    dz = let(tz - pz[j, c])
+                    dy, dz = let(ty - py[j, c]), let(tz - pz[j, c])
                     r2 = let(dx * dx + dy * dy + dz * dz)
                     valid = let(r2 > 1e-28)
                     sr2 = let(where(valid, r2, 1.0))
@@ -184,8 +159,9 @@ def far_direct_apply_helmholtz_kernel(
                     kr = let(param * sr2 * ir)
                     cs, sn, sc = let(cos(kr)), let(sin(kr)), let(_INV_4PI * ir)
                     sr, si = let(sc * cs), let(sc * sn)
-                    nd = let(dx * nx[j, c] + dy * ny[j, c] + dz * nz[j, c])
-                    df = let(sc * nd * ir2)
+                    df = let(
+                        sc * (dx * nx[j, c] + dy * ny[j, c] + dz * nz[j, c]) * ir2
+                    )
                     dr, di = let(df * (cs + kr * sn)), let(df * (sn - kr * cs))
                     kvr = let(
                         gamma_re * sr - gamma_im * si + beta_re * dr - beta_im * di
@@ -208,9 +184,7 @@ def coarse_far_matrix_real_kernel(
     ny: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     nz: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     weights: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_dl: _T_r,  # pyright: ignore
-    gamma_sl: _T_r,  # pyright: ignore
+    param: _T_r, beta_dl: _T_r, gamma_sl: _T_r,  # pyright: ignore
     mat: Arr[Fin[_n_panels], Fin[_n_c], Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     *,
     is_yukawa: Const[bool] = False,  # pyright: ignore
@@ -223,8 +197,7 @@ def coarse_far_matrix_real_kernel(
                 j = let(far_src[i, k])
                 for c in px.dom[0]:
                     dx = let(tx - px[j, c])
-                    dy = let(ty - py[j, c])
-                    dz = let(tz - pz[j, c])
+                    dy, dz = let(ty - py[j, c]), let(tz - pz[j, c])
                     r2 = let(dx * dx + dy * dy + dz * dz)
                     valid = let(r2 > 1e-28)
                     sr2 = let(where(valid, r2, 1.0))
@@ -233,9 +206,7 @@ def coarse_far_matrix_real_kernel(
                     if is_yukawa:
                         kr = let(param * sr2 * ir)
                         em = let(exp(-kr) * _INV_4PI * ir)
-                        kv = let(
-                            gamma_sl * em + beta_dl * em * (1.0 + kr) * nd * ir2
-                        )
+                        kv = let(em * (gamma_sl + beta_dl * (1.0 + kr) * nd * ir2))
                     else:
                         kv = let(_INV_4PI * ir * (gamma_sl + beta_dl * nd * ir2))
                     mat[i, a, j, c] = where(valid, kv * weights[j, c], 0.0)
@@ -251,11 +222,8 @@ def coarse_far_matrix_helmholtz_kernel(
     ny: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     nz: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     weights: Arr[Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
-    param: _T_r,  # pyright: ignore
-    beta_re: _T_r,  # pyright: ignore
-    beta_im: _T_r,  # pyright: ignore
-    gamma_re: _T_r,  # pyright: ignore
-    gamma_im: _T_r,  # pyright: ignore
+    param: _T_r, beta_re: _T_r, beta_im: _T_r,  # pyright: ignore
+    gamma_re: _T_r, gamma_im: _T_r,  # pyright: ignore
     mat_re: Arr[Fin[_n_panels], Fin[_n_c], Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
     mat_im: Arr[Fin[_n_panels], Fin[_n_c], Fin[_n_panels], Fin[_n_c], _T_r],  # pyright: ignore
 ):
@@ -267,8 +235,7 @@ def coarse_far_matrix_helmholtz_kernel(
                 j = let(far_src[i, k])
                 for c in px.dom[0]:
                     dx = let(tx - px[j, c])
-                    dy = let(ty - py[j, c])
-                    dz = let(tz - pz[j, c])
+                    dy, dz = let(ty - py[j, c]), let(tz - pz[j, c])
                     r2 = let(dx * dx + dy * dy + dz * dz)
                     valid = let(r2 > 1e-28)
                     sr2 = let(where(valid, r2, 1.0))
@@ -276,8 +243,9 @@ def coarse_far_matrix_helmholtz_kernel(
                     kr = let(param * sr2 * ir)
                     cs, sn, sc = let(cos(kr)), let(sin(kr)), let(_INV_4PI * ir)
                     sr, si = let(sc * cs), let(sc * sn)
-                    nd = let(dx * nx[j, c] + dy * ny[j, c] + dz * nz[j, c])
-                    df = let(sc * nd * ir2)
+                    df = let(
+                        sc * (dx * nx[j, c] + dy * ny[j, c] + dz * nz[j, c]) * ir2
+                    )
                     dr, di = let(df * (cs + kr * sn)), let(df * (sn - kr * cs))
                     kvr = let(
                         gamma_re * sr - gamma_im * si + beta_re * dr - beta_im * di
@@ -294,26 +262,15 @@ _SURFACE_BIE_KERNELS: dict[str, Any] = {
     "dense_csr_apply": dense_csr_apply_kernel,
     "mode_v_proj": mode_v_proj_kernel,
     "uv_modes_csr_accum": uv_modes_csr_accum_kernel,
-    "row_id_skel_csr_add": row_id_skel_csr_add_kernel,
-    "row_id_rest_csr_add": row_id_rest_csr_add_kernel,
+    "row_id_csr_add": row_id_csr_add_kernel,
     "far_direct_apply_real": far_direct_apply_real_kernel,
     "far_direct_apply_helmholtz": far_direct_apply_helmholtz_kernel,
     "coarse_far_matrix_real": coarse_far_matrix_real_kernel,
     "coarse_far_matrix_helmholtz": coarse_far_matrix_helmholtz_kernel,
 }
-_COMPLEX_ELIGIBLE = frozenset(
-    {
-        "dense_csr_apply",
-        "mode_v_proj",
-        "uv_modes_csr_accum",
-        "row_id_skel_csr_add",
-        "row_id_rest_csr_add",
-    }
-)
-_OUTER_LOOP_NAME: dict[str, str] = {
-    k: ("m" if k == "mode_v_proj" else "i") for k in _SURFACE_BIE_KERNELS
-}
-
+_COMPLEX_ELIGIBLE = frozenset({
+    "dense_csr_apply", "mode_v_proj", "uv_modes_csr_accum", "row_id_csr_add",
+})
 (
     _specialize_surface_bie_kernel,
     surface_bie_schedule,
@@ -321,23 +278,16 @@ _OUTER_LOOP_NAME: dict[str, str] = {
 ) = _make_cached_registry(
     _SURFACE_BIE_KERNELS,
     _COMPLEX_ELIGIBLE,
-    _OUTER_LOOP_NAME,
+    {k: ("m" if k == "mode_v_proj" else "i") for k in _SURFACE_BIE_KERNELS},
     "T_sbie",
     frozenset({"far_direct_apply_real", "coarse_far_matrix_real"}),
     "surface-BIE",
 )
 
 __all__ = [
-    "coarse_far_matrix_helmholtz_kernel",
-    "coarse_far_matrix_real_kernel",
-    "dense_csr_apply_kernel",
-    "far_direct_apply_helmholtz_kernel",
-    "far_direct_apply_real_kernel",
-    "make_rows",
-    "mode_v_proj_kernel",
-    "native_c_surface_bie_kernel",
-    "row_id_rest_csr_add_kernel",
-    "row_id_skel_csr_add_kernel",
-    "surface_bie_schedule",
-    "uv_modes_csr_accum_kernel",
+    "coarse_far_matrix_helmholtz_kernel", "coarse_far_matrix_real_kernel",
+    "dense_csr_apply_kernel", "far_direct_apply_helmholtz_kernel",
+    "far_direct_apply_real_kernel", "make_rows", "mode_v_proj_kernel",
+    "native_c_surface_bie_kernel", "row_id_csr_add_kernel",
+    "surface_bie_schedule", "uv_modes_csr_accum_kernel",
 ]

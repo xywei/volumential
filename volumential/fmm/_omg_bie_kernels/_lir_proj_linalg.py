@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # pyright: reportInvalidTypeArguments=false, reportInvalidTypeForm=false
+# pyright: reportGeneralTypeIssues=false
 """Checked Loopty LIR leaf projection, batched linalg, and Strong-RRQR ID."""
 
 from __future__ import annotations
