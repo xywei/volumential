@@ -190,7 +190,7 @@ def _eval_pareto_root_fourier_3d(
 ) -> np.ndarray:
     """Evaluate smoothly truncated 3D Laplace/Yukawa root Fourier symbol."""
     kn = np.sqrt(k_grid[0] ** 2 + k_grid[1] ** 2 + k_grid[2] ** 2)
-    uk, inv = np.unique(np.round(kn.ravel(), 12), return_inverse=True)
+    uk, inv = np.unique(kn.ravel(), return_inverse=True)
     rn, wt = _cached_root_radial_quad_3d(
         kernel, float(kappa), float(sigma_root), float(r_trunc)
     )
@@ -848,6 +848,7 @@ class FastNativeBoxDMK:
 
         flops += _tree_pass(upward=False)
         t_far = time.perf_counter() - tf0
+        ibuf = pc0 = np.empty((0, 0), float)
         self._dmk_buf_pool.clear()
 
         tn0 = time.perf_counter()

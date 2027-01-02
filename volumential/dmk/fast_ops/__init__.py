@@ -100,14 +100,18 @@ def _mk_sym_gpu_s(k_t: Any, k_f: Any, g0_n: str, kw_n: str, name: str) -> Any:
                 if kd == "gpu" else Schedule(k, target="opencl").on_groups(k.b))
     if kw_n == "to_cplx":
         @lru_cache(maxsize=64)
-        def _ft(n_p: int, nh: int, nf: int, kd: str, wg: int = 1, ow: int = 1,
+        def _ft(n_p: int, n_nh: int, n_f: int, transform_kind: str,
+                wg_size: int = 1, outer_wg_size: int = 1,
                 *, to_cplx: bool = False) -> Schedule:
-            return _b(n_p, nh, nf, kd, wg, ow, to_cplx)
+            return _b(n_p, n_nh, n_f, transform_kind, wg_size, outer_wg_size,
+                      to_cplx)
         return _tag(_ft, name)
     @lru_cache(maxsize=64)
-    def _ff(n_p: int, nh: int, nf: int, kd: str, wg: int = 1, ow: int = 1,
+    def _ff(n_p: int, n_nh: int, n_f: int, transform_kind: str,
+            wg_size: int = 1, outer_wg_size: int = 1,
             *, from_cplx: bool = False) -> Schedule:
-        return _b(n_p, nh, nf, kd, wg, ow, from_cplx)
+        return _b(n_p, n_nh, n_f, transform_kind, wg_size, outer_wg_size,
+                  from_cplx)
     return _tag(_ff, name)
 
 for _sn, _kn, _acc in (
@@ -126,38 +130,41 @@ pw2p_sym_full_gpu_schedule = _mk_sym_gpu_s(
 del _sn, _kn, _acc
 @lru_cache(maxsize=64)
 def p2pw_sym_real_half_schedule(
-    n_p: int, kind: str, wg: int = 1, ow: int = 1
+    n_p: int, transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build checked OpenCL schedule for ``p2pw_sym_real_half_kernel``."""
     k = _sym_spec(_k.p2pw_sym_real_half_kernel, n_p)
-    if kind == "gpu":
-        return parallel_2d(k, k.o, k.m, "gpu", wg, ow, extra_group_loop=k.b,
-                           allow_auto=False)
+    if transform_kind == "gpu":
+        return parallel_2d(k, k.o, k.m, "gpu", wg_size, outer_wg_size,
+                           extra_group_loop=k.b, allow_auto=False)
     return (Schedule(k, target="opencl").expand_reduction(k.out_re, over=k.m)
             .expand_reduction(k.out_im, over=k.m).on_groups(k.b))
 @lru_cache(maxsize=64)
 def pw2p_sym_half_real_schedule(
-    n_p: int, kind: str, wg: int = 1, ow: int = 1, *, accumulate: bool = False
+    n_p: int, transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1,
+    *, accumulate: bool = False,
 ) -> Schedule:
     """Build checked OpenCL schedule for ``pw2p_sym_half_real_kernel``."""
     k = _sym_spec(_k.pw2p_sym_half_real_kernel, n_p, accumulate=bool(accumulate))
-    if kind == "gpu":
-        return parallel_2d(k, k.o, k.pe, "gpu", wg, ow, extra_group_loop=k.b,
-                           allow_auto=False)
+    if transform_kind == "gpu":
+        return parallel_2d(k, k.o, k.pe, "gpu", wg_size, outer_wg_size,
+                           extra_group_loop=k.b, allow_auto=False)
     return Schedule(k, target="opencl").on_groups(k.b)
 @lru_cache(maxsize=32)
 def scatter_pack_fp16_boxes_schedule(
-    kind: str, wg: int = 1, *, accumulate: bool = False
+    transform_kind: str, wg_size: int = 1, *, accumulate: bool = False
 ) -> Schedule:
     """Build checked OpenCL schedule for ``scatter_pack_fp16_boxes_kernel``."""
     k = _k.scatter_pack_fp16_boxes_kernel.specialize(accumulate=bool(accumulate))
-    return parallel_1d(k, k.i, kind, wg, allow_auto=False)
+    return parallel_1d(k, k.i, transform_kind, wg_size, allow_auto=False)
 @lru_cache(maxsize=32)
-def transpose_3d_batch_schedule(kind: str, wg: int = 1, ow: int = 1) -> Schedule:
+def transpose_3d_batch_schedule(
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
+) -> Schedule:
     """Build checked OpenCL schedule for ``transpose_3d_batch_kernel``."""
     k = _k.transpose_3d_batch_kernel
-    return parallel_2d(k, k.j, k.i, kind, wg, ow, extra_group_loop=k.m,
-                       allow_auto=False)
+    return parallel_2d(k, k.j, k.i, transform_kind, wg_size, outer_wg_size,
+                       extra_group_loop=k.m, allow_auto=False)
 @lru_cache(maxsize=16)
 def dmk_real_contract_mid_cpu_schedule() -> Schedule:
     """Build checked vectorized CPU schedule for ``dmk_real_contract_mid_cpu``."""
@@ -172,28 +179,29 @@ def dmk_real_contract_last_cpu_schedule() -> Schedule:
             .split(k.o, 8).on_groups(k.b, axis=1).on_groups(k.o.outer, axis=0))
 @lru_cache(maxsize=32)
 def dmk_gather_octants_3d_schedule(
-    kind: str, wg: int = 1, ow: int = 1, *, fp16: bool = False
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1,
+    *, fp16: bool = False,
 ) -> Schedule:
     """Build checked OpenCL schedule for ``dmk_gather_octants_3d[_fp16]_kernel``."""
     k = (_k.dmk_gather_octants_3d_fp16_kernel if fp16
          else _k.dmk_gather_octants_3d_kernel)
-    return _oct_s(k, k.b, k.s0, kind, wg, ow)
+    return _oct_s(k, k.b, k.s0, transform_kind, wg_size, outer_wg_size)
 @lru_cache(maxsize=32)
 def dmk_scatter_octants_3d_schedule(
-    kind: str, wg: int = 1, ow: int = 1, *, accumulate: bool = True,
-    fp16: bool = False,
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1,
+    *, accumulate: bool = True, fp16: bool = False,
 ) -> Schedule:
     """Build checked OpenCL schedule for ``dmk_scatter_octants_3d[_fp16]_kernel``."""
     acc = bool(accumulate)
     if fp16:
         k = _k.dmk_scatter_octants_3d_fp16_kernel.specialize(accumulate=acc)
-        return parallel_1d(k, k.idx, kind, wg, allow_auto=False)
+        return parallel_1d(k, k.idx, transform_kind, wg_size, allow_auto=False)
     k = _k.dmk_scatter_octants_3d_kernel.specialize(accumulate=acc)
-    return _oct_s(k, k.idx, k.i0, kind, wg, ow)
+    return _oct_s(k, k.idx, k.i0, transform_kind, wg_size, outer_wg_size)
 @lru_cache(maxsize=32)
 def dmk_gather_octant_leaves_3d_schedule(
-    kind: str, wg: int = 1, ow: int = 1, *, weighted: bool = True,
-    fp16: bool = False,
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1,
+    *, weighted: bool = True, fp16: bool = False,
 ) -> Schedule:
     """Build checked OpenCL schedule for ``dmk_gather_octant_leaves_3d*`` kernels."""
     k = {
@@ -202,14 +210,14 @@ def dmk_gather_octant_leaves_3d_schedule(
         (False, True): _k.dmk_gather_octant_leaves_3d_kernel,
         (False, False): _k.dmk_gather_octant_leaves_3d_unweighted_kernel,
     }[(bool(fp16), bool(weighted))]
-    return _oct_s(k, k.b, k.s0, kind, wg, ow)
+    return _oct_s(k, k.b, k.s0, transform_kind, wg_size, outer_wg_size)
 @lru_cache(maxsize=32)
 def dmk_scatter_octant_leaves_3d_schedule(
-    kind: str, wg: int = 1, ow: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build checked OpenCL schedule for ``dmk_scatter_octant_leaves_3d_kernel``."""
     k = _k.dmk_scatter_octant_leaves_3d_kernel
-    return _oct_s(k, k.idx, k.i0, kind, wg, ow)
+    return _oct_s(k, k.idx, k.i0, transform_kind, wg_size, outer_wg_size)
 
 def _sym_phase(k_pos: np.ndarray, b_ell: float, nodes: np.ndarray) -> Any:
     n_p = int(nodes.size)

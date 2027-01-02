@@ -428,7 +428,7 @@ def _unit_laplace_sog_grid(
 ) -> _UnitLaplaceSOGGrid:
     """Build and cache the parameter-independent unit-box Laplace/Yukawa grid."""
     rmax, umax = 2.0 * math.sqrt(float(dim)), 4.0 * float(dim)
-    hs = (math.pi * math.pi) / (2.0 * math.log(25.0 / tol))
+    hs = (math.pi * math.pi) / (2.0 * math.log(100.0 / tol))
     kmax = math.ceil(math.log(_sog_t_max(quad_order, tol, cross_level_margin)) / hs)
     ksp = math.floor(math.log(1.0 / rmax) / hs)
     t_mid = np.exp(np.arange(ksp, kmax + 1, dtype=np.float64) * hs)
@@ -523,10 +523,8 @@ def build_sog_kernel_expansion(
             (h2 * tu[0], h2 * tu[1], h2 * tu[2]),
             grid.h_s, math.exp(grid.k_max * grid.h_s),
         )
-    umax, u0 = 4.0 * float(dim), (1.0e-3 if dim == 3 else 1.0e-4)
-    hs = (math.pi * math.pi) / (
-        2.0 * math.log((25.0 if dim == 3 else 1000.0) / tol_f)
-    )
+    umax, u0 = 4.0 * float(dim), 1.0e-4
+    hs = (math.pi * math.pi) / (2.0 * math.log(1000.0 / tol_f))
     kmax = math.ceil(math.log(_sog_t_max(q, tol_f, cross_level_margin)) / hs)
     tmin = max(0.85, (0.72 if dim == 3 else 0.65) * sp)
     kmin = math.floor(math.log(tmin) / hs)

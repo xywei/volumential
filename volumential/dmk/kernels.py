@@ -585,7 +585,7 @@ class StokesDMKKernel(DMKKernel):
         nz = k2 > 0.0
         k2_s = np.where(nz, k2, 1.0)
         phi = np.where(nz, (1.0 + t0 * k2) * np.exp(-t0 * k2) / k2_s, 0.0)
-        return _assemble_isotropic_tensor(self.dim, ks, np.where(nz, phi, -t0 * (self.dim - 1.0) / self.dim), np.where(nz, -phi / k2_s, 0.0), dtype=np.float64)
+        return _assemble_isotropic_tensor(self.dim, ks, np.where(nz, phi, 0.0), np.where(nz, -phi / k2_s, 0.0), dtype=np.float64)
 
 
 @lru_cache(maxsize=128)

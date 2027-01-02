@@ -85,7 +85,9 @@ class _DMKSolverShardsBase(_DMKSolverSetupBase):
                 )
             else:
                 inv = np.empty(self.n_pts, dtype=np.int64)
-                inv[self.user_source_ids_host] = np.arange(self.n_pts, np.int64)
+                inv[self.user_source_ids_host] = np.arange(
+                    self.n_pts, dtype=np.int64
+                )
                 self._sorted_target_ids_host_cache = inv
         return self._sorted_target_ids_host_cache
 

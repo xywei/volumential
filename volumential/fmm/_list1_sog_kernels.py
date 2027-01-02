@@ -255,8 +255,14 @@ def grid_axis_neighbor_indices(
     if n_b == 0:
         ei, ef = np.empty(0, np.int32), np.empty(0, dt)
         return ei, ef, ei, ef
-    st, n_ax = int(np.prod(grid_shape[axis + 1 :])), int(grid_shape[axis])
-    ax_c = np.indices(grid_shape, dtype=np.int64)[axis].reshape(-1)
+    ndim = len(grid_shape)
+    ax = int(axis)
+    if ax < 0:
+        ax += ndim
+    if not (0 <= ax < ndim):
+        raise ValueError(f"axis {axis} out of range for ndim={ndim}")
+    st, n_ax = int(np.prod(grid_shape[ax + 1 :])), int(grid_shape[ax])
+    ax_c = np.indices(grid_shape, dtype=np.int64)[ax].reshape(-1)
     base = np.arange(n_b, dtype=np.int64)
     hp, hn = ax_c > 0, ax_c + 1 < n_ax
     pi = np.where(hp, base - st, base + (n_ax - 1) * st if periodic else base)

@@ -163,9 +163,12 @@ def _read_vmhwm_mb() -> float:
                     return float(line.split()[1]) / 1024.0
     except OSError:
         pass
-    import resource
+    try:
+        import resource
 
-    return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+    except Exception:
+        return 0.0
 
 
 def eval_gaussian_laplace_potential_3d(

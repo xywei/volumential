@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import contextlib
 
+import numpy as np  # noqa: F401 -- needed for rebound dataclass annotations
+
 from volumential.fmm.fast_volume_pareto.box_dmk import (
     FastNativeBoxDMK,
     _build_dmk_1d_transfer_mats as _build_dmk_1d_transfer_mats,

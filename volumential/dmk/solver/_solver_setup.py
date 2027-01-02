@@ -109,7 +109,13 @@ class _DMKSolverSetupBase:
         self.transform, self.local_evaluator = transform, local_evaluator
         self.exclude_self = bool(exclude_self)
         self.volume_projection = bool(volume_projection)
-        self.periodic = bool(periodic or getattr(plan, "periodic", False))
+        plan_periodic = bool(getattr(plan, "periodic", False))
+        if periodic and not plan_periodic:
+            raise ValueError(
+                "periodic=True requires a periodic DMKPlanSpec "
+                "(select_dmk_parameters(..., periodic=True))."
+            )
+        self.periodic = bool(periodic or plan_periodic)
         self.return_work_dtype = bool(return_work_dtype)
         self.trace_precision = bool(trace_precision)
         self.precision_policy: PrecisionPolicy = (

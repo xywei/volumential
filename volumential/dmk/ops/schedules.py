@@ -23,39 +23,45 @@ def _tag(fn: Any, name: str) -> Any:
     return fn
 def _mk_p1d(k: Any, loop: str, name: str, dwg: int = 1) -> Any:
     @lru_cache(maxsize=32)
-    def _fn(kind: str, wg: int = dwg) -> Schedule:
-        return parallel_1d(k, getattr(k, loop), kind, wg, allow_auto=False)
+    def _fn(transform_kind: str, wg_size: int = dwg) -> Schedule:
+        return parallel_1d(k, getattr(k, loop), transform_kind, wg_size,
+                           allow_auto=False)
     return _tag(_fn, name)
 def _mk_p2d(k: Any, ol: str, il: str, name: str, ex: str | None = None) -> Any:
     @lru_cache(maxsize=64)
-    def _fn(kind: str, wg: int = 1, ow: int = 1) -> Schedule:
+    def _fn(transform_kind: str, wg_size: int = 1,
+            outer_wg_size: int = 1) -> Schedule:
         e = getattr(k, ex) if ex is not None else None
-        return parallel_2d(k, getattr(k, ol), getattr(k, il), kind, wg, ow,
-                           extra_group_loop=e, allow_auto=False)
+        return parallel_2d(k, getattr(k, ol), getattr(k, il), transform_kind,
+                           wg_size, outer_wg_size, extra_group_loop=e,
+                           allow_auto=False)
     return _tag(_fn, name)
 def _mk_pw_sh(k: Any, name: str) -> Any:
     @lru_cache(maxsize=64)
-    def _fn(kind: str, wg: int = 1, ow: int = 1) -> Schedule:
-        return _pw_axis_shift_schedule_impl(k, kind, wg, ow)
+    def _fn(transform_kind: str, wg_size: int = 1,
+            outer_wg_size: int = 1) -> Schedule:
+        return _pw_axis_shift_schedule_impl(k, transform_kind, wg_size,
+                                            outer_wg_size)
     return _tag(_fn, name)
 def _mk_sog_sw(kf: Any, km: Any, outer: str, name: str) -> Any:
     @lru_cache(maxsize=64)
-    def _fn(kind: str, wg: int = 1, *, is_first: bool = False,
+    def _fn(transform_kind: str, wg_size: int = 1, *, is_first: bool = False,
             outer_wg_size: int = 1) -> Schedule:
         k = kf if is_first else km
         return _sog_sweep_schedule_impl(
-            k, getattr(k, outer), kind, wg, outer_wg_size)
+            k, getattr(k, outer), transform_kind, wg_size, outer_wg_size)
     return _tag(_fn, name)
 def _mk_sog_red(k: Any, inner: str, name: str, ex: str | None = None) -> Any:
     @lru_cache(maxsize=64)
-    def _fn(kind: str, wg: int = 1, ow: int = 1) -> Schedule:
+    def _fn(transform_kind: str, wg_size: int = 1,
+            outer_wg_size: int = 1) -> Schedule:
         il = getattr(k, inner)
-        if kind == "cpu":
+        if transform_kind == "cpu":
             return (Schedule(k, target="opencl").expand_reduction(k.x_out, over=il)
                     .on_groups(k.bt))
         e = getattr(k, ex) if ex is not None else None
-        return parallel_2d(k, k.bt, il, kind, wg, ow, extra_group_loop=e,
-                           allow_auto=False)
+        return parallel_2d(k, k.bt, il, transform_kind, wg_size, outer_wg_size,
+                           extra_group_loop=e, allow_auto=False)
     return _tag(_fn, name)
 def _mk_dim_s(tbl: dict[Any, Any], batch: bool, name: str, is_lap: bool) -> Any:
     def _build(dim: int, kind: str, wg: int, ow: int, key: Any) -> Schedule:
@@ -78,13 +84,15 @@ def _mk_dim_s(tbl: dict[Any, Any], batch: bool, name: str, is_lap: bool) -> Any:
         return _gpu_3d_group_schedule(k, k.bt, l0, l1, l2, w, o)
     if is_lap:
         @lru_cache(maxsize=64)
-        def _fl(dim: int, kind: str, wg: int = 1, *, add_self: bool = False,
-                outer_wg_size: int = 1) -> Schedule:
-            return _build(dim, kind, wg, outer_wg_size, (dim, bool(add_self)))
+        def _fl(dim: int, transform_kind: str, wg_size: int = 1,
+                *, add_self: bool = False, outer_wg_size: int = 1) -> Schedule:
+            return _build(dim, transform_kind, wg_size, outer_wg_size,
+                          (dim, bool(add_self)))
         return _tag(_fl, name)
     @lru_cache(maxsize=64)
-    def _fp(dim: int, kind: str, wg: int = 1, ow: int = 1) -> Schedule:
-        return _build(dim, kind, wg, ow, dim)
+    def _fp(dim: int, transform_kind: str, wg_size: int = 1,
+            outer_wg_size: int = 1) -> Schedule:
+        return _build(dim, transform_kind, wg_size, outer_wg_size, dim)
     return _tag(_fp, name)
 
 for _n, _kn, _lp, _dw in (
@@ -171,21 +179,23 @@ def box_dmk_sog_self_fused_schedule(
     return parallel_1d(ks, ks.bt, transform_kind, wg_size, allow_auto=False)
 @lru_cache(maxsize=64)
 def pw_axis_shift_symbol_batch_schedule(
-    kind: str, wg: int = 1, ow: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``pw_axis_shift_symbol_batch``."""
-    w, o = _validate_transform(kind, wg, ow)
+    w, o = _validate_transform(transform_kind, wg_size, outer_wg_size)
     k = _k.pw_axis_shift_symbol_batch_kernel
-    return (_gpu_3d_group_schedule(k, k.b, k.r, k.o, k.k_ax, w, o) if kind == "gpu"
-            else Schedule(k, target="opencl").on_groups(k.b))
+    return (
+        _gpu_3d_group_schedule(k, k.b, k.r, k.o, k.k_ax, w, o)
+        if transform_kind == "gpu" else Schedule(k, target="opencl").on_groups(k.b)
+    )
 @lru_cache(maxsize=64)
 def box_dmk_scaled_add_batch_schedule(
-    kind: str, wg: int = 1, ow: int = 1
+    transform_kind: str, wg_size: int = 1, outer_wg_size: int = 1
 ) -> Schedule:
     """Build a checked OpenCL schedule for ``box_dmk_scaled_add_batch_kernel``."""
-    w, o = _validate_transform(kind, wg, ow)
+    w, o = _validate_transform(transform_kind, wg_size, outer_wg_size)
     k = _k.box_dmk_scaled_add_batch_kernel
-    if kind == "gpu":
+    if transform_kind == "gpu":
         return parallel_2d(k, k.bt, k.ni, "gpu", w, o, extra_group_loop=k.r,
                            allow_auto=False)
     return Schedule(k, target="opencl").on_groups(k.bt)

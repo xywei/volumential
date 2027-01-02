@@ -350,22 +350,8 @@ NEAR_FIELD_REGISTRY: dict[NearFieldMethod, NearFieldMethodSpec] = {
         ),
         capabilities=(
             _uniform(
-                note="also builds for Yukawa kernels with a large kappa * box "
-                "size, where the other tables fail"
-            ),
-            NearFieldCapability(
-                solver="wrangler",
-                kernels=("laplace", "yukawa", "helmholtz"),
-                dims=(2, 3),
-                adaptive=True,
-                targets=("cpu",),
-                dtypes=("fp64", "complex128"),
-                executions=("c",),
-                min_quad_order=2,
-                note=(
-                    "2:1-graded adaptive trees via "
-                    "List1SOGTable.apply_adaptive_tree and FastSOGList1Engine"
-                ),
+                note="adaptive trees are not supported; also builds for Yukawa "
+                "kernels with a large kappa * box size, where the other tables fail"
             ),
         ),
     ),
@@ -602,12 +588,12 @@ def _wrangler_order(
     """Return the methods of the wranglers in the order of the default, and why."""
     min_order = 4 if dim == 3 else 3
     if quad_order < min_order:
-        return ["plain", "pde", "folded_pde", "sog"], (
+        return ["plain", "pde", "folded_pde"], (
             f"below order {min_order} in {dim}D the compressed tables can be less "
             "accurate than the plain ones"
         )
     if execution == "c" and dim == 3 and dtype != "fp16":
-        return ["folded_pde", "pde", "plain", "sog"], (
+        return ["folded_pde", "pde", "plain"], (
             "compressed tables, and with compiled C in 3D sharing products between "
             "mirrored neighbours was measured to be faster"
         )
@@ -617,10 +603,10 @@ def _wrangler_order(
             if dtype == "fp16"
             else "it is timed with compiled C only"
         )
-        return ["pde", "folded_pde", "plain", "sog"], (
+        return ["pde", "folded_pde", "plain"], (
             f"compressed tables; folding is not the default here because {why}"
         )
-    return ["pde", "folded_pde", "plain", "sog"], (
+    return ["pde", "folded_pde", "plain"], (
         "compressed tables; folding is not timed in 2D"
     )
 

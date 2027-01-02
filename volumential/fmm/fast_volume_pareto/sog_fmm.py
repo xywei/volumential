@@ -370,11 +370,18 @@ class _KIFMMFarField:
         dt = np.dtype(np.complex128 if kernel == "helmholtz" else np.float64)
         self.dtype, self.unit_pts, self.unit_w = dt, unit_pts, unit_w
         nd = max(3, min(12, math.ceil(-math.log10(tol))))
+        is_h = kernel == "helmholtz"
         ps = (
             max(4, min(14, nd + 2))
             if self.dim == 2 else max(4, min(7, (nd + 3) // 2))
         )
-        is_h = kernel == "helmholtz"
+        if is_h and tree.max_level >= 2:
+            kh_c = float(param) * tree.root_extent * 0.25
+            ps = max(
+                ps,
+                min(16, math.ceil(1.8 * kh_c) + 4) if self.dim == 2
+                else min(9, math.ceil(0.8 * kh_c) + 4),
+            )
         eq0 = _proxy_shell_points(self.dim, 0.65, ps)
         self.eq_u = (
             np.vstack([eq0, _proxy_shell_points(self.dim, 0.57, max(3, ps - 1))])
@@ -440,8 +447,9 @@ class _KIFMMFarField:
     ) -> int:
         """Execute upward/List-2/List-3/4/downward KIFMM far-field pass."""
         tr, d, nck = self.tree, self.dim, int(self.chk_u.shape[0])
-        mp = np.zeros((tr.n_boxes, self.n_eq), self.dtype)
-        loc = np.zeros((tr.n_boxes, nck), self.dtype)
+        wdt = np.result_type(f_2d.dtype, self.dtype)
+        mp = np.zeros((tr.n_boxes, self.n_eq), wdt)
+        loc = np.zeros((tr.n_boxes, nck), wdt)
         flops, ls = 0, tr.level_starts
         for lv, (lids, _) in same_topos.items():
             if lv >= 2:
@@ -485,7 +493,7 @@ class _KIFMMFarField:
                 for is_m2p, grp in ((True, tr.list3_m2p), (False, tr.list4_p2l)):
                     for g in range(int(grp.tgt_ids.size)):
                         tid = int(grp.tgt_ids[g])
-                        acc = np.zeros(self.n_eq, self.dtype) if not is_m2p else None
+                        acc = np.zeros(self.n_eq, wdt) if not is_m2p else None
                         for ip in range(
                             int(grp.group_starts[g]), int(grp.group_starts[g + 1])
                         ):
@@ -689,6 +697,10 @@ class FastSOGVolumeFMM:
         f_2d, dt, osh = _reshape_leaf_input(
             f_leaves, self.n_leaves, self.n_q, self.dtype
         )
+        if np.iscomplexobj(f_2d) and self.dtype == np.float64:
+            u_re = self.solve(np.ascontiguousarray(f_2d.real, np.float64))
+            u_im = self.solve(np.ascontiguousarray(f_2d.imag, np.float64))
+            return (u_re + 1j * u_im).reshape(osh)
         tt0, tr = time.perf_counter(), self.tree
         out = np.zeros((self.n_leaves, self.n_q), dtype=dt)
 

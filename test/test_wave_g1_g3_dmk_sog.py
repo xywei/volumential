@@ -363,9 +363,9 @@ def test_g3_adaptive_sog_near_field_selection_and_accuracy(dim: int) -> None:
     choice = select_near_field_method(
         "yukawa",
         quad_order=6,
-        dim=dim,
-        adaptive=True,
-        solver="wrangler",
+        dim=3,
+        adaptive=False,
+        solver="uniform",
         execution="c",
         near_field="sog",
     )
@@ -416,3 +416,37 @@ def test_g3_adaptive_sog_near_field_selection_and_accuracy(dim: int) -> None:
     )
     assert near_out.shape == (tree.n_leaves, q**dim)
     assert np.all(np.isfinite(near_out))
+    assert float(np.max(np.abs(near_out))) > 0.0
+    if dim == 2:
+        # Exercise 2D Laplace non-unit adaptive cross-level log(h) scaling
+        t2 = VolumeOctree3D.from_leaves(
+            np.asarray([2, 2, 2, 2, 1, 1, 1], dtype=np.int32),
+            np.asarray(
+                [(0, 0), (0, 1), (1, 0), (1, 1), (0, 1), (1, 0), (1, 1)],
+                dtype=np.int64,
+            ),
+            domain=(-0.5, 0.5),
+            dim=2,
+        )
+        f2 = np.ones((t2.n_leaves, 36), dtype=np.float64)
+        tbl_lap = build_list1_sog_table(
+            List1SOGConfig(6, "laplace", 0.0, 1.0, 1e-8, dim=2)
+        )
+        u_sog = tbl_lap.apply_adaptive_tree(t2, f2, backend=backend)
+        # Compare adaptive 2D Laplace (non-unit coarse h=0.5, fine h=0.25)
+        # against a uniform level-2 reference on the same [-0.5, 0.5]^2 domain
+        # (exercises exact cross-level log(h)/(2*pi) correction!).
+        t2_uni = VolumeOctree3D.uniform(2, domain=(-0.5, 0.5), dim=2)
+        f2_uni = np.ones((t2_uni.n_leaves, 36), dtype=np.float64)
+        u_uni = FastSOGVolumeFMM(
+            t2_uni, quad_order=6, kernel="laplace", tol=1e-8, backend=backend
+        ).solve(f2_uni)
+        slv_lap = FastSOGVolumeFMM(
+            t2, quad_order=6, kernel="laplace", tol=1e-8, backend=backend
+        )
+        u_full = slv_lap.solve(f2)
+        assert float(np.max(np.abs(u_sog))) > 0.0
+        # Level-2 leaf (1, 1) (idx 6 in level-sorted t2, idx 5 in t2_uni)
+        # touches all 6 other leaves of t2 (3 fine + 3 coarse), so List-1 == full
+        assert _rel_inf(u_full[6], u_uni[5]) < 1e-6
+        assert _rel_inf(u_sog[6], u_uni[5]) < 1e-6

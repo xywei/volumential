@@ -588,7 +588,14 @@ class _DMKSolverPWPlansBase(_DMKSolverShardsBase):
                         self.n_out, self.n_in, self.n_q, self.n_q
                     ).astype(odt, copy=is_s)
                     if is_s:
-                        wz = self.w_smooth_at_zero[lmax].astype(odt, copy=False)
+                        if self.periodic:
+                            z0 = np.zeros((self.dim, 1), dtype=np.float64)
+                            wz = _normalize_kernel_eval(
+                                self.kernel.eval_smooth(z0, sig),
+                                self.n_out, self.n_in, (1,),
+                            )[:, :, 0].astype(odt, copy=False)
+                        else:
+                            wz = self.w_smooth_at_zero[lmax].astype(odt, copy=False)
                         km[:, :, diag, diag] = -wz[:, :, None]
                     if is_batch:
                         out[:, :, t_ids] += np.einsum(

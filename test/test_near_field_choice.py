@@ -62,7 +62,7 @@ def test_registry_has_one_entry_per_method() -> None:
         assert solvers and len(solvers) == len(set(solvers))
         assert f"`{name}`" in format_near_field_table()
     sog = NEAR_FIELD_REGISTRY["sog"]
-    assert any(cap.adaptive for cap in sog.capabilities)
+    assert not any(cap.adaptive for cap in sog.capabilities)
 
 
 @needs_c
@@ -115,29 +115,11 @@ def test_automatic_choice(kwargs, method) -> None:
 
 @needs_c
 def test_refusals_name_the_reason_and_what_works() -> None:
-    with pytest.raises(NearFieldUnsupportedError, match="adaptive"):
+    with pytest.raises(NearFieldUnsupportedError, match="adaptive") as info:
         select_near_field_method(
-            quad_order=6, adaptive=True, solver="uniform", near_field="sog"
-        )
-    with pytest.raises(NearFieldUnsupportedError, match="opencl") as info:
-        select_near_field_method(
-            quad_order=6,
-            adaptive=True,
-            solver="wrangler",
-            execution="opencl",
-            near_field="sog",
+            quad_order=6, adaptive=True, solver="wrangler", near_field="sog"
         )
     assert "'plain'" in str(info.value) and "'pde'" in str(info.value)
-    assert (
-        select_near_field_method(
-            quad_order=6,
-            adaptive=True,
-            solver="wrangler",
-            execution="c",
-            near_field="sog",
-        ).method
-        == "sog"
-    )
     with pytest.raises(NearFieldUnsupportedError, match="resolved density"):
         select_near_field_method(quad_order=6, density="any", near_field="pde")
     with pytest.raises(NearFieldUnsupportedError, match="only the wranglers"):

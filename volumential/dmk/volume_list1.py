@@ -83,6 +83,10 @@ class VolumeDMKList1Evaluator:
         quad_order: int | None = None, potential_kind: int = 1, transform: str = "auto",
         case_encoding_bias: float = 1e-4, dtype: np.dtype | type | None = None,
     ) -> None:
+        if bool(getattr(plan, "periodic", False)):
+            raise NotImplementedError(
+                "VolumeDMKList1Evaluator does not yet support periodic plans."
+            )
         if dmk_kernel.n_in != 1 or dmk_kernel.n_out != 1:
             raise ValueError(f"VolumeDMKList1Evaluator currently supports scalar isotropic DMK kernels (n_in=1, n_out=1); got n_in={dmk_kernel.n_in}, n_out={dmk_kernel.n_out}")
         if not hasattr(dmk_kernel, "eval_smooth"):

@@ -429,7 +429,8 @@ class FastSOGList1Engine:
     def memory_report(self) -> SOGMemoryReport:
         """Return exact storage metrics for this SOG engine vs dense tables."""
         cb = sum(
-            m.nbytes for k, (m, _) in self._cross_tbl.items() if k in ("c2f", "f2c")
+            m.nbytes for k, (m, _) in self._cross_tbl.items()
+            if k in ("c2f", "f2c", "c2f_c", "f2c_c")
         )
         return _compute_sog_memory_report(
             self.dim, self.quad_order, self.dtype, self.expansion,
@@ -538,7 +539,16 @@ class FastSOGList1Engine:
             )
             return
 
-        def _rnp(wa: np.ndarray, ma: np.ndarray, aa: np.ndarray) -> None:
+        need_log2d = (
+            self.dim == 2 and self.kernel == "laplace"
+            and not self._custom_expansion
+            and self.unit_expansion.real_alphas.size > 0
+            and float(self.unit_expansion.real_alphas[0]) == 0.0
+        )
+
+        def _rnp(
+            wa: np.ndarray, ma: np.ndarray, aa: np.ndarray, *, is_real: bool
+        ) -> None:
             qsh = (q,) * self.dim
             for g in range(ng):
                 ob = out_leaves[int(tgt_leaf_ids[g])].reshape(*qsh)
@@ -547,8 +557,13 @@ class FastSOGList1Engine:
                     sz = int(pair_sz[ip]) if self.dim == 3 else 0
                     fb = f_leaves[int(pair_src_leaf[ip])].reshape(*qsh)
                     sc = float(pair_scale[ip])
+                    log_c = (
+                        -math.log(math.sqrt(sc)) / (2.0 * math.pi)
+                        if (is_real and need_log2d and sc > 0.0 and sc != 1.0)
+                        else 0.0
+                    )
                     for m in range(int(wa.size)):
-                        wm = wa[m]
+                        wm = wa[m] + (log_c if m == 0 else 0.0)
                         if wm == 0.0 or not (aa[sx, m] and aa[sy, m]):
                             continue
                         if self.dim == 2:
@@ -559,10 +574,10 @@ class FastSOGList1Engine:
                                 ma[sz, m], fb, optimize=True,
                             )
 
-        _rnp(self.unit_expansion.real_weights, mats, act)
+        _rnp(self.unit_expansion.real_weights, mats, act, is_real=True)
         ct = self._cross_tbl.get(f"{direction}_c")
         if ct is not None:
-            _rnp(self.unit_expansion.complex_weights, ct[0], ct[1])
+            _rnp(self.unit_expansion.complex_weights, ct[0], ct[1], is_real=False)
 
     def apply_cross_level_filtered(
         self, direction: Literal["c2f", "f2c"], grp: Any, coarse_level: int,

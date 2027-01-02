@@ -792,11 +792,23 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                     )
                 o_d = cla_m.to_device(self.queue, np.ascontiguousarray(out_pot_d))
                 c_src = weighted_d if weighted_d is not None else loc_c
-                loc_eval(
-                    self, cla_m.to_device(self.queue, np.ascontiguousarray(c_src)),
-                    o_d, self.queue,
-                )
+                c_d = cla_m.to_device(self.queue, np.ascontiguousarray(c_src))
+                loc_eval(self, c_d, o_d, self.queue)
                 np.copyto(out_pot_d, o_d.get(queue=self.queue))
+                if out_grad_tree is not None:
+                    g_fn = getattr(loc_eval, "eval_local_grad", None)
+                    if g_fn is None:
+                        raise NotImplementedError(
+                            f"{type(loc_eval).__name__} lacks eval_local_grad"
+                        )
+                    g_d = cla_m.to_device(
+                        self.queue, np.ascontiguousarray(out_grad_tree)
+                    )
+                    g_fn(
+                        self, c_d, g_d, self.queue,
+                        is_bare_density=use_bare,
+                    )
+                    np.copyto(out_grad_tree, g_d.get(queue=self.queue))
                 return None
 
             c_arg = loc_c if (use_bare or use_f16) else weighted_d

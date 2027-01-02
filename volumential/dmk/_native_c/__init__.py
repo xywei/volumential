@@ -40,6 +40,8 @@ def eval_box_dmk_local_native_c(
     out_pot_tree: np.ndarray, **kwargs: Any,
 ) -> np.ndarray:
     """Delegate to the unified :meth:`BoxDMKLocalEvaluator.__call__` pipeline."""
+    if "weights_tree" in kwargs:
+        kwargs["weights_tree_dev"] = kwargs.pop("weights_tree")
     return local_eval(solver, charges_tree, out_pot_tree, None, **kwargs)
 
 for _n in __all__:
