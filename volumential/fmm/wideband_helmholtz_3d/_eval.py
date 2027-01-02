@@ -342,4 +342,17 @@ def _run_far_field_3d(
         del l_bufs_r[ell], l_bufs_i[ell]
         _sub(n_lvl * width * item_c)
 
+    if solver._l34_p2p_src_boxes.size > 0:
+        tl34 = time.perf_counter()
+        bundle["eval_p2p_list1_3d_lir"](
+            solver._l34_p2p_tgt_leaves, solver._l34_p2p_ptr,
+            solver._l34_p2p_src_boxes, solver._src_start, solver._src_end,
+            solver._tgt_start, solver._tgt_end,
+            solver._sx_ord, solver._sy_ord, solver._sz_ord,
+            solver._tx_ord, solver._ty_ord, solver._tz_ord,
+            hc_i, cr, ci, hd_i, pxr, pxi, pyr, pyi, pzr, pzi,
+            kr, ki, 0, pg, pot_r, pot_i, *gb,
+        )
+        list3_s += time.perf_counter() - tl34
+
     return p2m_s, upward_s, m2l_s, downward_s, l2p_s, list3_s, list4_s, peak_bytes

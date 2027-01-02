@@ -64,6 +64,7 @@ class WidebandHelmholtz2DConfig:
     num_threads: int | None = None
     points_layout: PointsLayout2D = "auto"
     dtype: np.dtype[Any] | type | str = "complex128"
+    include_near_field: bool = True
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
@@ -75,7 +76,7 @@ class WidebandHelmholtz2DConfig:
             points_layout=self.points_layout,
             valid_layouts=("auto", "2xN", "Nx2"),
             crossover_kh=self.crossover_kh, num_threads=self.num_threads,
-            dtype=self.dtype,
+            dtype=self.dtype, include_near_field=self.include_near_field,
         )
 
 

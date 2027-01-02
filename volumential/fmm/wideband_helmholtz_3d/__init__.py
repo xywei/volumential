@@ -28,7 +28,9 @@ from volumential.fmm.wideband_helmholtz_3d._operators import (
 )
 from volumential.fmm.wideband_helmholtz_3d.fmm import (
     WidebandHelmholtz3DFMM,
+    WidebandVolumeFarFieldAdapter,
     direct_helmholtz_3d,
+    make_wideband_far_field_evaluator,
     wideband_helmholtz_3d_fmm,
 )
 from volumential.fmm.wideband_helmholtz_3d.specs import (
@@ -59,7 +61,9 @@ __all__ = [
     "WidebandHelmholtz3DConfig",
     "WidebandHelmholtz3DFMM",
     "WidebandHelmholtz3DResult",
+    "WidebandVolumeFarFieldAdapter",
     "direct_helmholtz_3d",
+    "make_wideband_far_field_evaluator",
     "wideband_helmholtz_3d_c_available",
     "wideband_helmholtz_3d_fmm",
 ]

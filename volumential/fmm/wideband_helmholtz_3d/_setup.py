@@ -91,13 +91,30 @@ class _WidebandHelmholtz3DSetupBase(WidebandHelmholtzBase):
                 extra_s.append(l4_s[sm4])
                 l4_t, l4_s = l4_t[~sm4], l4_s[~sm4]
         if extra_t:
-            l1_t = np.concatenate([l1_t, *extra_t])
-            l1_s = np.concatenate([l1_s, *extra_s])
+            l34_t = np.concatenate(extra_t)
+            l34_s = np.concatenate(extra_s)
+            (
+                self._l34_p2p_tgt_leaves,
+                self._l34_p2p_ptr,
+                self._l34_p2p_src_boxes,
+            ) = build_list1_csr(
+                self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
+                l34_t, l34_s, sort_by_tgt_start=True,
+            )
+        else:
+            self._l34_p2p_tgt_leaves = np.empty(0, dtype=np.int32)
+            self._l34_p2p_ptr = np.zeros(1, dtype=np.int32)
+            self._l34_p2p_src_boxes = np.empty(0, dtype=np.int32)
 
-        self._l1_tgt_leaves, self._l1_ptr, self._l1_src_boxes = build_list1_csr(
-            self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
-            l1_t, l1_s, sort_by_tgt_start=True,
-        )
+        if self._cfg.include_near_field:
+            self._l1_tgt_leaves, self._l1_ptr, self._l1_src_boxes = build_list1_csr(
+                self._n_boxes, self._is_leaf, self._tgt_start, self._tgt_end,
+                l1_t, l1_s, sort_by_tgt_start=True,
+            )
+        else:
+            self._l1_tgt_leaves = np.empty(0, dtype=np.int32)
+            self._l1_ptr = np.zeros(1, dtype=np.int32)
+            self._l1_src_boxes = np.empty(0, dtype=np.int32)
         self._level_boxes: dict[int, np.ndarray] = {}
         self._box_to_loc = np.full(self._n_boxes, -1, dtype=np.int32)
         self._level_src_leaves: dict[int, tuple[np.ndarray, np.ndarray]] = {}

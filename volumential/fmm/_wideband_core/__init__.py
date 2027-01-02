@@ -27,6 +27,7 @@ from ._runtime import (
     load_cached_wideband_bundle,
     run_fft_235_batch,
 )
+from ._volume_adapter import WidebandVolumeFarFieldAdapterBase
 from .common import (
     WidebandDTypeLike,
     WidebandHelmholtzBase,
@@ -53,6 +54,7 @@ __all__ = [
     "WidebandDTypeLike",
     "WidebandHelmholtzBase",
     "WidebandStageBundleBase",
+    "WidebandVolumeFarFieldAdapterBase",
     "apply_num_threads",
     "apply_wideband_c_schedule",
     "build_adaptive_tree_pair_dict",

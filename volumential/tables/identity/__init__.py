@@ -25,7 +25,9 @@ _EXPORTS: dict[str, tuple[str, ...]] = {
     "log_channel": ("LogDistanceChannel", "PlanarChannel"),
     "polyharmonic": (
         "HIGHEST_POWER", "DistancePowerChannel", "DistancePowerLogChannel",
-        "EvenPowerChannel",
+        "EvenPowerChannel", "PowerSeriesAccuracyEstimate",
+        "estimate_power_series_accuracy", "max_power_series_theta",
+        "validate_power_series_accuracy",
     ),
     "region": ("AxisAlignedBox", "PlanarFace", "SourceRegion"),
     "routes": ("IdentityBuildConfig", "IdentityRouteError"),
@@ -48,8 +50,10 @@ __all__ = [
     "DistancePowerLogChannel", "EvenPowerChannel", "HomogeneousChannel",
     "IdentityBuildCertificate", "IdentityBuildConfig", "IdentityRouteError",
     "InverseDistanceChannel", "LogDistanceChannel", "PlanarChannel", "PlanarFace",
-    "SourceRegion", "build_identity_table", "identity_cardinal_rows",
-    "max_identity_order", "register_identity_table",
+    "PowerSeriesAccuracyEstimate", "SourceRegion", "build_identity_table",
+    "estimate_power_series_accuracy", "identity_cardinal_rows",
+    "max_identity_order", "max_power_series_theta", "register_identity_table",
+    "validate_power_series_accuracy",
 ]
 
 

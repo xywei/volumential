@@ -62,6 +62,7 @@ def validate_wideband_config(
     valid_normalizations: tuple[str, ...], points_layout: str,
     valid_layouts: tuple[str, ...], crossover_kh: float | None,
     num_threads: int | None, dtype: WidebandDTypeLike,
+    include_near_field: bool = True,
 ) -> None:
     """Validate common 2D/3D wideband Helmholtz FMM configuration parameters."""
     kc = complex(k)
@@ -91,6 +92,10 @@ def validate_wideband_config(
         raise ValueError(f"crossover_kh must be positive, got {crossover_kh!r}")
     if num_threads is not None and num_threads < 1:
         raise ValueError(f"num_threads must be >= 1, got {num_threads!r}")
+    if not isinstance(include_near_field, bool):
+        raise ValueError(
+            f"include_near_field must be a bool, got {include_near_field!r}"
+        )
     resolve_wideband_dtype(dtype)
 
 
@@ -614,7 +619,7 @@ class WidebandHelmholtzBase:
     def _assemble_stats(
         self, *, low_lvls: list[int], high_lvls: list[int],
         level_orders: dict[int, int], level_sig_sizes: dict[int, int],
-        peak_far_bytes: int,
+        peak_far_bytes: int, include_near_field: bool = True,
     ) -> dict[str, Any]:
         """Assemble standard diagnostic stats dictionary."""
         return {
@@ -626,13 +631,22 @@ class WidebandHelmholtzBase:
             "backend": self._backend, "dtype": str(self._cdt),
             "num_threads": self._num_threads, "level_orders": level_orders,
             "level_sig_sizes": level_sig_sizes, "peak_far_bytes": peak_far_bytes,
+            "include_near_field": bool(include_near_field),
         }
 
-    def _empty_eval_result(self, result_cls: Any, pg: int, t0: float) -> Any:
+    def _empty_eval_result(
+        self, result_cls: Any, pg: int, t0: float, *,
+        include_near_field: bool = True,
+    ) -> Any:
         """Return empty-input result container with zeroed arrays and metadata."""
-        return self._empty_eval_result_inner(result_cls, pg, t0)
+        return self._empty_eval_result_inner(
+            result_cls, pg, t0, include_near_field=include_near_field
+        )
 
-    def _empty_eval_result_inner(self, result_cls: Any, pg: int, t0: float) -> Any:
+    def _empty_eval_result_inner(
+        self, result_cls: Any, pg: int, t0: float, *,
+        include_near_field: bool = True,
+    ) -> Any:
         """Build empty-input result container with zeroed arrays and metadata."""
         return result_cls(
             potential=np.zeros(self._n_tgt, dtype=self._cdt),
@@ -642,12 +656,14 @@ class WidebandHelmholtzBase:
                 else None
             ),
             timings=self._assemble_timings(
-                near_s=0.0, far_s=0.0, stage_times=(0.0,) * 7,
+                near_s=0.0, far_s=0.0,
+                stage_times=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
                 eval_s=time.perf_counter() - t0,
             ),
             stats=self._assemble_stats(
                 low_lvls=[], high_lvls=[], level_orders={},
                 level_sig_sizes={}, peak_far_bytes=0,
+                include_near_field=include_near_field,
             ),
         )
 
@@ -704,6 +720,7 @@ class WidebandHelmholtzBase:
     def _evaluate_common(
         self, charges: np.ndarray | None, dipstr: np.ndarray | None,
         dipvec: np.ndarray | None, dipoles: np.ndarray | None, pg: int, *,
+        include_near_field: bool | None = None,
         result_cls: Any,
         run_near: Callable[[Any, dict[str, Any], float, float], None],
         run_far: Callable[
@@ -715,10 +732,28 @@ class WidebandHelmholtzBase:
         """Shared locked 2D/3D FMM evaluation orchestration template."""
         from volumential.fmm._wideband_core._runtime import apply_num_threads
 
+        if include_near_field is not None and not isinstance(
+            include_near_field, bool
+        ):
+            raise ValueError(
+                "include_near_field must be a bool or None, "
+                f"got {include_near_field!r}"
+            )
+        cfg_near = bool(getattr(self._config, "include_near_field", True))
+        use_near = cfg_near if include_near_field is None else include_near_field
+        if use_near and not cfg_near:
+            raise ValueError(
+                "Cannot evaluate with include_near_field=True when the solver "
+                "was configured with include_near_field=False; construct the "
+                "solver with include_near_field=True."
+            )
+
         t_start = time.perf_counter()
         bufs = self._prepare_eval_buffers(charges, dipstr, dipvec, dipoles, pg)
         if self._n_tgt == 0 or self._n_src == 0:
-            return self._empty_eval_result(result_cls, pg, t_start)
+            return self._empty_eval_result(
+                result_cls, pg, t_start, include_near_field=use_near
+            )
         with self._eval_lock:
             lib = self._lib
             if lib is None:
@@ -729,9 +764,12 @@ class WidebandHelmholtzBase:
             par_flag = self._config.use_native_c and (nt != 1)
             apply_num_threads(nt)
             kr, ki = self._k.real, self._k.imag
-            t0 = time.perf_counter()
-            run_near(lib, bufs, kr, ki)
-            near_s = time.perf_counter() - t0
+            if use_near:
+                t0 = time.perf_counter()
+                run_near(lib, bufs, kr, ki)
+                near_s = time.perf_counter() - t0
+            else:
+                near_s = 0.0
             t_far0 = time.perf_counter()
             if self._max_level >= 2:
                 *stage_t, peak_bytes = run_far(lib, bufs, kr, ki, nt, par_flag)
@@ -755,6 +793,6 @@ class WidebandHelmholtzBase:
             stats=self._assemble_stats(
                 low_lvls=low_lvls, high_lvls=high_lvls,
                 level_orders=level_orders(), level_sig_sizes=level_sig_sizes(),
-                peak_far_bytes=peak_bytes,
+                peak_far_bytes=peak_bytes, include_near_field=use_near,
             ),
         )

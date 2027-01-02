@@ -38,11 +38,15 @@ from volumential.tables.identity import (
     HomogeneousChannel,
     IdentityBuildConfig,
     PlanarChannel,
+    PowerSeriesAccuracyEstimate,
     build_identity_table,
+    estimate_power_series_accuracy,
     identity_cardinal_rows,
+    max_power_series_theta,
     planar_routes,
     register_identity_table,
     routes,
+    validate_power_series_accuracy,
 )
 from volumential.tables.identity.legendre import (
     cardinal_change_of_basis,
@@ -465,6 +469,97 @@ def test_polynomial_rows_respect_the_node_limit(dim, limit):
             rows(low)
     np.testing.assert_array_equal(
         rows(8), identity_cardinal_rows(point, 4, kernel_type="Power10"))
+
+
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("kernel_type", ["Helmholtz", "Yukawa"])
+def test_power_series_kh_accuracy_guard(dim: int, kernel_type: str) -> None:
+    """Verify unwindowed power-table kh truncation & cancellation guard."""
+    from volumential.tables.identity import family
+
+    assert family.validate_power_series_accuracy is validate_power_series_accuracy
+    assert family.estimate_power_series_accuracy is estimate_power_series_accuracy
+    assert family.max_power_series_theta is max_power_series_theta
+
+    # 1. Exact ceiling consistency at default stored power count and at 34 terms.
+    for n_terms in (None, 34):
+        for tol in (1e-12, 1e-10, 1e-8):
+            ceiling = max_power_series_theta(
+                dim, kernel_type, n_terms=n_terms, tol=tol
+            )
+            assert ceiling > 0.0
+            est_ok = validate_power_series_accuracy(
+                dim, kernel_type, 0.98 * ceiling, 1.0, n_terms=n_terms, tol=tol
+            )
+            assert isinstance(est_ok, PowerSeriesAccuracyEstimate)
+            assert est_ok.is_accurate
+            assert est_ok.total_estimate <= tol
+            with pytest.raises(ValueError, match="windowed RKE"):
+                validate_power_series_accuracy(
+                    dim, kernel_type, 1.02 * ceiling, 1.0,
+                    n_terms=n_terms, tol=tol,
+                )
+
+    # 2. Large k*h (e.g., k*h = 8 with 34 terms) fails via cancellation in fp64.
+    est_large = estimate_power_series_accuracy(
+        dim, kernel_type, 8.0, 1.0, n_terms=34, tol=1e-10
+    )
+    assert not est_large.is_accurate
+    assert est_large.cancellation_condition > 1e8
+    assert est_large.rounding_estimate > 1e-10
+    with pytest.raises(ValueError, match="windowed RKE"):
+        validate_power_series_accuracy(
+            dim, kernel_type, 8.0, 1.0, n_terms=34, tol=1e-10
+        )
+
+    # 3. Overflow-free extreme k*h = 1000 cleanly raises ValueError.
+    est_huge = estimate_power_series_accuracy(
+        dim, kernel_type, 1000.0 + 50.0j, 1.0, n_terms=34, tol=1e-8
+    )
+    assert not est_huge.is_accurate
+    with pytest.raises(ValueError, match="windowed RKE"):
+        validate_power_series_accuracy(
+            dim, kernel_type, 1000.0 + 50.0j, 1.0, n_terms=34, tol=1e-8
+        )
+
+    # 4. Monotonicity in tolerance, n_terms, and working precision.
+    c_tight = max_power_series_theta(dim, kernel_type, n_terms=34, tol=1e-12)
+    c_loose = max_power_series_theta(dim, kernel_type, n_terms=34, tol=1e-6)
+    c_few = max_power_series_theta(dim, kernel_type, n_terms=6, tol=1e-10)
+    c_many = max_power_series_theta(dim, kernel_type, n_terms=34, tol=1e-10)
+    c_f32 = max_power_series_theta(
+        dim, kernel_type, n_terms=34, tol=1e-5, dtype=np.float32
+    )
+    c_f64 = max_power_series_theta(
+        dim, kernel_type, n_terms=34, tol=1e-5, dtype=np.float64
+    )
+    assert c_tight < c_loose
+    assert c_few < c_many
+    assert c_f32 < c_f64
+
+
+def test_power_series_kh_guard_validation_errors() -> None:
+    """Verify clear ValueError messages for invalid power-guard inputs."""
+    with pytest.raises(ValueError, match="dim"):
+        estimate_power_series_accuracy(4, "Helmholtz", 1.0, 1.0)
+    with pytest.raises(ValueError, match="kernel_type"):
+        estimate_power_series_accuracy(3, "Laplace", 1.0, 1.0)
+    with pytest.raises(ValueError, match="param"):
+        estimate_power_series_accuracy(3, "Helmholtz", 0.0, 1.0)
+    with pytest.raises(ValueError, match="box_extent"):
+        estimate_power_series_accuracy(3, "Helmholtz", 1.0, -0.5)
+    with pytest.raises(ValueError, match="n_terms"):
+        estimate_power_series_accuracy(3, "Helmholtz", 1.0, 1.0, n_terms=0)
+    with pytest.raises(ValueError, match="tol"):
+        estimate_power_series_accuracy(3, "Helmholtz", 1.0, 1.0, tol=1.5)
+    with pytest.raises(ValueError, match="max_radius_factor"):
+        estimate_power_series_accuracy(
+            3, "Helmholtz", 1.0, 1.0, max_radius_factor=0.0
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        estimate_power_series_accuracy(
+            3, "Helmholtz", 1.0, 1.0, dtype=np.int64
+        )
 
 
 # }}}

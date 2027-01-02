@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from volumential.fmm._wideband_core import (
+    WidebandVolumeFarFieldAdapterBase,
     distinct_grad_buffers,
     run_direct_helmholtz_common,
 )
@@ -43,8 +44,15 @@ class WidebandHelmholtz3DFMM(_WidebandHelmholtz3DSetupBase):
         self, charges: np.ndarray | None = None, *,
         dipstr: np.ndarray | None = None, dipvec: np.ndarray | None = None,
         dipoles: np.ndarray | None = None, pg: int = 1,
+        include_near_field: bool | None = None,
     ) -> WidebandHelmholtz3DResult:
-        """Evaluate the 3D Helmholtz potential (and optional gradient)."""
+        """Evaluate the 3D Helmholtz potential (and optional gradient).
+
+        Set ``include_near_field=False`` (or configure
+        :attr:`WidebandHelmholtz3DConfig.include_near_field` to ``False``) to
+        skip List-1 P2P near pairs when a volume solver supplies near
+        interactions from precomputed tables.
+        """
         def _near(lib: Any, bufs: dict[str, Any], kr: float, ki: float) -> None:
             if self._l1_src_boxes.size == 0:
                 return
@@ -75,6 +83,7 @@ class WidebandHelmholtz3DFMM(_WidebandHelmholtz3DSetupBase):
 
         return self._evaluate_common(
             charges, dipstr, dipvec, dipoles, pg,
+            include_near_field=include_near_field,
             result_cls=WidebandHelmholtz3DResult, run_near=_near, run_far=_far,
             level_orders=lambda: {
                 ell: (op.grid.L if (op.is_high and op.grid is not None) else op.p)
@@ -88,6 +97,49 @@ class WidebandHelmholtz3DFMM(_WidebandHelmholtz3DSetupBase):
         )
 
 
+class WidebandVolumeFarFieldAdapter(WidebandVolumeFarFieldAdapterBase):
+    """Drop-in 3D wideband Helmholtz far-field operator for volume solvers."""
+
+    _solver: WidebandHelmholtz3DFMM
+
+    def __init__(
+        self,
+        solver: WidebandHelmholtz3DFMM,
+        *,
+        weights: np.ndarray | None = None,
+    ) -> None:
+        """Wrap *solver* with optional quadrature *weights*."""
+        super().__init__(solver, weights=weights)
+
+
+def make_wideband_far_field_evaluator(
+    sources: np.ndarray, *,
+    weights: np.ndarray | None = None,
+    targets: np.ndarray | None = None,
+    k: complex = 1.0, tol: float = 1e-6, ncrit: int | None = None,
+    max_level: int = 20, normalization: Helmholtz3DNormalization = "green",
+    crossover_kh: float | None = None, use_native_c: bool = True,
+    num_threads: int | None = None, points_layout: PointsLayout3D = "auto",
+    dtype: np.dtype[Any] | type | str = "complex128",
+    include_near_field: bool = False,
+) -> WidebandVolumeFarFieldAdapter:
+    """Create a reusable 3D wideband far-field evaluator for volume sources.
+
+    By default ``include_near_field=False`` skips List-1 near-pair setup and
+    P2P evaluation so volume-potential solvers can supply List-1 near
+    interactions from precomputed tables.
+    """
+    cfg = WidebandHelmholtz3DConfig(
+        k=k, tol=tol, ncrit=ncrit, max_level=max_level,
+        normalization=normalization, crossover_kh=crossover_kh,
+        use_native_c=use_native_c, num_threads=num_threads,
+        points_layout=points_layout, dtype=dtype,
+        include_near_field=include_near_field,
+    )
+    solver = WidebandHelmholtz3DFMM(sources, targets=targets, config=cfg)
+    return WidebandVolumeFarFieldAdapter(solver, weights=weights)
+
+
 def wideband_helmholtz_3d_fmm(
     sources: np.ndarray, charges: np.ndarray | None = None, *,
     targets: np.ndarray | None = None, dipstr: np.ndarray | None = None,
@@ -97,12 +149,14 @@ def wideband_helmholtz_3d_fmm(
     crossover_kh: float | None = None, use_native_c: bool = True,
     num_threads: int | None = None, points_layout: PointsLayout3D = "auto",
     dtype: np.dtype[Any] | type | str = "complex128",
+    include_near_field: bool = True,
 ) -> WidebandHelmholtz3DResult:
     """One-shot 3D wideband Helmholtz FMM (``complex128``/``complex64``)."""
     cfg = WidebandHelmholtz3DConfig(
         k=k, tol=tol, ncrit=ncrit, max_level=max_level, normalization=normalization,
         crossover_kh=crossover_kh, use_native_c=use_native_c,
         num_threads=num_threads, points_layout=points_layout, dtype=dtype,
+        include_near_field=include_near_field,
     )
     return WidebandHelmholtz3DFMM(sources, targets=targets, config=cfg).evaluate(
         charges=charges, dipstr=dipstr, dipvec=dipvec, dipoles=dipoles, pg=pg
