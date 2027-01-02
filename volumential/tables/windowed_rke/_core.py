@@ -830,6 +830,70 @@ def _build_radial_ppoly(
     return _eval
 
 
+def _opt_bernstein_t(decay_exp: float, th_abs: float) -> float:
+    """Return ``t = log(rho)`` minimizing ``(decay_exp + 0.5*th*sinh(t))/t``."""
+    if th_abs <= 0.0:
+        return float("inf")
+    rhs = 2.0 * decay_exp / th_abs
+    t = (3.0 * rhs) ** (1.0 / 3.0) if rhs < 2.0 else float(np.arcsinh(rhs))
+    for _ in range(12):
+        sh = float(np.sinh(t))
+        df = t * sh
+        if df == 0.0:
+            break
+        dt = (t * float(np.cosh(t)) - sh - rhs) / df
+        t = max(1.0e-12, t - dt)
+        if abs(dt) <= 1.0e-13 * t:
+            break
+    return t
+
+
+def _far_target_quad_orders(
+    tgts: np.ndarray, h: float, q: int, n_nodes: int,
+    w_scale: float | None, th_abs: float, is_deriv: bool,
+) -> np.ndarray:
+    """Return per-target Gauss orders accounting for box distance and ``t_w``."""
+    orders = np.full(len(tgts), n_nodes, dtype=np.int64)
+    if w_scale is None or len(tgts) == 0:
+        return orders
+    fc = max(12, 2 * q, int(np.ceil(th_abs / 2.0)) + 10)
+    n_min = min(n_nodes, fc + int(fc == q or (fc % 2 == 1 and q % 2 == 1)))
+    if n_min >= n_nodes:
+        return orders
+    u = tgts / h
+    da = np.abs(u - np.clip(u, 0.0, 1.0))
+    d2_u = np.sum(da * da, axis=1)
+    # Only outside the Gaussian window (r^2 > 160 * t_w, where psi_m < e^-40)
+    # does R(r) collapse to G(r) and allow distance-based order reduction.
+    far = (d2_u * (h * h)) > 160.0 * w_scale
+    if not np.any(far):
+        return orders
+    uf, daf, d2f = u[far], da[far], d2_u[far, None]
+    d_perp = np.sqrt(np.maximum(d2f - daf * daf, 0.0))
+    xi, eta = 2.0 * uf - 1.0, 2.0 * d_perp
+    a_ell = 0.5 * (np.hypot(xi - 1.0, eta) + np.hypot(xi + 1.0, eta))
+    rho = np.min(a_ell + np.sqrt(np.maximum(a_ell * a_ell - 1.0, 0.0)), axis=1)
+    t_max = np.log(np.maximum(rho, 1.0 + 1.0e-15))
+    decay_exp = 48.0 if is_deriv else 44.0
+    t_use = np.minimum(t_max, _opt_bernstein_t(decay_exp, th_abs))
+    osc = 0.5 * th_abs * np.sinh(t_use) if th_abs > 0.0 else 0.0
+    n_req = np.ceil(0.5 * (q - 1 + (decay_exp + osc) / t_use)).astype(np.int64)
+    n_req = np.clip(n_req, n_min, n_nodes)
+    buckets = np.empty_like(n_req)
+    for idx, nv in enumerate(n_req.tolist()):
+        if nv <= n_min:
+            buckets[idx] = n_min
+        elif nv >= n_nodes:
+            buckets[idx] = n_nodes
+        else:
+            step = max(4, 1 << max(2, int(nv).bit_length() - 3))
+            b = ((nv + step - 1) // step) * step
+            b += int(b == q or (b % 2 == 1 and q % 2 == 1))
+            buckets[idx] = min(b, n_nodes)
+    orders[far] = buckets
+    return orders
+
+
 def _smooth_remainder_vals(
     tbl: NearFieldInteractionTable, ids: np.ndarray, rem_rad: _RadialProfile,
     n_nodes: int, w_scale: float | None = None, th_abs: float = 0.0,
@@ -863,7 +927,11 @@ def _smooth_remainder_vals(
         bw = np.ascontiguousarray(bm * ax_w[None, :], dtype=np.float64)
         bwt = np.ascontiguousarray(bw.T)
         grids = np.meshgrid(*([ax_n] * dim), indexing="ij")
-        step = 64 if dim == 2 else 16
+        step = (
+            max(1, min(64, 524_288 // max(1, bn * bn)))
+            if dim == 2
+            else max(1, min(16, 2_000_000 // max(1, bn**3)))
+        )
         for lo in range(0, len(b_idx), step):
             si = b_idx[lo : lo + step]
             tb, bc = tgts[si], len(si)
@@ -885,24 +953,12 @@ def _smooth_remainder_vals(
                 pos, sm = np.asarray(groups[keys[int(gi)]], dtype=np.int64).T
                 vals[pos] = mt[li][tuple(m_ax[sm].T)]
 
-    fc = max(12, 2 * q, int(np.ceil(th_abs / 2.0)) + 10)
-    n_far = (
-        min(n_nodes, fc + int(fc == q or (fc % 2 == 1 and q % 2 == 1)))
-        if w_scale is not None else n_nodes
+    orders = _far_target_quad_orders(
+        tgts, h, q, n_nodes, w_scale, th_abs, d_axis is not None
     )
-    fm = (
-        np.sum((tgts - np.clip(tgts, 0.0, h)) ** 2, axis=1) > 160.0 * w_scale
-        if w_scale is not None and n_far < n_nodes
-        else np.zeros(len(keys), dtype=bool)
-    )
-    ni, fi = np.flatnonzero(~fm), np.flatnonzero(fm)
     efn: _RadialProfile = rem_rad
-    if (
-        interpolate
-        and dim == 3
-        and (ni.size * n_nodes**3 + fi.size * n_far**3) > 200_000
-    ):
-        ax_hi = 0.5 * h * (gauss_rule(n_nodes)[0] + 1.0)
+    if interpolate and dim == 3 and int(np.sum(orders**3)) > 200_000:
+        ax_hi = 0.5 * h * (gauss_rule(int(np.max(orders)))[0] + 1.0)
         md = np.min(np.abs(tgts[:, :, None] - ax_hi[None, None, :]), axis=2)
         xd = np.maximum(np.abs(tgts), np.abs(tgts - h))
         r_min, r_max = (
@@ -912,8 +968,8 @@ def _smooth_remainder_vals(
         efn = _build_radial_ppoly(
             rem_rad, r_min, r_max, 14.0 * sqrt(w_scale) if w_scale else 0.5 * r_max
         )
-    _run(ni, n_nodes, efn)
-    _run(fi, n_far, efn)
+    for bn in np.unique(orders).tolist():
+        _run(np.flatnonzero(orders == bn), int(bn), efn)
     return vals
 
 

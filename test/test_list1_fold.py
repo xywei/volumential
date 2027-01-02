@@ -830,7 +830,12 @@ def test_uniform_solver_folded_matches_unfolded(mode) -> None:
 def test_option_values() -> None:
     assert PDEConformingConfig().list1_fold == "auto"
     assert List1FactoredConfig(4).list1_fold == "auto"
-    for bad in ("yes", 1, None):
+    assert lf.validate_list1_fold(np.bool_(True)) is True
+    assert lf.validate_list1_fold(np.bool_(False)) is False
+    assert lf.validate_list1_fold("auto") == "auto"
+    for bad in ("yes", 1, 0, None):
+        with pytest.raises(ValueError, match="list1_fold"):
+            lf.validate_list1_fold(bad)
         with pytest.raises(ValueError, match="list1_fold"):
             PDEConformingConfig(list1_fold=bad)
         with pytest.raises(ValueError, match="list1_fold"):
@@ -838,6 +843,10 @@ def test_option_values() -> None:
         if bad is not None:
             with pytest.raises(ValueError, match="list1_fold"):
                 FastNativeVolumeFMM(level=1, quad_order=2, list1_fold=bad)
+    # Validation must also fire on empty grids in apply_grid
+    table = build_list1_factored_table(List1FactoredConfig(3))
+    with pytest.raises(ValueError, match="list1_fold"):
+        table.apply_grid(np.zeros((0, 0, 0, 27)), list1_fold="yes")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
@@ -848,7 +857,9 @@ def test_option_values() -> None:
         (7, 2, False),
         (3, 4, False),
         (4, 4, True),
-        (3, 8, True),
+        (3, 8, False),
+        (3, 16, False),
+        (4, 8, True),
         (2, 8, False),
     ],
 )

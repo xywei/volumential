@@ -400,3 +400,169 @@ def test_windowed_rke_edge_cases_and_guards(tmp_path):
 
     with pytest.raises(ValueError, match="Laplace proxy"):
         assemble_mixed_screened_tables_for_wrangler(_FakeWrangler(), {}, {"k": 2.0})
+
+
+def test_far_target_quad_orders_respects_distance_and_window_theta():
+    """Distance-aware far-target order rule raises order near box and stays fast far away."""
+    from volumential.tables.windowed_rke._core import _far_target_quad_orders
+
+    # Wide window (window_theta=256, theta=8, q=8): sq=328, w_scale=1/256^2
+    w_scale = 1.0 / (256.0**2)
+    tgts = np.array(
+        [
+            [0.5, 0.5],       # inside box -> full n_nodes
+            [-0.02, 0.5],     # inside window (d < sqrt(160)/256 ~ 0.0494) -> full n_nodes
+            [-0.051, 0.5],    # just outside window, close to box -> high order (>> 16)
+            [-0.9, 0.5],      # well-separated from box -> drops to fast n_min
+        ],
+        dtype=np.float64,
+    )
+    ords_pot = _far_target_quad_orders(
+        tgts, h=1.0, q=8, n_nodes=328, w_scale=w_scale, th_abs=8.0, is_deriv=False
+    )
+    ords_der = _far_target_quad_orders(
+        tgts, h=1.0, q=8, n_nodes=328, w_scale=w_scale, th_abs=8.0, is_deriv=True
+    )
+    assert ords_pot[0] == 328 and ords_pot[1] == 328
+    assert 180 <= ords_pot[2] <= 328
+    assert ords_pot[3] <= 24
+    assert np.all(ords_der >= ords_pot)
+
+    # Normal window (window_theta == theta == 16): well-separated targets reduce
+    ords_norm = _far_target_quad_orders(
+        np.array([[-1.0, -1.0, -1.0], [-1.5, 0.5, 0.5]], dtype=np.float64),
+        h=1.0, q=8, n_nodes=28, w_scale=1.0 / (16.0**2), th_abs=16.0, is_deriv=False,
+    )
+    assert np.all(ords_norm < 28)
+    ords_norm_q4 = _far_target_quad_orders(
+        np.array([[-0.9, 0.5, 0.5]], dtype=np.float64),
+        h=1.0, q=4, n_nodes=28, w_scale=1.0 / (16.0**2), th_abs=4.0, is_deriv=False,
+    )
+    assert ords_norm_q4[0] <= 20
+
+
+@pytest.mark.parametrize(
+    ("dim", "kernel_type", "q_order", "window_theta", "theta"),
+    [
+        (2, "Yukawa", 8, 256.0, 8.0),
+        (2, "Yukawa", 8, 128.0, 1.0),
+        (2, "Yukawa", 4, 512.0, 1.0),
+        (2, "Yukawa", 8, 256.0, 130.56),
+        (2, "Helmholtz", 8, 256.0, 8.0),
+        (2, "Yukawa-Dx", 8, 256.0, 8.0),
+        (3, "Yukawa", 4, 128.0, 4.0),
+        (3, "Helmholtz", 4, 128.0, 4.0),
+        (3, "Helmholtz-SrcDz", 4, 128.0, 4.0),
+    ],
+)
+def test_wide_window_close_outside_targets_match_direct_quadrature(
+    tmp_path, dim, kernel_type, q_order, window_theta, theta
+):
+    """Wide-window targets just outside the Gaussian cutoff stay accurate to < 1e-12."""
+    from volumential.tables.windowed_rke._core import (
+        _DERIV_SUFFIX_MAP,
+        _radial_kernel,
+        _smooth_remainder_entry_values,
+        _make_remainder,
+    )
+
+    base_fam, sep, sfx = kernel_type.rpartition("-")
+    if sep and sfx in _DERIV_SUFFIX_MAP:
+        fam, (d_ax, d_kind) = base_fam, _DERIV_SUFFIX_MAP[sfx]
+        d_sign = 1.0 if d_kind == "target" else -1.0
+    else:
+        fam, d_ax, d_sign = kernel_type, None, 1.0
+
+    # Assemble unit-box smooth remainder directly on representative close-outside
+    # non-self cases to verify accuracy without rebuilding full large 3D channel sets.
+    from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
+    from volumential.tables.table import NearFieldInteractionTable
+
+    knl = (
+        LaplaceKernel(dim)
+        if d_ax is None
+        else AxisTargetDerivative(d_ax, LaplaceKernel(dim))
+    )
+    tbl = NearFieldInteractionTable(
+        dim=dim, quad_order=q_order, dtype=np.float64, sumpy_kernel=knl,
+        derive_kernel_func=False, source_box_extent=1.0, progress_bar=False,
+    )
+    w_scale = 1.0 / (window_theta * window_theta)
+    sq = max(
+        16, 2 * q_order, int(np.ceil(theta / 2.0)) + 16,
+        int(np.ceil(1.25 * window_theta)) + 8,
+    )
+    sq += int(sq == q_order or (sq % 2 == 1 and q_order % 2 == 1))
+    z_u = complex(theta * theta if fam == "Yukawa" else -(theta * theta))
+    krad = _radial_kernel(dim, fam, theta, d_ax is not None)
+    rem_r = _make_remainder(dim, z_u, krad, w_scale, 6, deriv=d_ax is not None)
+
+    # Pick the closest targets just beyond sqrt(160)/window_theta across face,
+    # fine-neighbor, and corner cases, checking all source modes on each target.
+    probe_vecs = (
+        ([4, 0], [3, 1], [4, 4])
+        if dim == 2
+        else ([4, 0, 0], [3, 1, 1], [4, 4, 4])
+    )
+    candidates: list[tuple[float, int, int]] = []
+    for vec in probe_vecs:
+        c = int(tbl.case_indices[tbl.case_encode(vec)])
+        for tpt in range(tbl.n_q_points):
+            tgt = tbl.find_target_point(tpt, c)
+            d2 = float(np.sum((tgt - np.clip(tgt, 0.0, 1.0)) ** 2))
+            if d2 > 160.0 * w_scale:
+                candidates.append((d2, c, tpt))
+    candidates.sort(key=lambda item: item[0])
+    chosen = candidates[: (6 if dim == 2 else 3)]
+    probe_ids = [
+        c * tbl.n_pairs + sm * tbl.n_q_points + tpt
+        for _, c, tpt in chosen
+        for sm in range(tbl.n_q_points)
+    ]
+    probe_arr = np.asarray(probe_ids, dtype=np.int64)
+    assert probe_arr.size > 0
+
+    got = _smooth_remainder_entry_values(
+        tbl, probe_arr, rem_r, sq, window_scale=w_scale, theta_abs=theta,
+        deriv_axis=d_ax, deriv_sign=d_sign,
+    )
+    # Independent direct quadrature (window_scale=None disables far shortcut);
+    # keep 3D reference order memory-bounded for multi-worker CI runners.
+    chosen_tgts = np.asarray(
+        [tbl.find_target_point(tpt, c) for _, c, tpt in chosen], dtype=np.float64
+    )
+    from volumential.tables.windowed_rke._core import _far_target_quad_orders
+
+    max_far_ord = int(
+        np.max(
+            _far_target_quad_orders(
+                chosen_tgts, 1.0, q_order, sq, w_scale, theta, d_ax is not None
+            )
+        )
+    )
+    n_ref = (
+        min(sq + 32, 680)
+        if dim == 2
+        else min(max(max_far_ord + 24, 72), 96)
+    )
+    ref = _smooth_remainder_entry_values(
+        tbl, probe_arr, rem_r, n_ref, window_scale=None, theta_abs=theta,
+        interpolate=False, deriv_axis=d_ax, deriv_sign=d_sign,
+    )
+    rel_err = float(np.max(np.abs(got - ref))) / max(float(np.max(np.abs(ref))), 1e-300)
+    assert rel_err < 1.0e-12, f"rel_err={rel_err:.3e}"
+
+    # Also verify full end-to-end assembly for a representative 2D wide-window table
+    if dim == 2 and kernel_type == "Yukawa" and q_order == 8 and window_theta == 128.0:
+        full_tbl, _ = assemble_windowed_parameterized_table(
+            tmp_path / "wide.sqlite", 2, "Yukawa", 8, theta,
+            root_extent=1.0, window_theta=window_theta,
+        )
+        c_face = int(full_tbl.case_indices[full_tbl.case_encode([4, 0])])
+        # Target point 12 sits at d ~ 0.1017 (> sqrt(160)/128 ~ 0.0988)
+        got_modes = np.array([
+            full_tbl.get_entry_data(c_face * full_tbl.n_pairs + sm * full_tbl.n_q_points + 12)
+            for sm in range(full_tbl.n_q_points)
+        ])
+        ref_modes = _tensor_gauss_reference(full_tbl, krad, c_face, 12, n_gauss=180)
+        np.testing.assert_allclose(got_modes, ref_modes, rtol=1e-12, atol=1e-13)

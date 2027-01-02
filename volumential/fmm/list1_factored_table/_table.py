@@ -595,9 +595,10 @@ class List1FactoredTable:
         s_act, cheb_raw = self.encode_source_boxes(arr)
         is_pde = self.config.factoring_mode == "pde_conforming"
         f_opt = self.config.list1_fold if list1_fold is None else list1_fold
-        if arr.size and folds_uniform_grid(
+        use_fold = folds_uniform_grid(
             f_opt, quad_order=self.quad_order, n_boxes=dims[0] * dims[1] * dims[2]
-        ):
+        )
+        if arr.size and use_fold:
             u_f = self.apply_folded_grid_modes(s_act, cheb_raw, periodic=periodic)
             if is_pde:
                 u_f = self.decode_target_modes(u_f, cheb_self=cheb_raw)
@@ -665,6 +666,50 @@ class List1FactoredTable:
         return get_grid_fold(self, src_act.shape[:3], periodic).apply(
             src_act, cheb_raw
         )
+
+    def dense_block_to_modal(
+        self,
+        mat: np.ndarray,
+        *,
+        qtr_vec: tuple[int, int, int] | None = None,
+        symmetrize: bool = False,
+        dtype: Any | None = None,
+    ) -> np.ndarray:
+        """Transform a dense ``(q^3, q^3)`` nodal block into modal fold layout.
+
+        The output matches this table's active source modes and target layout
+        (PDE target modes in ``pde_conforming`` mode, or octant-parity rows in
+        ``exact_orbit`` / ``dense_orbit`` mode), ready for
+        :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices` or
+        :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
+        """
+        arr = np.asarray(mat)
+        if arr.shape != (self.n_q, self.n_q):
+            raise ValueError(
+                f"expected shape {(self.n_q, self.n_q)}, got {arr.shape}"
+            )
+        dt = self.dtype if dtype is None else np.dtype(dtype)
+        blk = np.ascontiguousarray(arr, dtype=dt)
+        if symmetrize:
+            if qtr_vec is None:
+                raise ValueError("qtr_vec is required when symmetrize=True")
+            from volumential.fmm._list1_graded_fold import symmetrize_list1_block_3d
+
+            blk = symmetrize_list1_block_3d(blk, self.quad_order, qtr_vec)
+        v_t = np.ascontiguousarray(self.v_cheb_1d.T, dtype=np.float64)
+        cheb_src = np.ascontiguousarray(_sym._apply_separable_3d(blk, v_t), dt)
+        if self.n_muted_removed > 0:
+            cheb_src = np.ascontiguousarray(cheb_src[:, self.act_col_indices], dt)
+        if self.config.factoring_mode == "pde_conforming":
+            p_pde = self.p_pde
+            assert p_pde is not None
+            return np.ascontiguousarray(
+                _tp._parallel_matmul(np.ascontiguousarray(p_pde, dt), cheb_src).T,
+                dt,
+            )
+        from volumential.fmm._list1_grid_fold import _OctantRows
+
+        return _OctantRows(self.quad_order).fold(cheb_src.T).astype(dt, copy=False)
 
     def __getstate__(self) -> dict[str, Any]:
         """Leave out cached folded plans before pickling."""

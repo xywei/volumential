@@ -20,7 +20,7 @@ from volumential._runtime.native_c_backend import (
 
 
 _nbo_s, _T_s = dims("nbo_s")[0], DType("T_s")
-MAX_SPECIALIZED_SEP3D_Q, _PARALLEL_MIN_WORK = 7, 1_200_000
+MAX_SPECIALIZED_SEP3D_Q, _PARALLEL_MIN_WORK = 7, 32_768
 
 
 def _require_real_dtype(dtype_str: str, label: str) -> np.dtype[Any]:
