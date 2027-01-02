@@ -526,8 +526,25 @@ def test_wide_window_close_outside_targets_match_direct_quadrature(
         tbl, probe_arr, rem_r, sq, window_scale=w_scale, theta_abs=theta,
         deriv_axis=d_ax, deriv_sign=d_sign,
     )
-    # Independent full-order direct quadrature (window_scale=None disables far shortcut)
-    n_ref = min(sq + (32 if dim == 2 else 12), 680 if dim == 2 else 180)
+    # Independent direct quadrature (window_scale=None disables far shortcut);
+    # keep 3D reference order memory-bounded for multi-worker CI runners.
+    chosen_tgts = np.asarray(
+        [tbl.find_target_point(tpt, c) for _, c, tpt in chosen], dtype=np.float64
+    )
+    from volumential.tables.windowed_rke._core import _far_target_quad_orders
+
+    max_far_ord = int(
+        np.max(
+            _far_target_quad_orders(
+                chosen_tgts, 1.0, q_order, sq, w_scale, theta, d_ax is not None
+            )
+        )
+    )
+    n_ref = (
+        min(sq + 32, 680)
+        if dim == 2
+        else min(max(max_far_ord + 24, 72), 96)
+    )
     ref = _smooth_remainder_entry_values(
         tbl, probe_arr, rem_r, n_ref, window_scale=None, theta_abs=theta,
         interpolate=False, deriv_axis=d_ax, deriv_sign=d_sign,

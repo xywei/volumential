@@ -927,7 +927,11 @@ def _smooth_remainder_vals(
         bw = np.ascontiguousarray(bm * ax_w[None, :], dtype=np.float64)
         bwt = np.ascontiguousarray(bw.T)
         grids = np.meshgrid(*([ax_n] * dim), indexing="ij")
-        step = 64 if dim == 2 else 16
+        step = (
+            max(1, min(64, 524_288 // max(1, bn * bn)))
+            if dim == 2
+            else max(1, min(16, 2_000_000 // max(1, bn**3)))
+        )
         for lo in range(0, len(b_idx), step):
             si = b_idx[lo : lo + step]
             tb, bc = tgts[si], len(si)
