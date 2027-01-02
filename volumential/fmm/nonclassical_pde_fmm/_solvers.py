@@ -13,19 +13,17 @@ import numpy as np
 
 from volumential.fmm.nonclassical_pde_fmm import _basis_svd as _bs, _specs as _sp
 from volumential.fmm.nonclassical_pde_fmm._specs import NonClassicalPDESpec
+from volumential.tree.geometry import encode_lexicographic_grid_keys as _flat_id
 
 
 _KIFMM_ORDERS: dict[str, _bs._Off] = {
     "advection_diffusion_3d": (7, 10, 13),
     "anisotropic_diffusion_3d": (7, 10, 13),
 }
-_FACE_CENTERS: np.ndarray = np.array(
-    [
-        (0.5, 0.0, 0.0), (-0.5, 0.0, 0.0), (0.0, 0.5, 0.0),
-        (0.0, -0.5, 0.0), (0.0, 0.0, 0.5), (0.0, 0.0, -0.5),
-    ],
-    dtype=np.float64,
-)
+_FACE_CENTERS: np.ndarray = np.array([
+    (0.5, 0.0, 0.0), (-0.5, 0.0, 0.0), (0.0, 0.5, 0.0),
+    (0.0, -0.5, 0.0), (0.0, 0.0, 0.5), (0.0, 0.0, -0.5),
+], dtype=np.float64)
 _GRID_TO_ORTH: list[int] = [7, 3, 5, 1, 6, 2, 4, 0]
 _SVDFactor = tuple[np.ndarray, np.ndarray, np.ndarray]
 _ek = _sp._eval_kernel_block_matrix
@@ -116,9 +114,8 @@ class NonClassicalFMMResult:
 
 
 def _near_mask(
-    offs: np.ndarray, pde: _sp.NonClassicalPDESpec, thr: float
+    offs: np.ndarray, pde: NonClassicalPDESpec, thr: float
 ) -> np.ndarray:
-    """Return boolean mask of integer offsets *offs* in the PDE near-field."""
     if pde.metric_inv is None:
         return np.max(np.abs(offs), axis=1) <= 1
     of = offs.astype(np.float64)
@@ -127,13 +124,7 @@ def _near_mask(
 
 
 def _grid3(lo: int, hi: int) -> np.ndarray:
-    """Return ``((hi-lo)^3, 3)`` integer 3D grid coordinates in ``[lo, hi)``."""
     return np.mgrid[lo:hi, lo:hi, lo:hi].reshape(3, -1).T.astype(np.int32)
-
-
-def _flat_id(ijk: np.ndarray, ns: int) -> np.ndarray:
-    """Convert ``(..., 3)`` grid indices into flat box IDs with stride *ns*."""
-    return (ijk[..., 0] * ns + ijk[..., 1]) * ns + ijk[..., 2]
 
 
 def build_uniform_octree_3d(
@@ -141,11 +132,11 @@ def build_uniform_octree_3d(
     root_center: Sequence[float] | None = None, root_extent: float | None = None,
 ) -> UniformOctree3D:
     """Build a uniform 3D octree of depth *nlevels* with PDE List-1/List-2."""
-    pts, nlev = np.ascontiguousarray(points, dtype=np.float64), int(nlevels)
+    pts, nlev = np.ascontiguousarray(points, np.float64), int(nlevels)
     if pts.ndim != 2 or pts.shape[1] != 3 or nlev < 2:
         raise ValueError(f"Bad points {pts.shape} or nlevels {nlev}")
     rc = (0.5 * (pts.min(0) + pts.max(0)) if root_center is None
-          else np.asarray(root_center, dtype=np.float64))
+          else np.asarray(root_center, np.float64))
     if rc.shape != (3,):
         raise ValueError(f"root_center must have shape (3,), got {rc.shape}")
     re = (max(float(np.max(np.abs(pts - rc[None]))) * 2.0 * (1.0 + 1e-6), 1e-12)
@@ -173,7 +164,7 @@ def build_uniform_octree_3d(
         emin = float(np.min(np.linalg.eigvalsh(pde.metric_inv)))
         k = max(2, math.ceil((thr + 1e-12) / math.sqrt(emin)) + 1)
         g = _grid3(-k, k + 1)
-        near_offs = np.ascontiguousarray(g[_near_mask(g, pde, thr)], dtype=np.int32)
+        near_offs = np.ascontiguousarray(g[_near_mask(g, pde, thr)], np.int32)
     near_s = {(int(d[0]), int(d[1]), int(d[2])) for d in near_offs}
     cands = sorted({
         (2 * px + rx, 2 * py + ry, 2 * pz + rz)
@@ -181,13 +172,13 @@ def build_uniform_octree_3d(
         for rx in (-1, 0, 1) for ry in (-1, 0, 1) for rz in (-1, 0, 1)
         if (2 * px + rx, 2 * py + ry, 2 * pz + rz) not in near_s
     })
-    emp = np.zeros((0, 3), dtype=np.int32)
+    emp = np.zeros((0, 3), np.int32)
     l2_all = [LevelInteractionList(lev, exts[lev], emp, (), ()) for lev in range(2)]
     for lev in range(2, nlev + 1):
         ns, tg = 1 << lev, _grid3(0, 1 << lev)
         tids, ok_o, pt_l, ps_l = _flat_id(tg, ns), [], [], []
         for off in cands:
-            sg = tg - np.asarray(off, dtype=np.int32)[None]
+            sg = tg - np.asarray(off, np.int32)[None]
             v = np.flatnonzero(np.all((sg >= 0) & (sg < ns), axis=1))
             if v.size and np.any(
                 pn := _near_mask((tg[v] >> 1) - (sg[v] >> 1), pde, thr)
@@ -196,12 +187,13 @@ def build_uniform_octree_3d(
                 ok_o.append(off)
                 pt_l.append(tids[sel].astype(np.int32))
                 ps_l.append(_flat_id(sg[sel], ns).astype(np.int32))
-        oa = np.asarray(ok_o, dtype=np.int32) if ok_o else emp
+        oa = np.asarray(ok_o, np.int32) if ok_o else emp
         l2_all.append(
             LevelInteractionList(lev, exts[lev], oa, tuple(pt_l), tuple(ps_l))
         )
-    sa = _grid3(0, ns_l)[:, None, :] - near_offs[None]
-    in_b, sids = np.all((sa >= 0) & (sa < ns_l), axis=-1), _flat_id(sa, ns_l)
+    sa = _grid3(0, ns_l)[:, None] - near_offs[None]
+    in_b = np.all((sa >= 0) & (sa < ns_l), axis=-1)
+    sids = _flat_id(sa.reshape(-1, 3), ns_l).reshape(sa.shape[:2])
     l1 = tuple(sids[b, in_b[b]].astype(np.int32) for b in range(sa.shape[0]))
     return UniformOctree3D(
         nlev, rc, re, pts, np.ascontiguousarray(pts[perm]), perm, inv_p,
@@ -210,15 +202,14 @@ def build_uniform_octree_3d(
 
 
 def _apply_kernel_block(
-    pde: _sp.NonClassicalPDESpec, t_pts: np.ndarray, s_pts: np.ndarray,
+    pde: NonClassicalPDESpec, t_pts: np.ndarray, s_pts: np.ndarray,
     s_chg: np.ndarray, self_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate kernel matvec between *t_pts* and *s_pts* with self-masking."""
-    dc, disp = pde.n_components, t_pts[:, None, :] - s_pts[None, :, :]
+    dc, disp = pde.n_components, t_pts[:, None] - s_pts[None]
     has_s = self_mask is not None and bool(np.any(self_mask))
     if has_s:
         assert self_mask is not None
-        disp[self_mask, :] = 1.0
+        disp[self_mask] = 1.0
     gm = pde.kernel_eval(disp)
     if has_s:
         assert self_mask is not None
@@ -232,10 +223,9 @@ def _apply_kernel_block(
 
 
 def _evaluate_list1_near_field(
-    tree: UniformOctree3D, pde: _sp.NonClassicalPDESpec,
+    tree: UniformOctree3D, pde: NonClassicalPDESpec,
     charges_sorted: np.ndarray, *, exclude_self: bool = True,
 ) -> np.ndarray:
-    """Evaluate exact leaf List-1 near-field interactions on *tree*."""
     dc = pde.n_components
     pot = np.zeros((tree.n_points, dc) if dc > 1 else tree.n_points)
     pts_s, st, en = tree.points_sorted, tree.leaf_starts, tree.leaf_ends
@@ -266,12 +256,12 @@ def direct_evaluate_3d(
     exclude_self: bool = True, chunk_size: int = 256,
 ) -> DirectEvalResult:
     """Evaluate exact ``O(N^2)`` free-space potential for *pde*."""
-    pts = np.ascontiguousarray(points, dtype=np.float64)
-    chg = np.ascontiguousarray(charges, dtype=np.float64)
+    pts = np.ascontiguousarray(points, np.float64)
+    chg = np.ascontiguousarray(charges, np.float64)
     n_s, dc = pts.shape[0], pde.n_components
     t_idx = (
         np.arange(n_s, dtype=np.int64) if target_indices is None
-        else np.ascontiguousarray(target_indices, dtype=np.int64).ravel()
+        else np.ascontiguousarray(target_indices, np.int64).ravel()
     )
     nt, s_ar = int(t_idx.size), np.arange(n_s, dtype=np.int64)[None]
     out, t0 = np.zeros((nt, dc) if dc > 1 else nt), time.perf_counter()
@@ -285,7 +275,6 @@ def direct_evaluate_3d(
 
 
 def _level_offsets(l2: LevelInteractionList) -> list[_bs._Off]:
-    """Return integer offset tuples for one List-2 interaction level."""
     return [(int(r[0]), int(r[1]), int(r[2])) for r in l2.offsets]
 
 
@@ -293,7 +282,6 @@ def _apply_dense_m2l(
     l2: LevelInteractionList, m_lev: np.ndarray,
     m2l_dict: dict[_bs._Off, np.ndarray], h_scale: float, out: np.ndarray,
 ) -> int:
-    """Apply offset-batched dense GEMM M2L translations and return FLOPs."""
     nb, flops = m_lev.shape[1], 0
     for io, off in enumerate(_level_offsets(l2)):
         tg, sr = l2.pair_tgts[io], l2.pair_srcs[io]
@@ -306,7 +294,6 @@ def _apply_cone_m2l(
     l2: LevelInteractionList, m_lev: np.ndarray,
     cones: dict[int, _bs._ConeSVDM2L], h_scale: float, out: np.ndarray,
 ) -> int:
-    """Apply 6-cone SVD M2L translations for one level and return FLOPs."""
     n_box, nm, offs = m_lev.shape[0], m_lev.shape[1], _level_offsets(l2)
     cidx: dict[int, list[int]] = {}
     for io, ot in enumerate(offs):
@@ -327,7 +314,6 @@ def _apply_cone_m2l(
 def _m2m_octants(
     m_child: np.ndarray, mats: Sequence[np.ndarray] | np.ndarray, ns_p: int
 ) -> np.ndarray:
-    """Accumulate 8-child M2M contributions into parent level array."""
     ns_c, nb, n_par = 2 * ns_p, m_child.shape[1], ns_p**3
     mc, out = m_child.reshape(ns_c, ns_c, ns_c, nb), np.zeros((n_par, nb))
     for oid in range(8):
@@ -340,7 +326,6 @@ def _l2l_octants(
     loc_p: np.ndarray, loc_c: np.ndarray, mats: Sequence[np.ndarray] | np.ndarray,
     ns_p: int, post: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> None:
-    """Scatter 8-child L2L contributions from parent to child level array."""
     ns_c, nb = 2 * ns_p, loc_p.shape[1]
     lcv = loc_c.reshape(ns_c, ns_c, ns_c, nb)
     for oid in range(8):
@@ -352,21 +337,17 @@ def _l2l_octants(
 
 
 class _OctreeFMMBase:
-    """Shared near-field init, level-op lookup, and result wrapping for 3D FMM."""
-
     tree: UniformOctree3D
-    pde: _sp.NonClassicalPDESpec
+    pde: NonClassicalPDESpec
     setup_s: float
     n_basis: int
     _unit_ops: Any
     _level_ops: dict[int, Any]
 
     def _ops_at(self, lev: int) -> Any:
-        """Return precomputed operators for tree level *lev*."""
         return self._unit_ops if self.pde.is_homogeneous else self._level_ops[lev]
 
     def _all_offsets(self) -> list[_bs._Off]:
-        """Return sorted unique List-2 integer offsets across ``self.tree``."""
         return sorted(
             {o for l2 in self.tree.level_list2 for o in _level_offsets(l2)}
         )
@@ -374,8 +355,7 @@ class _OctreeFMMBase:
     def _prep_eval(
         self, charges: np.ndarray, exclude_self: bool, include_near: bool
     ) -> tuple[np.ndarray, np.ndarray, float]:
-        """Permute charges and evaluate or zero-initialize near-field potential."""
-        chg_s = np.ascontiguousarray(charges, dtype=np.float64)[self.tree.perm]
+        chg_s = np.ascontiguousarray(charges, np.float64)[self.tree.perm]
         t0 = time.perf_counter()
         if include_near:
             pot = _evaluate_list1_near_field(
@@ -390,7 +370,6 @@ class _OctreeFMMBase:
         self, method: str, pot_s: np.ndarray, near_s: float, far_s: float,
         flops: int, order: int, extra: dict[str, Any],
     ) -> NonClassicalFMMResult:
-        """Unpermute potential and package :class:`NonClassicalFMMResult`."""
         return NonClassicalFMMResult(
             method, self.pde.name, np.ascontiguousarray(pot_s[self.tree.inv_perm]),
             self.setup_s, near_s, far_s, self.setup_s + near_s + far_s,
@@ -405,11 +384,10 @@ def kifmm_cube_surface_points(p_ki: int, half_side: float) -> np.ndarray:
         raise ValueError(f"p_ki must be >= 2, got {p_ki!r}")
     t, grid = np.linspace(-1.0, 1.0, p), _grid3(0, p)
     on_s = np.any((grid == 0) | (grid == p - 1), axis=1)
-    return np.ascontiguousarray(t[grid[on_s]] * float(half_side), dtype=np.float64)
+    return np.ascontiguousarray(t[grid[on_s]] * float(half_side), np.float64)
 
 
 def _factor_tikhonov_svd(mat: np.ndarray, reg: float) -> _SVDFactor:
-    """Return factored SVD Tikhonov pseudoinverse ``(U, s_filt, Vh)``."""
     um, sm, vhm = np.linalg.svd(mat, full_matrices=False)
     lam = float(reg) * max(float(sm[0]) if sm.size else 1.0, 1e-300)
     return (
@@ -420,8 +398,7 @@ def _factor_tikhonov_svd(mat: np.ndarray, reg: float) -> _SVDFactor:
 
 
 def _apply_svd_rows(fac: _SVDFactor, rhs: np.ndarray) -> np.ndarray:
-    """Apply factored ``K^+`` to each row of *rhs* stably."""
-    return ((rhs @ fac[0]) * fac[1][None, :]) @ fac[2]
+    return ((rhs @ fac[0]) * fac[1][None]) @ fac[2]
 
 
 def select_kifmm_order(pde: NonClassicalPDESpec, tol: float) -> int:
@@ -432,8 +409,6 @@ def select_kifmm_order(pde: NonClassicalPDESpec, tol: float) -> int:
 
 
 class _KIFMMLevelOps(NamedTuple):
-    """Precomputed factored KIFMM operators for one box extent."""
-
     uc: _SVDFactor
     dc: _SVDFactor
     m2m_chk: tuple[np.ndarray, ...] | None
@@ -449,7 +424,6 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
         p_ki: int | None = None, tol: float = 1e-9, reg: float = 1e-14,
         two_shell_for_order4: bool = True,
     ) -> None:
-        """Precompute KIFMM proxy-surface operators for *tree* and *pde*."""
         t0 = time.perf_counter()
         self.tree, self.pde, self.tol, self.reg = tree, pde, float(tol), float(reg)
         self.p_ki = select_kifmm_order(pde, self.tol) if p_ki is None else int(p_ki)
@@ -472,17 +446,17 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
         if pde.is_homogeneous:
             self._unit_ops = self._build_ops(1.0, self._all_offsets(), True)
         else:
-            for lev in range(1, tree.nlevels + 1):
-                self._level_ops[lev] = self._build_ops(
+            self._level_ops = {
+                lev: self._build_ops(
                     tree.level_extents[lev], _level_offsets(tree.level_list2[lev]),
                     lev < tree.nlevels,
-                )
+                ) for lev in range(1, tree.nlevels + 1)
+            }
         self.setup_s = time.perf_counter() - t0
 
     def _build_ops(
         self, h_l: float, offsets: Sequence[_bs._Off], need_ch: bool
     ) -> _KIFMMLevelOps:
-        """Build factored KIFMM operators for box extent *h_l* and *offsets*."""
         pde, yel, ycl = self.pde, h_l * self.y_eq_unit, h_l * self.y_chk_unit
         uc = _factor_tikhonov_svd(_ek(pde, ycl, yel), self.reg)
         dc = _factor_tikhonov_svd(_ek(pde, yel, ycl), self.reg)
@@ -493,7 +467,7 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
             l2l_c = tuple(_ek(pde, s, ycl) for s in shs)
         m2l_d: dict[_bs._Off, np.ndarray] = {}
         for off in offsets:
-            neg = (-off[0], -off[1], -off[2])
+            neg = _bs._neg(off)
             m2l_d[off] = (
                 np.ascontiguousarray(m2l_d[neg].T)
                 if pde.is_self_adjoint and neg in m2l_d
@@ -514,10 +488,9 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
         nl, hl = tree.n_leaves, tree.leaf_extent
         lc, st, en = tree.level_centers[nlev], tree.leaf_starts, tree.leaf_ends
         pts_s, ycl = tree.points_sorted, hl * self.y_chk_unit
-        chk_rhs = np.zeros((nl, nb), dtype=np.float64)
+        chk_rhs = np.zeros((nl, nb), np.float64)
         for b in range(nl):
-            s0, s1 = int(st[b]), int(en[b])
-            if s0 < s1:
+            if (s0 := int(st[b])) < (s1 := int(en[b])):
                 chk_rhs[b] = (
                     _ek(pde, ycl, pts_s[s0:s1] - lc[b][None])
                     @ chg_s[s0:s1].reshape(-1)
@@ -533,7 +506,7 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
         locs, flops = {}, 0
         for lev in range(2, nlev + 1):
             n_box, op = 1 << (3 * lev), self._ops_at(lev)
-            chk_l = np.zeros((n_box, nb), dtype=np.float64)
+            chk_l = np.zeros((n_box, nb), np.float64)
             flops += (
                 _apply_dense_m2l(tree.level_list2[lev], mults[lev], op.m2l, 1, chk_l)
                 + 4 * n_box * nb * nb
@@ -548,8 +521,7 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
                 lambda v, f=dc_c: _apply_svd_rows(f, v * l2l_sc),
             )
         for b in range(nl):
-            s0, s1 = int(st[b]), int(en[b])
-            if s0 < s1:
+            if (s0 := int(st[b])) < (s1 := int(en[b])):
                 val = _ek(pde, pts_s[s0:s1] - lc[b][None], ycl) @ locs[nlev][b]
                 pot_s[s0:s1] += val if dc == 1 else val.reshape(s1 - s0, dc)
         extra = {
@@ -564,8 +536,6 @@ class ProxySurfaceKIFMM3D(_OctreeFMMBase):
 
 
 class _OrthoLevelOps(NamedTuple):
-    """Precomputed orthonormal PDE-conforming FMM operators for one level."""
-
     basis: _bs.OrthonormalPDEBasis
     m2m_src: np.ndarray | None
     l2l_tgt: np.ndarray | None
@@ -574,22 +544,22 @@ class _OrthoLevelOps(NamedTuple):
 
 
 def _build_ortho_m2m_l2l(
-    pde: _sp.NonClassicalPDESpec,
-    bl: _bs.OrthonormalPDEBasis, bc: _bs.OrthonormalPDEBasis,
+    pde: NonClassicalPDESpec, bl: _bs.OrthonormalPDEBasis,
+    bc: _bs.OrthonormalPDEBasis,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build grid-ordered ``(m2m_src, l2l_tgt)`` between parent *bl* and *bc*."""
     if isinstance(bl.target_basis, _bs.VectorLegendrePDEBasis):
         m2m = np.ascontiguousarray(
             _bs.build_navier_all_orthant_m2m(bl.target_basis)[_GRID_TO_ORTH]
         )
         return m2m, np.ascontiguousarray(np.transpose(m2m, (0, 2, 1)))
-    from volumential.fmm.taylor_m2l.legendre_basis import (
-        LegendreBasisSpec,
+    from volumential.fmm.taylor_m2l.legendre_basis._ops_1d import LegendreBasisSpec
+    from volumential.fmm.taylor_m2l.legendre_basis._transforms import (
         build_legendre_all_orthant_m2m as _m2m,
     )
 
-    bs1, bs2 = bl.source_basis, bc.source_basis
-    bt1, bt2 = bl.target_basis, bc.target_basis
+    bs1, bs2, bt1, bt2 = (
+        bl.source_basis, bc.source_basis, bl.target_basis, bc.target_basis
+    )
     assert isinstance(bs1, LegendreBasisSpec) and isinstance(bs2, LegendreBasisSpec)
     assert isinstance(bt1, LegendreBasisSpec) and isinstance(bt2, LegendreBasisSpec)
     m2m = np.ascontiguousarray(_m2m(bs1, bs2)[_GRID_TO_ORTH])
@@ -608,7 +578,6 @@ class OrthonormalPDEFMM3D(_OctreeFMMBase):
         m2l_compression: Literal["svd", "dense"] = "svd",
         use_b3_orbits: bool = True, use_proxy_shell: bool = True,
     ) -> None:
-        """Precompute orthonormal PDE basis and M2M/M2L/L2L operators."""
         if m2l_compression not in ("svd", "dense"):
             raise ValueError(f"Bad m2l_compression {m2l_compression!r}")
         t0 = time.perf_counter()
@@ -633,8 +602,7 @@ class OrthonormalPDEFMM3D(_OctreeFMMBase):
             bases = {
                 lev: _bs.build_orthonormal_pde_basis(
                     pde, self.order, box_extent=tree.level_extents[lev]
-                )
-                for lev in range(2, nlev + 1)
+                ) for lev in range(2, nlev + 1)
             }
             for lev, bl in bases.items():
                 m2m, l2l = (_build_ortho_m2m_l2l(pde, bl, bases[lev + 1])
@@ -651,13 +619,8 @@ class OrthonormalPDEFMM3D(_OctreeFMMBase):
         self, basis: _bs.OrthonormalPDEBasis,
         offsets: Sequence[_bs._Off], box_extent: float,
     ) -> tuple[dict[_bs._Off, np.ndarray] | None, dict[int, _bs._ConeSVDM2L] | None]:
-        """Build dense or 6-cone SVD M2L operators via the fastest exact path."""
         pde = self.pde
-        can_b3 = (
-            self.use_b3_orbits and pde.is_isotropic and pde.is_self_adjoint
-            and (basis.source_basis is basis.target_basis)
-            and (_bs._extract_mode_parities(basis.target_basis) is not None)
-        )
+        can_b3 = self.use_b3_orbits and _bs._can_use_b3(pde, basis)
         if self.m2l_compression == "dense":
             td, nb = _bs._build_m2l_dict_for_basis(
                 pde, basis, offsets, box_extent, use_b3_orbits=can_b3
@@ -679,10 +642,10 @@ class OrthonormalPDEFMM3D(_OctreeFMMBase):
             td, nb = _bs._build_m2l_dict_for_basis(
                 pde, basis, offsets, box_extent, use_b3_orbits=False
             )
-            raw: dict[int, dict[_bs._Off, np.ndarray]] = {}
-            for off, mat in td.items():
-                raw.setdefault(_bs._classify_cone_3d(off), {})[off] = mat
-            cs = {c: _bs._compress_cone_m2l_svd(s, self.tol) for c, s in raw.items()}
+            cs = {
+                c: _bs._compress_cone_m2l_svd({o: td[o] for o in ol}, self.tol)
+                for c, ol in _bs._group_by_cone(list(td)).items()
+            }
         self.n_canonical_m2l_builds += nb
         return None, cs
 
@@ -711,11 +674,9 @@ class OrthonormalPDEFMM3D(_OctreeFMMBase):
         bpt = np.repeat(np.arange(nl, dtype=np.int64), en - st)
         u_l = (tree.points_sorted - tree.level_centers[nlev][bpt]) / tree.leaf_extent
         b_src = bl.eval_source(u_l)
-        w = (
-            b_src * chg_s[:, None] if dc == 1
-            else np.einsum("ncm,nc->nm", b_src, chg_s)
-        )
-        ml, ne = np.zeros((nl, nm), dtype=np.float64), np.flatnonzero(en > st)
+        w = (b_src * chg_s[:, None] if dc == 1
+             else np.einsum("ncm,nc->nm", b_src, chg_s))
+        ml, ne = np.zeros((nl, nm), np.float64), np.flatnonzero(en > st)
         if ne.size:
             ml[ne] = np.add.reduceat(w, st[ne], axis=0)
         mults: dict[int, np.ndarray] = {nlev: ml}
@@ -761,13 +722,13 @@ def compute_potential_errors(
     approx: np.ndarray, exact: np.ndarray
 ) -> dict[str, float]:
     """Compute relative ``L2`` and max-relative potential errors."""
-    a, e = np.asarray(approx, dtype=np.float64), np.asarray(exact, dtype=np.float64)
+    a, e = np.asarray(approx, np.float64), np.asarray(exact, np.float64)
     diff = a - e
     dn = np.linalg.norm(diff, axis=1) if e.ndim == 2 else np.abs(diff)
     en = np.linalg.norm(e, axis=1) if e.ndim == 2 else np.abs(e)
-    rl2 = float(np.linalg.norm(diff) / max(float(np.linalg.norm(e)), 1e-300))
     return {
-        "rel_l2_err": rl2,
+        "rel_l2_err": float(np.linalg.norm(diff) / max(float(np.linalg.norm(e)),
+                                                       1e-300)),
         "max_rel_err": float(np.max(dn) / max(float(np.max(en)), 1e-300)),
     }
 
@@ -779,9 +740,10 @@ def verify_geometric_convergence(
 ) -> dict[str, Any]:
     """Verify empirical error against the independent Cauchy analytic bound."""
     off = (pde.tightest_admissible_offset() if offset is None
-           else np.asarray(offset, dtype=np.float64))
-    rng = np.random.default_rng(int(seed))
-    bnd = np.vstack([_sp._UNIT_CORNERS, _FACE_CENTERS])
+           else np.asarray(offset, np.float64))
+    rng, bnd = np.random.default_rng(int(seed)), np.vstack(
+        [_sp._UNIT_CORNERS, _FACE_CENTERS]
+    )
     u_s = np.vstack([bnd, rng.uniform(-0.48, 0.48, (24, 3))])
     v_t = np.vstack([bnd, rng.uniform(-0.48, 0.48, (24, 3))])
     be = float(box_extent)
@@ -810,7 +772,7 @@ def verify_geometric_convergence(
             "max_abs_err": float(np.max(np.abs(ga - ge))),
             "analytic_bound": ab, "bound": ab, "bound_satisfied": bool(rel <= ab),
         })
-    ps = np.array([r["order"] for r in recs], dtype=np.float64)
+    ps = np.array([r["order"] for r in recs], np.float64)
     le = np.log(np.maximum([r["rel_err"] for r in recs], 1e-16))
     slope = float(np.polyfit(ps, le, 1)[0]) if len(recs) >= 2 else 0.0
     return {
@@ -857,7 +819,6 @@ def run_nonclassical_pde_comparison(
     direct = direct_evaluate_3d(pts, chg, pde, target_indices=ref_idx)
 
     def _sum(r: NonClassicalFMMResult) -> dict[str, Any]:
-        """Summarize timing, FLOPs, basis size, and accuracy of *r*."""
         return {
             "n_basis": r.n_basis, "setup_s": r.setup_s, "near_s": r.near_s,
             "far_s": r.far_s, "total_s": r.total_s, "m2l_flops": r.m2l_flops,

@@ -337,11 +337,11 @@ def _build_adaptive_lir_bundle() -> Any:
     stages = {
         nm: lt.Schedule(knl).parallelize_disjoint(lv, waive_reason=why)
         for nm, knl, lv, why in (
-            ("bessel2d_direct_p2p", _cl2.lir_p2p_2d_yuk, "bi", w_pt),
-            ("bessel2d_list1_p2p", _cl2.lir_p2p_2d_helm, "bi", w_lf),
-            ("bessel2d_p2m", _cl2.lir_bessel2d_p2m, "li", w_lf),
+            ("bessel2d_direct_p2p", _cl2.lir_p2p_2d_bessel, "bi", w_pt),
+            ("bessel2d_list1_p2p", _cl2.lir_p2p_2d_bessel, "bi", w_lf),
+            ("bessel2d_p2m", _cl2.lir_bessel2d_src, "bi", w_lf),
             ("bessel2d_list3_m2p", _cl2.lir_bessel2d_eval, "bi", w_lf),
-            ("bessel2d_list4_p2l", _cl2.lir_bessel2d_list4_p2l, "bi", w_bx),
+            ("bessel2d_list4_p2l", _cl2.lir_bessel2d_src, "bi", w_bx),
             ("bessel2d_l2p", _cl2.lir_bessel2d_eval, "bi", w_lf),
             ("tree_level_partition", tree_level_partition_knl, "li", w_lv),
             ("tree_populate_children", tree_populate_children_knl, "li", w_lv),

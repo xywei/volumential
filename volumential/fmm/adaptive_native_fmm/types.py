@@ -86,8 +86,8 @@ def _validate_kernel_params(
     """Validate kernel name, ``kappa``, and ``helmholtz_k`` parameters."""
     if kernel not in ("laplace", "yukawa", "helmholtz"):
         raise ValueError(
-            f"unknown kernel={kernel!r}; "
-            "expected 'laplace', 'yukawa', or 'helmholtz'"
+            f"unknown kernel={kernel!r}; expected 'laplace', 'yukawa', "
+            "or 'helmholtz'"
         )
     from volumential.kernels.registry import resolve_kernel
 
@@ -100,10 +100,8 @@ def _validate_kernel_params(
     if kernel == "helmholtz":
         k_c = complex(helmholtz_k)
         if (
-            not math.isfinite(k_c.real)
-            or not math.isfinite(k_c.imag)
-            or abs(k_c) == 0.0
-            or k_c.imag < 0.0
+            not math.isfinite(k_c.real) or not math.isfinite(k_c.imag)
+            or abs(k_c) == 0.0 or k_c.imag < 0.0
         ):
             raise ValueError(
                 "kernel='helmholtz' requires finite non-zero k with "
@@ -116,9 +114,11 @@ def _validate_kernel_params(
 def _infer_coord_dtype(sources: Any, targets: Any | None = None) -> np.dtype[Any]:
     """Return ``float32`` iff all provided coordinate inputs are ``float32``."""
     dts = [np.asarray(o).dtype for o in (sources, targets) if o is not None]
-    if dts and all(dt == np.dtype(np.float32) for dt in dts):
-        return np.dtype(np.float32)
-    return np.dtype(np.float64)
+    return (
+        np.dtype(np.float32)
+        if (dts and all(dt == np.dtype(np.float32) for dt in dts))
+        else np.dtype(np.float64)
+    )
 
 
 def _resolve_output_dtype(
@@ -139,25 +139,24 @@ def _resolve_output_dtype(
         if not is_cplx and req in (f32, f64):
             return req
         exp_msg = (
-            "complex64, complex128, float32, or float64"
-            if is_cplx
+            "complex64, complex128, float32, or float64" if is_cplx
             else "float32 or float64"
         )
         raise ValueError(
             f"unsupported dtype={explicit_dtype!r} for kernel={kernel!r}; "
             f"expected {exp_msg}"
         )
-    dtypes = [
+    dts = [
         np.dtype(coord_dtype) if i == 0 else np.asarray(obj).dtype
-        for i, obj in enumerate((coord_dtype, charges, dipoles))
-        if obj is not None
+        for i, obj in enumerate((coord_dtype, charges, dipoles)) if obj is not None
     ]
-    if not dtypes:
+    if not dts:
         return c128 if is_cplx else f64
-    promoted = np.result_type(*dtypes)
-    if is_cplx:
-        return c64 if promoted in (f32, c64) else c128
-    return f32 if promoted == f32 else f64
+    promoted = np.result_type(*dts)
+    return (
+        (c64 if promoted in (f32, c64) else c128) if is_cplx
+        else (f32 if promoted == f32 else f64)
+    )
 
 
 def _required_order_unclamped(
@@ -170,8 +169,7 @@ def _required_order_unclamped(
         base = math.ceil(math.log(0.25 * tol_f) / math.log(math.sqrt(2.0) / 3.0))
         wave = (
             math.ceil(1.35 * kh_max + 2.5 * (kh_max ** (1.0 / 3.0)))
-            if (kernel != "laplace" and kh_max > 0.0)
-            else 0
+            if (kernel != "laplace" and kh_max > 0.0) else 0
         )
         return max(8, base + 2 + wave + extra)
     base = math.ceil(math.log(0.20 * tol_f) / math.log(0.365))
@@ -200,9 +198,10 @@ def _default_max_leaf_size(dim: int, kernel: AdaptiveKernelKind, tol: float) -> 
     """Select near/far-balanced default leaf capacity."""
     digits = max(2.0, -math.log10(max(float(tol), 1e-15)))
     if dim == 2:
-        if kernel == "laplace":
-            return int(max(40, min(140, round(24.0 + 7.0 * digits))))
-        return int(max(32, min(110, round(20.0 + 6.0 * digits))))
+        lo, hi, a, b = (40, 140, 24.0, 7.0) if kernel == "laplace" else (
+            32, 110, 20.0, 6.0
+        )
+        return int(max(lo, min(hi, round(a + b * digits))))
     return int(max(128, min(480, round(38.0 * digits - 40.0))))
 
 
@@ -223,6 +222,76 @@ def _kernel_scale(
     return (_INV_2PI + 0.0j) if kernel == "yukawa" else 0.25j
 
 
+def _norm_scalar_field(
+    arr: Any | None, n_src: int, *, is_complex: bool, name: str,
+    reject_complex_for_real: bool = False,
+) -> tuple[np.ndarray | None, int | None, bool]:
+    """Normalize a scalar field to shape ``(nd, n_src)``."""
+    if arr is None:
+        return None, None, True
+    raw = np.asarray(arr)
+    if reject_complex_for_real and not is_complex and np.iscomplexobj(raw):
+        raise ValueError(
+            f"complex {name} are not supported for real kernels; "
+            f"use real-valued {name} or kernel='helmholtz'"
+        )
+    a = np.asarray(raw, dtype=np.complex128 if is_complex else np.float64)
+    if a.ndim == 1 and a.shape[0] == n_src:
+        return np.ascontiguousarray(a[None, :]), 1, True
+    if a.ndim == 2 and a.shape[1] == n_src:
+        return np.ascontiguousarray(a), int(a.shape[0]), False
+    raise ValueError(f"{name} shape {a.shape} incompatible with n_src={n_src}")
+
+
+def _norm_vec_field(
+    arr: Any | None, dim: int, n_src: int, *, is_complex: bool, name: str,
+    reject_complex_for_real: bool = False,
+) -> tuple[np.ndarray | None, int | None, bool]:
+    """Normalize a vector field to shape ``(nd, dim, n_src)``."""
+    if arr is None:
+        return None, None, True
+    raw = np.asarray(arr)
+    if reject_complex_for_real and not is_complex and np.iscomplexobj(raw):
+        raise ValueError(
+            f"complex {name} are not supported for real kernels; "
+            f"use real-valued {name} or kernel='helmholtz'"
+        )
+    a = np.asarray(raw, dtype=np.complex128 if is_complex else np.float64)
+    if a.ndim == 2:
+        if a.shape == (dim, n_src):
+            return np.ascontiguousarray(a[None, :, :]), 1, True
+        if a.shape == (n_src, dim) and n_src != dim:
+            return np.ascontiguousarray(a.T[None, :, :]), 1, True
+        raise ValueError(f"{name} must have shape ({dim}, {n_src}), got {a.shape}")
+    if a.ndim == 3 and a.shape[1] == dim and a.shape[2] == n_src:
+        return np.ascontiguousarray(a), int(a.shape[0]), False
+    raise ValueError(
+        f"{name} shape {a.shape} incompatible with ({dim}, {n_src})"
+    )
+
+
+def _check_nd_consistency(
+    entries: list[tuple[np.ndarray | None, int | None, bool]],
+    *, strict_squeeze: bool = False,
+) -> tuple[int, bool]:
+    """Verify all present inputs agree on ``nd`` and return ``(nd, squeezed)``."""
+    nd_val: int | None = None
+    squeezed = True
+    for arr, nd_i, sq_i in entries:
+        if arr is None:
+            continue
+        assert nd_i is not None
+        if nd_val is None:
+            nd_val, squeezed = nd_i, sq_i
+        elif nd_i != nd_val or (strict_squeeze and sq_i != squeezed):
+            raise ValueError(f"inconsistent nd across inputs: {nd_val} vs {nd_i}")
+        else:
+            squeezed = squeezed and sq_i
+    if nd_val is None:
+        raise ValueError("at least one source density array must be provided")
+    return nd_val, squeezed
+
+
 def _normalize_densities(
     dim: int, n_src: int, charges: Any | None, dipoles: Any | None, *,
     is_complex: bool,
@@ -230,62 +299,13 @@ def _normalize_densities(
     """Coerce ``charges`` and ``dipoles`` to ``(nd, N)`` and ``(nd, dim, N)``."""
     if charges is None and dipoles is None:
         raise ValueError("at least one of charges or dipoles must be provided")
-    dt = np.complex128 if is_complex else np.float64
-    q_arr: np.ndarray | None = None
-    d_arr: np.ndarray | None = None
-    squeezed, nd = True, 1
-
-    if charges is not None:
-        q_in = np.asarray(charges)
-        if not is_complex and np.iscomplexobj(q_in):
-            raise ValueError(
-                "complex charges are not supported for real kernels; "
-                "use real-valued charges or kernel='helmholtz'"
-            )
-        q_raw = np.asarray(q_in, dtype=dt)
-        if q_raw.ndim == 1 and q_raw.shape[0] == n_src:
-            q_arr = np.ascontiguousarray(q_raw[None, :], dtype=dt)
-        elif q_raw.ndim == 2 and q_raw.shape[1] == n_src:
-            q_arr, nd, squeezed = (
-                np.ascontiguousarray(q_raw, dtype=dt), int(q_raw.shape[0]), False
-            )
-        else:
-            raise ValueError(
-                f"charges shape {q_raw.shape} incompatible with n_src={n_src}"
-            )
-
-    if dipoles is not None:
-        d_in = np.asarray(dipoles)
-        if not is_complex and np.iscomplexobj(d_in):
-            raise ValueError(
-                "complex dipoles are not supported for real kernels; "
-                "use real-valued dipoles or kernel='helmholtz'"
-            )
-        d_raw = np.asarray(d_in, dtype=dt)
-        if d_raw.ndim == 2:
-            if d_raw.shape == (dim, n_src):
-                d_arr = np.ascontiguousarray(d_raw[None, :, :], dtype=dt)
-            elif d_raw.shape == (n_src, dim) and n_src != dim:
-                d_arr = np.ascontiguousarray(d_raw.T[None, :, :], dtype=dt)
-            else:
-                raise ValueError(
-                    f"2D dipoles must have shape ({dim}, {n_src}), got {d_raw.shape}"
-                )
-            if charges is not None and (nd != 1 or not squeezed):
-                raise ValueError(
-                    "dipoles density count (1) mismatches multi-density charges"
-                )
-        elif d_raw.ndim == 3 and d_raw.shape[1] == dim and d_raw.shape[2] == n_src:
-            d_arr = np.ascontiguousarray(d_raw, dtype=dt)
-            if charges is None:
-                nd, squeezed = int(d_raw.shape[0]), False
-            elif int(d_raw.shape[0]) != nd or squeezed:
-                raise ValueError(
-                    f"dipoles nd={d_raw.shape[0]} mismatches charges nd={nd}"
-                )
-        else:
-            raise ValueError(
-                f"dipoles shape {d_raw.shape} incompatible with ({dim}, {n_src})"
-            )
-
-    return q_arr, d_arr, nd, squeezed
+    q_e = _norm_scalar_field(
+        charges, n_src, is_complex=is_complex, name="charges",
+        reject_complex_for_real=True,
+    )
+    d_e = _norm_vec_field(
+        dipoles, dim, n_src, is_complex=is_complex, name="dipoles",
+        reject_complex_for_real=True,
+    )
+    nd, squeezed = _check_nd_consistency([q_e, d_e], strict_squeeze=True)
+    return q_e[0], d_e[0], nd, squeezed

@@ -9,30 +9,25 @@ from dataclasses import replace
 from typing import Any
 
 import numpy as np
-from numpy.polynomial.legendre import leggauss
 
-from volumential._runtime.host import single_thread_blas
+from volumential._runtime.host import host_threads, single_thread_blas
 from volumential._runtime.native_c_backend import SolverCalls
 from volumential.fmm import (
+    _fast_native_kernels as _fnk,
     list1_fold as _l1f,
     near_field_manager as _nfm,
     near_field_selection as _nfs,
 )
-from volumential.fmm.fast_native_fmm import _loopty_ops as _lops, _types as _ft
+from volumential.fmm.fast_native_fmm import _types as _ft
 from volumential.fmm.fast_native_fmm._host_hierarchy import _PureHostExpM2LHierarchy
 from volumential.fmm.list1_factored_table import FactoringMode, List1FactoredTable
 from volumential.fmm.list1_sog_table import List1SOGTable
+from volumential.fmm.taylor_m2l.operators._svd import _gl_volume_grid
 
 
 def clear_fast_native_volume_table_cache() -> None:
     """Clear the in-memory cache of near-field tables of uniform grids."""
     _nfm.clear_near_field_cache()
-
-
-def _mesh3d_cols(axis_1d: np.ndarray, dtype: Any) -> np.ndarray:
-    """Return lexicographic ``(M^3, 3)`` tensor-product coordinates."""
-    gx, gy, gz = np.meshgrid(axis_1d, axis_1d, axis_1d, indexing="ij")
-    return _ft._c(np.column_stack((gx.ravel(), gy.ravel(), gz.ravel())), dtype)
 
 
 def _resolve_uniform_near_field(
@@ -41,7 +36,6 @@ def _resolve_uniform_near_field(
     n_boxes: int, kernel: _ft.FastKernelKind, tol: float,
     max_memory_bytes: int | None,
 ) -> _nfs.NearFieldChoice:
-    """Combine ``near_field`` with legacy ``factoring_mode`` and ``list1_fold``."""
     requested = _nfs.validate_near_field(near_field)
     if factoring_mode not in (None, "pde_conforming", "exact_orbit"):
         raise ValueError(f"unsupported factoring_mode={factoring_mode!r}")
@@ -49,7 +43,7 @@ def _resolve_uniform_near_field(
     def choose(method: _nfs.NearFieldOption) -> _nfs.NearFieldChoice:
         return _nfs.select_near_field_method(
             kernel, quad_order=quad_order, tol=tol, density=density,
-            n_boxes=n_boxes, n_threads=_ft._openmp_threads(),
+            n_boxes=n_boxes, n_threads=host_threads(),
             max_memory_bytes=max_memory_bytes, solver="uniform", near_field=method,
         )
 
@@ -98,7 +92,6 @@ class FastNativeVolumeFMM:
     def __init__(
         self, config: _ft.FastNativeVolumeFMMConfig | None = None, **overrides: Any
     ) -> None:
-        """Initialize the 3D GL grid, the near-field table, and ExpM2L plans."""
         cfg = _ft._override_config(
             _ft.FastNativeVolumeFMMConfig() if config is None else config,
             **overrides,
@@ -114,7 +107,7 @@ class FastNativeVolumeFMM:
         eff_fold = _l1f.validate_list1_fold(cfg.list1_fold)
         eff_density = _nfs.validate_density_kind(cfg.density)
         knl, kap, _, _ = _ft._validate_kernel_args(cfg.kernel, cfg.kappa, "green")
-        self.near_field_choice: _nfs.NearFieldChoice = _resolve_uniform_near_field(
+        self.near_field_choice = _resolve_uniform_near_field(
             near_field=cfg.near_field, factoring_mode=cfg.factoring_mode,
             list1_fold=eff_fold, density=eff_density, quad_order=eff_q,
             n_boxes=8**eff_level, kernel=knl, tol=float(cfg.tol),
@@ -140,12 +133,12 @@ class FastNativeVolumeFMM:
         self.root_extent = b_dom - a_dom
         self.box_extent = self.root_extent / float(self.nb)
         self._box_vol, self._solver_calls = self.box_extent**3, SolverCalls()
-        xi_1d, w_1d = leggauss(eff_q)
-        w_u = 0.5 * w_1d
-        self._unit_pts = _mesh3d_cols(0.5 * xi_1d, np.float64)
-        self._unit_weights = _ft._c(np.einsum("i,j,k->ijk", w_u, w_u, w_u).ravel())
+        self._unit_pts, self._unit_weights = _gl_volume_grid(3, eff_q)
         self._box_weights = _ft._c(self._unit_weights * self._box_vol)
-        self._leaf_coords = _mesh3d_cols(np.arange(self.nb), np.int64)
+        nb = self.nb
+        self._leaf_coords = _ft._c(
+            np.mgrid[:nb, :nb, :nb].reshape(3, -1).T, np.int64
+        )
         self.near_field_manager = _nfm.NearFieldManager(
             eff_q, kernel="laplace" if knl == "laplace" else "yukawa", kappa=kap,
             box_extent=self.box_extent, tol=self.config.tol,
@@ -183,12 +176,11 @@ class FastNativeVolumeFMM:
             self._l2p_mat_t = _ft._c(r_mat.T, w_dt)
         else:
             self._hierarchy, self.order = None, 0
-            self._p2m_w_mat = self._l2p_mat_t = np.empty((0, 0), dtype=np.float64)
+            self._p2m_w_mat = self._l2p_mat_t = np.empty((0, 0), np.float64)
         self.setup_time_s: float = time.perf_counter() - t0
         self.last_timing: _ft.FastNativeVolumeFMMTiming | None = None
 
     def _pack_factored_list1(self, table: List1FactoredTable) -> None:
-        """Prepare the index tables and buffers of the unfolded C driver."""
         self._src_perm_i32 = tuple(_ft._ro(p) for p in table.src_perm_gather)
         self._src_refl_f64 = tuple(_ft._c(s) for s in table._src_refl_signs)
         self._tgt_refl_f64 = tuple(_ft._c(s) for s in table._tgt_refl_signs)
@@ -197,9 +189,15 @@ class FastNativeVolumeFMM:
         }
         self._oct_node_idx_i32 = _ft._ro(table._oct_node_idx)
         self._oct_par_signs_f64 = _ft._c(table._oct_par_signs)
-        nr, f64 = (0 if self.uses_folded_list1 else self.n_boxes), np.float64
-        self._l1_x_buf = np.empty((nr, table.n_src_active), dtype=f64)
-        self._l1_y_tmp = np.empty((nr, table.n_tgt_modes), dtype=f64)
+        n_out = (
+            table.n_tgt_modes if table.config.factoring_mode == "pde_conforming"
+            else self.n_q
+        )
+        self._id_perm_i32 = _ft._ro(np.arange(n_out, dtype=np.int32))
+        self._ones_f64 = _ft._ro(np.ones(n_out, np.float64), np.float64)
+        nr = 0 if self.uses_folded_list1 else self.n_boxes
+        self._l1_x_buf = np.empty((nr, table.n_src_active), np.float64)
+        self._l1_y_tmp = np.empty((nr, table.n_tgt_modes), np.float64)
 
     def near_field_report(self) -> _nfm.NearFieldReport:
         """Return the near-field method in use, why, its memory and build time."""
@@ -210,7 +208,7 @@ class FastNativeVolumeFMM:
         return self.near_field_manager.report(self.near_field_choice, work_arrays=(
             self._src_perm_i32, self._src_refl_f64, self._tgt_refl_f64,
             self._node_perm_i32, self._oct_node_idx_i32, self._oct_par_signs_f64,
-            self._l1_x_buf, self._l1_y_tmp,
+            self._id_perm_i32, self._ones_f64, self._l1_x_buf, self._l1_y_tmp,
         ))
 
     def grid_points(self) -> np.ndarray:
@@ -223,41 +221,40 @@ class FastNativeVolumeFMM:
 
     def flat_points_and_weights(self) -> tuple[np.ndarray, np.ndarray]:
         """Return flat ``(pts_3xN, weights_N)`` in ``(nb, nb, nb, q^3)`` order."""
-        return (_ft._c(self.grid_points().reshape(self.n_dof, 3).T),
-                _ft._c(np.tile(self._box_weights, self.n_boxes)))
+        return (
+            _ft._c(self.grid_points().reshape(self.n_dof, 3).T),
+            _ft._c(np.tile(self._box_weights, self.n_boxes)),
+        )
 
     def _apply_orbit_offsets(
         self, fl1: List1FactoredTable, src_act_2d: np.ndarray,
         target_2d: np.ndarray, *, pde_conforming: bool,
     ) -> None:
-        """Apply all 26 neighbor offsets via L3-resident Loopty gather/GEMM/add."""
         nb = self.nb
+        k_g = _fnk.native_c_fast_native_kernel("b3_gather", "<f8")
+        k_s = _fnk.native_c_fast_native_kernel("b3_scatter_add", "<f8")
         for oid, orb in enumerate(fl1.orbit_factors[:3]):
             for delta in fl1._offsets_by_orbit[oid]:
                 _, _, _, perm_idx, refl_mask = fl1._offset_meta[delta]
-                (tx0, tx1), (ty0, ty1), (tz0, tz1) = (
-                    (max(0, d), nb + min(0, d)) for d in delta
-                )
-                (sx0, sx1), (sy0, sy1), (sz0, sz1) = (
-                    (max(0, -d), nb + min(0, -d)) for d in delta
-                )
-                n_pairs = (sx1 - sx0) * (sy1 - sy0) * (sz1 - sz0)
+                t_rng = tuple((max(0, d), nb + min(0, d)) for d in delta)
+                s_rng = tuple((max(0, -d), nb + min(0, -d)) for d in delta)
+                n_pairs = math.prod(hi - lo for lo, hi in s_rng)
                 if n_pairs <= 0:
                     continue
                 x_view = self._l1_x_buf[:n_pairs]
-                _lops._run_b3_gather_loopty(
-                    nb, sx0, sx1, sy0, sy1, sz0, sz1, src_act_2d,
-                    self._src_perm_i32[perm_idx],
-                    self._src_refl_f64[refl_mask] if refl_mask else None, x_view,
+                s_ids = _fnk.slice_box_ids_3d(nb, *(v for p in s_rng for v in p))
+                k_g(
+                    src_act=src_act_2d, perm_gather=self._src_perm_i32[perm_idx],
+                    refl_signs=self._src_refl_f64[refl_mask], x_buf=x_view,
+                    box_ids=s_ids,
                 )
                 y_out = _ft._c(orb.apply(x_view))
-                col_perm: np.ndarray | None = None
-                col_signs: np.ndarray | None = None
+                col_perm, col_signs = self._id_perm_i32, self._ones_f64
                 blocks = fl1._a_perm_blocks[perm_idx] if pde_conforming else None
                 if not pde_conforming:
                     col_perm = self._node_perm_i32[delta]
                 elif blocks is None:
-                    col_signs = self._tgt_refl_f64[refl_mask] if refl_mask else None
+                    col_signs = self._tgt_refl_f64[refl_mask]
                 else:
                     if refl_mask:
                         y_out *= self._tgt_refl_f64[refl_mask][None, :]
@@ -265,13 +262,13 @@ class FastNativeVolumeFMM:
                     for rows_out, cols_in, blk_t in blocks:
                         y_perm[:, rows_out] = y_out[:, cols_in] @ blk_t
                     y_out = y_perm
-                _lops._run_b3_scatter_add_loopty(
-                    nb, tx0, tx1, ty0, ty1, tz0, tz1,
-                    y_out, col_perm, col_signs, target_2d,
+                t_ids = _fnk.slice_box_ids_3d(nb, *(v for p in t_rng for v in p))
+                k_s(
+                    y_buf=y_out, col_perm=col_perm, col_signs=col_signs,
+                    u_grid=target_2d, box_ids=t_ids,
                 )
 
     def _apply_factored_list1_c(self, f_grid: np.ndarray) -> np.ndarray:
-        """Apply ``self.list1_table`` with L3-resident C99/OpenMP + BLAS DGEMM."""
         fl1 = self.list1_table
         assert fl1 is not None
         nb, n_b, n_q = self.nb, self.n_boxes, self.n_q
@@ -292,12 +289,11 @@ class FastNativeVolumeFMM:
                 self._apply_orbit_offsets(fl1, src_2d, u_flat, pde_conforming=True)
             from volumential.fmm._list1_factored_kernels import loopty_matmul
 
-            n_oct, c_flat = int(fl1._u_oct_by_par[0].shape[0]), (
-                cheb_raw.reshape(n_b, n_q)
-            )
-            oct_all = np.zeros((8, n_b, n_oct), dtype=np.float64)
+            n_oct = int(fl1._u_oct_by_par[0].shape[0])
+            c_flat = cheb_raw.reshape(n_b, n_q)
+            oct_all = np.zeros((8, n_b, n_oct), np.float64)
             s_oct = fl1._s_raw_oct_by_par
-            s_tmp = np.empty((n_b, n_oct), dtype=np.float64) if s_oct else None
+            s_tmp = np.empty((n_b, n_oct), np.float64) if s_oct else None
             for p in range(8):
                 if (cp := fl1._tgt_par_indices[p]).size:
                     loopty_matmul(
@@ -308,9 +304,10 @@ class FastNativeVolumeFMM:
                 ).size:
                     loopty_matmul(c_flat[:, cc], s_oct[p].T, out=s_tmp)
                     oct_all[p] += s_tmp
-            out = np.empty((n_b, n_q), dtype=np.float64)
-            _lops._run_octant_decode_loopty(
-                oct_all, self._oct_node_idx_i32, self._oct_par_signs_f64, out
+            out = np.empty((n_b, n_q), np.float64)
+            _fnk.native_c_fast_native_kernel("octant_decode", "<f8")(
+                oct_all=oct_all, oct_node_idx=self._oct_node_idx_i32,
+                oct_par_signs=self._oct_par_signs_f64, out=out,
             )
             return out.reshape(nb, nb, nb, n_q)
         if u_fold is not None:
@@ -363,7 +360,7 @@ class FastNativeVolumeFMM:
                 f_boxes = f_4d.reshape(self.n_boxes, self.n_q)
                 f_max, f_scale = _ft._scale_for_work_dtype(f_boxes, w_dt, "f_grid")
                 if f_max == 0.0:
-                    u_far = np.zeros(grid_shape, dtype=np.float64)
+                    u_far = np.zeros(grid_shape, np.float64)
                 else:
                     f_src = f_boxes / f_scale if f_scale != 1.0 else f_boxes
                     f_w = (
@@ -395,16 +392,14 @@ class FastNativeVolumeFMM:
             parts = [u for u in (u_near, u_far) if u is not None]
             u_out = (
                 parts[0] + parts[1] if len(parts) == 2
-                else (parts[0] if parts else np.zeros(grid_shape, dtype=np.float64))
+                else (parts[0] if parts else np.zeros(grid_shape, np.float64))
             )
-            self.last_timing = _ft.FastNativeVolumeFMMTiming(
-                setup_s=self.setup_time_s, near_field_s=t_near,
-                far_field_s=t_p2m + t_m2m + t_m2l + t_l2l + t_l2p,
-                p2m_s=t_p2m, m2m_s=t_m2m, m2l_s=t_m2l, l2l_s=t_l2l, l2p_s=t_l2p,
+            _ft._record_timing(
+                self, _ft.FastNativeVolumeFMMTiming, timing_data,
+                setup_s=self.setup_time_s, t_near=t_near, t_p2m=t_p2m,
+                t_m2m=t_m2m, t_m2l=t_m2l, t_l2l=t_l2l, t_l2p=t_l2p,
                 total_s=time.perf_counter() - t_total0,
             )
-            if timing_data is not None:
-                timing_data.update(self.last_timing.to_dict())
             return self._solver_calls.release(u_out).reshape(orig_shape)
 
 

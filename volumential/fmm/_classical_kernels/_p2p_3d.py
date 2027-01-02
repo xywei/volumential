@@ -11,10 +11,13 @@ from loopty.math import cos, exp, sin, sqrt, where
 
 from volumential.fmm._classical_kernels import _dims as _d
 from volumential.fmm._classical_kernels._p2p_2d import (
+    _HESS3,
     _alloc_1d,
     _cm,
     _cm_let,
+    _emit_scalar_real_accum,
     _emit_src_iter,
+    _run_stokes_tile,
     _src_at,
     _store_scaled,
     _zero_acc,
@@ -22,7 +25,6 @@ from volumential.fmm._classical_kernels._p2p_2d import (
 
 
 _W, _T = _d._W, _d._T_cl
-_HESS3 = ((4, 0, 0), (5, 0, 1), (6, 0, 2), (7, 1, 1), (8, 1, 2), (9, 2, 2))
 
 
 def _emit_3d_helm_radial(
@@ -49,12 +51,10 @@ def _emit_3d_helm_radial(
         em = scale if is_real_k else let(scale * exp(-wr))
         ezr, ezi = let(em * cos(kr * rv)), let(em * sin(kr * rv))
         a0r_b[lane], a0i_b[lane] = ezr * ir, ezi * ir
-        p1r, p1i = let(1.0 + wr), wi
-        r1, i1 = _cm(p1r, p1i, ezr, ezi)
+        r1, i1 = _cm(let(1.0 + wr), wi, ezr, ezi)
         a1r_b[lane], a1i_b[lane] = -r1 * ir3, -i1 * ir3
         w2r, w2i = _cm_let(wr, wi, wr, wi)
-        p2r, p2i = let(3.0 + 3.0 * wr + w2r), let(3.0 * wi + w2i)
-        r2c, i2c = _cm(p2r, p2i, ezr, ezi)
+        r2c, i2c = _cm(let(3.0 + 3.0 * wr + w2r), let(3.0 * wi + w2i), ezr, ezi)
         a2r_b[lane], a2i_b[lane] = r2c * ir5, i2c * ir5
     return (
         dxv, dyv, dzv, a0r_b[lane], a0i_b[lane], a1r_b[lane], a1i_b[lane],
@@ -89,26 +89,11 @@ def _emit_3d_real_pair(
             -(15.0 + 15.0 * kr + 6.0 * kr * kr + kr * kr * kr)
             * em * ir2 * ir2 * ir2
         )
-    a0, a1, a2, a3 = a0_b[lane], a1_b[lane], a2_b[lane], a3_b[lane]
-    al = let(px * dxv + py * dyv + pz * dzv) if has_dip else 0.0
-    acc[0, lane] += (qj * a0 if has_chg else 0.0) - (a1 * al if has_dip else 0.0)
-    dv_l, pv_l = (dxv, dyv, dzv), (px, py, pz)
-    if pg >= 2:
-        a2al = let(a2 * al) if has_dip else 0.0
-        for idx, (dv, pv) in enumerate(zip(dv_l, pv_l, strict=True), 1):
-            acc[idx, lane] += (qj * a1 * dv if has_chg else 0.0) - (
-                a1 * pv + a2al * dv if has_dip else 0.0
-            )
-    if pg == 3:
-        qa2 = let(qj * a2) if has_chg else 0.0
-        a3al = let(a3 * al) if has_dip else 0.0
-        for idx, a, b in _HESS3:
-            da, db, pa, pb = dv_l[a], dv_l[b], pv_l[a], pv_l[b]
-            ct = (qj * a1 + qa2 * da * db) if a == b else (qa2 * da * db)
-            dc = (al + 2.0 * pa * da) if a == b else (pa * db + pb * da)
-            acc[idx, lane] += (ct if has_chg else 0.0) - (
-                a2 * dc + a3al * da * db if has_dip else 0.0
-            )
+    _emit_scalar_real_accum(
+        (dxv, dyv, dzv), qj, (px, py, pz),
+        a0_b[lane], a1_b[lane], a2_b[lane], a3_b[lane],
+        acc, lane, has_chg=has_chg, has_dip=has_dip, pg=pg,
+    )
 
 
 def _emit_3d_helm_pair(
@@ -156,17 +141,13 @@ def _emit_3d_helm_pair(
         for idx, a, b in _HESS3:
             da, db = dv_l[a], dv_l[b]
             tr = (
-                let(
-                    alr + 2.0 * pr_l[a] * da
-                    if a == b else pr_l[a] * db + pr_l[b] * da
-                )
+                let(alr + 2.0 * pr_l[a] * da if a == b
+                    else pr_l[a] * db + pr_l[b] * da)
                 if has_dip else 0.0
             )
             ti = (
-                let(
-                    ali + 2.0 * pi_l[a] * da
-                    if a == b else pi_l[a] * db + pi_l[b] * da
-                )
+                let(ali + 2.0 * pi_l[a] * da if a == b
+                    else pi_l[a] * db + pi_l[b] * da)
                 if has_dip else 0.0
             )
             cr = (qa1r + qa2r * da * db) if a == b else (qa2r * da * db)
@@ -178,62 +159,6 @@ def _emit_3d_helm_pair(
             ai[idx, lane] += (ci if has_chg else 0.0) - (
                 d2i + a3ai * da * db if has_dip else 0.0
             )
-
-
-def _emit_stokes3d_pair(
-    rx: Any, ry: Any, rz: Any, fs: list[Any], ss: list[Any], mdn: Any,
-    c_f: Any, c_fp: Any, c_s: Any, c_sp: Any, bufs: tuple[Any, ...],
-    acc: Any, lane: Any, *, has_f: bool, has_s: bool, pg: int, want_p: bool,
-) -> None:
-    """Accumulate one 3D Stokeslet + Stresslet pair."""
-    rx_b, ry_b, rz_b, ir_b, ir3_b, ir5_b, ir7_b = bufs
-    rx_b[lane], ry_b[lane], rz_b[lane] = rx, ry, rz
-    rxv, ryv, rzv = rx_b[lane], ry_b[lane], rz_b[lane]
-    r2 = let(rxv * rxv + ryv * ryv + rzv * rzv)
-    ir_b[lane] = where(r2 > 0.0, 1.0, 0.0) / sqrt(where(r2 > 0.0, r2, 1.0))
-    ir = ir_b[lane]
-    ir2 = let(ir * ir)
-    ir3_b[lane] = ir2 * ir
-    ir5_b[lane] = ir3_b[lane] * ir2
-    ir7_b[lane] = ir5_b[lane] * ir2
-    ir3, ir5, ir7 = ir3_b[lane], ir5_b[lane], ir7_b[lane]
-    fxj, fyj, fzj = fs
-    mxj, myj, mzj, nxj, nyj, nzj = ss
-    rd = let(rxv * fxj + ryv * fyj + rzv * fzj) if has_f else 0.0
-    rd3 = let(rd * ir3) if has_f else 0.0
-    rm = let(rxv * mxj + ryv * myj + rzv * mzj) if has_s else 0.0
-    rn = let(rxv * nxj + ryv * nyj + rzv * nzj) if has_s else 0.0
-    ab = let(rm * rn) if has_s else 0.0
-    ab5 = let(ab * ir5) if has_s else 0.0
-    rv_l = (rxv, ryv, rzv)
-    for a in range(3):
-        acc[a, lane] += (
-            c_f * (fs[a] * ir + rd3 * rv_l[a]) if has_f else 0.0
-        ) + (c_s * ab5 * rv_l[a] if has_s else 0.0)
-    if want_p:
-        sp = c_sp * (-mdn * ir3 + 3.0 * ab5) if has_s else 0.0
-        acc[3, lane] += (c_fp * rd3 if has_f else 0.0) + sp
-    if pg == 2:
-        t5 = let(-3.0 * rd * ir5) if has_f else 0.0
-        w_l = (
-            tuple(let(ss[a] * rn + ss[3 + a] * rm) for a in range(3))
-            if has_s else (0.0, 0.0, 0.0)
-        )
-        t7 = let(-5.0 * ab * ir7) if has_s else 0.0
-        for a in range(3):
-            for b in range(3):
-                ra, rb = rv_l[a], rv_l[b]
-                ft = (
-                    (rd3 + t5 * ra * ra)
-                    if a == b else ((-fs[b] * ra + fs[a] * rb) * ir3 + t5 * ra * rb)
-                )
-                st = (
-                    ((w_l[a] * ra + ab) * ir5 + t7 * ra * ra)
-                    if a == b else (w_l[a] * rb * ir5 + t7 * ra * rb)
-                )
-                acc[4 + 3 * a + b, lane] += (c_f * ft if has_f else 0.0) + (
-                    c_s * st if has_s else 0.0
-                )
 
 
 def _emit_maxwell3d_pair(
@@ -250,11 +175,13 @@ def _emit_maxwell3d_pair(
     jr_l, ji_l = [vs[c][0] for c in range(3)], [vs[c][1] for c in range(3)]
     mr_l, mi_l = [vs[c][0] for c in range(3, 6)], [vs[c][1] for c in range(3, 6)]
     qer, qei = vs[6]
+
     def _cross(v: list[Any]) -> tuple[Any, Any, Any]:
         return (
             let(ryv * v[2] - rzv * v[1]), let(rzv * v[0] - rxv * v[2]),
             let(rxv * v[1] - ryv * v[0]),
         )
+
     jcr, jci, mcr, mci = _cross(jr_l), _cross(ji_l), _cross(mr_l), _cross(mi_l)
     fer, fei = _cm_let(a1r, a1i, qer, qei)
     rv_l = (rxv, ryv, rzv)
@@ -300,6 +227,7 @@ def _run_3d_real_tile(
     for d in src_den.dom:
         acc, bufs = scratch((Fin[10], Fin[_W]), dtype=_T), _alloc_1d(9)
         _zero_acc(acc, 10)
+
         def _step(
             tb: Any, j: Any, d_i: Any = d, ac: Any = acc, bf: Any = bufs
         ) -> None:
@@ -318,6 +246,7 @@ def _run_3d_real_tile(
                     qj, dp[0], dp[1], dp[2], kappa, bf, ac, i,
                     is_yukawa=is_yukawa, has_chg=has_chg, has_dip=has_dip, pg=pg,
                 )
+
         _emit_src_iter(nbr_tile, ta, sx, _step)
         _store_scaled(acc, out, d, ta, 10, scale)
 
@@ -334,6 +263,7 @@ def _run_3d_helm_tile(
         bufs = _alloc_1d(11)
         _zero_acc(ar, 10)
         _zero_acc(ai, 10)
+
         def _step(
             tb: Any, j: Any, d_i: Any = d,
             ar_i: Any = ar, ai_i: Any = ai, bf: Any = bufs,
@@ -355,47 +285,10 @@ def _run_3d_helm_tile(
                     qs, kr, ki, bf, ar_i, ai_i, i,
                     has_chg=has_chg, has_dip=has_dip, pg=pg, is_real_k=is_real_k,
                 )
+
         _emit_src_iter(nbr_tile, ta, sx, _step)
         _store_scaled(ar, out_r, d, ta, 10, scale)
         _store_scaled(ai, out_i, d, ta, 10, scale)
-
-
-def _run_stokes3d_tile(
-    ta: Any, tx: Any, ty: Any, tz: Any, sx: Any, sy: Any, sz: Any, src_den: Any,
-    nbr_tile: Any, c_f: Any, c_fp: Any, c_s: Any, c_sp: Any, out: Any,
-    *, has_f: bool, has_s: bool, pg: int, want_p: bool,
-) -> None:
-    """Shared tile body for 3D Stokes direct and List-1 P2P."""
-    for d in src_den.dom:
-        acc, bufs = scratch((Fin[13], Fin[_W]), dtype=_T), _alloc_1d(7)
-        _zero_acc(acc, 13)
-        def _step(
-            tb: Any, j: Any, d_i: Any = d, ac: Any = acc, bf: Any = bufs
-        ) -> None:
-            xj, yj, zj = (
-                let(_src_at(sx, tb, j)), let(_src_at(sy, tb, j)),
-                let(_src_at(sz, tb, j)),
-            )
-            fs = [
-                let(_src_at(src_den, tb, j, d_i, c)) if has_f else 0.0
-                for c in range(3)
-            ]
-            ss = [
-                let(_src_at(src_den, tb, j, d_i, c)) if has_s else 0.0
-                for c in range(3, 9)
-            ]
-            mdn = (
-                let(ss[0] * ss[3] + ss[1] * ss[4] + ss[2] * ss[5])
-                if has_s else 0.0
-            )
-            for i in Fin.loop(_W):
-                _emit_stokes3d_pair(
-                    let(tx[ta, i] - xj), let(ty[ta, i] - yj), let(tz[ta, i] - zj),
-                    fs, ss, mdn, c_f, c_fp, c_s, c_sp, bf, ac, i,
-                    has_f=has_f, has_s=has_s, pg=pg, want_p=want_p,
-                )
-        _emit_src_iter(nbr_tile, ta, sx, _step)
-        _store_scaled(acc, out, d, ta, 13)
 
 
 def _run_maxwell3d_tile(
@@ -410,6 +303,7 @@ def _run_maxwell3d_tile(
         bufs = _alloc_1d(11)
         _zero_acc(ar, 7)
         _zero_acc(ai, 7)
+
         def _step(
             tb: Any, j: Any, d_i: Any = d,
             ar_i: Any = ar, ai_i: Any = ai, bf: Any = bufs,
@@ -434,6 +328,7 @@ def _run_maxwell3d_tile(
                     ar_i, ai_i, i,
                     mode=mode, is_static=is_static, is_real_k=is_real_k,
                 )
+
         _emit_src_iter(nbr_tile, ta, sx, _step)
         _store_scaled(ar, out_r, d, ta, 7)
         _store_scaled(ai, out_i, d, ta, 7)
@@ -514,9 +409,10 @@ def direct_stokes3d_kernel(
 ):
     """SIMD-tiled 3D Stokes direct P2P with packed ``(f, m, n)`` densities."""
     for ta in tx.dom:
-        _run_stokes3d_tile(
-            ta, tx, ty, tz, sx, sy, sz, src_den, None, c_f, c_fp, c_s, c_sp, out,
-            has_f=bool(has_f), has_s=bool(has_s), pg=int(pg), want_p=bool(want_p),
+        _run_stokes_tile(
+            ta, (tx, ty, tz), (sx, sy, sz), src_den, None, c_f, c_fp, c_s, c_sp,
+            out, dim=3, has_f=bool(has_f), has_s=bool(has_s), pg=int(pg),
+            want_p=bool(want_p),
         )
 
 
@@ -530,9 +426,10 @@ def list1_p2p_stokes3d_kernel(
 ):
     """Ragged SIMD-tiled List-1 P2P for 3D Stokes (Stokeslet + Stresslet)."""
     for ta in nbr_tile.dom:
-        _run_stokes3d_tile(
-            ta, tx, ty, tz, sx, sy, sz, src_den, nbr_tile, c_f, c_fp, c_s, c_sp, out,
-            has_f=bool(has_f), has_s=bool(has_s), pg=int(pg), want_p=bool(want_p),
+        _run_stokes_tile(
+            ta, (tx, ty, tz), (sx, sy, sz), src_den, nbr_tile, c_f, c_fp, c_s, c_sp,
+            out, dim=3, has_f=bool(has_f), has_s=bool(has_s), pg=int(pg),
+            want_p=bool(want_p),
         )
 
 
