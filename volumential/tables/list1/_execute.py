@@ -910,47 +910,20 @@ def _check_plain_list1_fold_supported(
 ) -> Any:
     """Validate explicit ``list1_fold=True`` preconditions; return fold builder."""
     orbit_data = d["orbit_data"]
-    if d["list1_backend"] != "auto":
-        raise _fold_unsupported(
-            "list1_fold=True requires list1_backend='auto', "
-            f"got {d['list1_backend']!r}"
-        )
-    if d["list1_transform"] != "auto":
-        raise _fold_unsupported(
-            "list1_fold=True requires list1_transform='auto', "
-            f"got {d['list1_transform']!r}"
-        )
-    if not is_host_cpu:
-        raise _fold_unsupported(
-            "list1_fold=True is not supported on GPU queues for plain tables"
-        )
-    if int(orbit_data.dim) != 3:
-        raise _fold_unsupported(
-            "list1_fold=True requires dim=3 for plain tables, "
-            f"got dim={int(orbit_data.dim)}"
-        )
-    if d["has_log_disp"]:
-        raise _fold_unsupported(
-            "list1_fold=True does not support logarithmic displacement terms"
-        )
-    if int(wrangler.potential_kind) != 1:
-        raise _fold_unsupported(
-            "list1_fold=True requires potential_kind=1, "
-            f"got {int(wrangler.potential_kind)}"
-        )
-    if not native_c_available():
-        raise _fold_unsupported(
-            "list1_fold=True needs a working C99 compiler"
-        )
-    if np.any(orbit_data.case_sign != 1):
-        raise _fold_unsupported(
-            "list1_fold=True does not support derivative or sign-changing tables"
-        )
     fold_builder = getattr(wrangler, "_build_graded_dense_fold", None)
-    if fold_builder is None:
-        raise _fold_unsupported(
-            "list1_fold=True is not supported by this wrangler"
-        )
+    for bad, msg in (
+        (d["list1_backend"] != "auto", f"list1_fold=True requires list1_backend='auto', got {d['list1_backend']!r}"),
+        (d["list1_transform"] != "auto", f"list1_fold=True requires list1_transform='auto', got {d['list1_transform']!r}"),
+        (not is_host_cpu, "list1_fold=True is not supported on GPU queues for plain tables"),
+        (int(orbit_data.dim) != 3, f"list1_fold=True requires dim=3 for plain tables, got dim={int(orbit_data.dim)}"),
+        (d["has_log_disp"], "list1_fold=True does not support logarithmic displacement terms"),
+        (int(wrangler.potential_kind) != 1, f"list1_fold=True requires potential_kind=1, got {int(wrangler.potential_kind)}"),
+        (not native_c_available(), "list1_fold=True needs a working C99 compiler"),
+        (bool(np.any(orbit_data.case_sign != 1)), "list1_fold=True does not support derivative or sign-changing tables"),
+        (fold_builder is None, "list1_fold=True is not supported by this wrangler"),
+    ):
+        if bad:
+            raise _fold_unsupported(msg)
     return fold_builder
 
 

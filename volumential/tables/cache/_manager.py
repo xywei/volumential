@@ -325,6 +325,7 @@ class NearFieldInteractionTableManager(
                 raise ValueError("cached case_indices shape mismatch")
             extra = {**self.table_extra_kwargs, "progress_bar": False}
             extra.pop("precomputed_q_points", None)
+            extra.pop("window_theta", None)
             tbl = self._make_table(
                 req, bundle, dt, precomputed_q_points=pl["q_points"],
                 _precomputed_gallery=(
@@ -636,12 +637,16 @@ class NearFieldInteractionTableManager(
                 tbl, prov = build_windowed_table(
                     os.path.join(scratch, "channels") if in_mem else self.filename,
                     win.table, req.q_order, kernel=win.kernel,
+                    window_theta=win.window_theta,
                     force_channel_recompute=force_recompute, **sopts,
                 )
             return self._finalize_auto_table(
                 req, tbl, self._resolve_table_dtype(opts), "windowed", prov, t0,
                 kopts=opts, base_dt=tbl.dtype,
-                reg_kw={k: v for k, v in opts.items() if k != "dtype"},
+                reg_kw={
+                    k: v for k, v in opts.items()
+                    if k not in ("dtype", "window_theta")
+                },
             )
 
         if self._should_use_identity_builder(req, builder, kwargs):
@@ -658,7 +663,8 @@ class NearFieldInteractionTableManager(
 
         bundle = self._resolve_kernel_bundle(req, kwargs, True)
         init_kw, build_kw = dict(self.table_extra_kwargs), dict(kwargs)
-        for drop in ("dtype", "identity_config"):
+        init_kw.pop("window_theta", None)
+        for drop in ("dtype", "identity_config", "window_theta"):
             build_kw.pop(drop, None)
         if (sym := build_kw.pop("symmetry_source_direction", None)) is not None:
             init_kw["symmetry_source_direction"] = sym

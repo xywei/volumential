@@ -108,6 +108,7 @@ class _TableCacheRoutingMixin:
         ckw, kextra = dict(kwargs), _kextra_mapping(kwargs)
         ckw.pop("dtype", None)
         ckw.pop("kernel_extra_kwargs", None)
+        ckw.pop("window_theta", None)
         for k, v in (kextra or {}).items():
             ckw[f"kernel_arg:{k}"] = v
         if (sym := _pl._normalize_symmetry_source_direction(
@@ -479,7 +480,8 @@ class _TableCacheRoutingMixin:
         )
         vals = [] if name is None else [s[name] for s in (gargs, given) if name in s]
         if (
-            set(given) - {"dtype", "sumpy_knl", "kernel_extra_kwargs", name}
+            set(given)
+            - {"dtype", "sumpy_knl", "kernel_extra_kwargs", "window_theta", name}
             or set(gargs) - {name}
             or len({wrke.scalar_kernel_parameter(v) for v in vals}) > 1
             or not self._has_only_benign_table_options()
@@ -496,14 +498,25 @@ class _TableCacheRoutingMixin:
             )
         ):
             return None, None
+        w_th = (
+            given["window_theta"]
+            if "window_theta" in given
+            else self.table_extra_kwargs.get("window_theta")
+        )
+        if w_th is None:
+            w_th = wrke.AUTOMATIC_WINDOW_THETA
         ext = self._source_box_extent_for_level(req.source_box_level)
-        if (rsn := tbl.limit_exceeded(req.q_order, ext)) is not None:
+        rsn = tbl.limit_exceeded(req.q_order, ext, window_theta=w_th)
+        if rsn is not None:
             return None, rsn
+        eff_w = wrke.resolve_window_theta(abs(tbl.parameter) * ext, w_th)
         kopt = tbl.kernel if kwargs.get("sumpy_knl") is None else knl
         opts: dict[str, Any] = {"dtype": kwargs.get("dtype"), "sumpy_knl": kopt}
         if name is not None:
             opts["kernel_extra_kwargs"] = {name: tbl.parameter}
-        return _t._WindowedRequest(tbl, kopt, opts), None
+        if eff_w != wrke.AUTOMATIC_WINDOW_THETA or "window_theta" in given:
+            opts["window_theta"] = eff_w
+        return _t._WindowedRequest(tbl, kopt, opts, window_theta=eff_w), None
 
     @staticmethod
     def _recorded_kernel_parameter(lkw, name):
@@ -607,7 +620,8 @@ class _TableCacheRoutingMixin:
         ):
             warnings.warn(
                 f"building {_pl._describe_slot(req)} by Duffy quadrature, not from "
-                f"windowed channels: {wrsn}. Pass builder='duffy' to silence.",
+                f"windowed channels: {wrsn}. Pass builder='duffy' to silence or "
+                "window_theta='auto' for matched high-theta windows.",
                 RuntimeWarning, stacklevel=3,
             )
 
@@ -631,6 +645,7 @@ class _TableCacheRoutingMixin:
 
             opts = (
                 "sumpy_knl", "kernel_extra_kwargs", "symmetry_source_direction",
+                "window_theta",
                 *recipe_argument_names(kwargs.get("sumpy_knl")),
                 kernel_parameter_name(self._windowed_kernel(req, kwargs)),
             )
