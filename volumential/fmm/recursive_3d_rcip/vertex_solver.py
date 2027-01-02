@@ -13,6 +13,7 @@ from scipy.linalg import lu_solve
 from scipy.sparse.linalg import LinearOperator
 
 from . import (
+    _precond as _pc,
     _vertex_compress as _vc,
     _vertex_polyhedra as _vp,
     _vertex_quad as _vq,
@@ -158,6 +159,7 @@ def _assemble_outer_k_circ(
         bhi.append(hi)
         diam.append(max(float(np.linalg.norm(hi - lo)), 1e-12))
     apts, ntq, kc = np.vstack(cpts), len(qpl), np.zeros((cur, cur), dtype=dtype)
+    row_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
     for cj, (cls, oqs) in enumerate(
         zip(domain.clusters, outer_quads_per_cluster, strict=True),
     ):
@@ -166,18 +168,25 @@ def _assemble_outer_k_circ(
             fs, ncol = _vt._resolve_face(cls, fref), _vq._quad_n_dof(qos)
             csl = slice(cc, cc + ncol)
             cc += ncol
-            act = [
-                qi for qi in range(ntq)
-                if qcid[qi] != cj and not (
-                    fs.plane_id >= 0 and qpl[qi] == fs.plane_id
-                )
-            ]
-            if act:
-                ir = np.concatenate(
-                    [np.arange(qoff[qi], qoff[qi] + qsz[qi]) for qi in act],
-                )
+            rkey = (cj, fs.plane_id)
+            if rkey not in row_cache:
+                act = [
+                    qi for qi in range(ntq)
+                    if qcid[qi] != cj and not (
+                        fs.plane_id >= 0 and qpl[qi] == fs.plane_id
+                    )
+                ]
+                if act:
+                    ir_c = np.concatenate(
+                        [np.arange(qoff[qi], qoff[qi] + qsz[qi]) for qi in act],
+                    )
+                    row_cache[rkey] = (ir_c, apts[ir_c])
+                else:
+                    row_cache[rkey] = (np.empty(0, dtype=np.intp), np.empty((0, 3)))
+            ir, pts_ir = row_cache[rkey]
+            if len(ir) > 0:
                 kc[ir, csl] = -2.0 * _vq._eval_face_quad_block(
-                    apts[ir], fs, ua, ub, va, vb, qos, pde, param,
+                    pts_ir, fs, ua, ub, va, vb, qos, pde, param,
                     same_quad=False, hardened=hardened, high_accuracy_close=False,
                 )
     return offs, apts, kc, blo, bhi, diam
@@ -391,7 +400,7 @@ def solve_3d_vertex_recursive_rcip(
     l_rhs_exact: int = 4, basis: str = "dyadic_rcip",
     power_band: tuple[float, float] = (0.25, 25.0), power_tol: float = 1e-6,
     power_outer_shells: int = 2, hardened: bool = False,
-    config: _vd.VertexConfig | None = None,
+    config: _vd.VertexConfig | None = None, matrix_free: bool = False,
 ) -> _vd.RecursiveRCIP3DVertexResult:
     """Solve a 3D vertex/edge Dirichlet BIE via level-by-level recursive RCIP."""
     if config is not None:
@@ -415,9 +424,17 @@ def solve_3d_vertex_recursive_rcip(
         ),
     )
     loc_t = time.perf_counter() - t0
-    offs, apts, kc, _, _, _ = _assemble_outer_k_circ(
-        domain, [c.outer_quads for c in comps], pde, param, dt, hardened=hardened,
-    )
+    if matrix_free:
+        kc_op, apts, offs_t = _pc._build_vertex_k_off_operator(
+            domain, [c.outer_quads for c in comps], pde, param, dt,
+            hardened=hardened,
+        )
+        offs, kc = list(offs_t), kc_op
+    else:
+        offs, apts, kc, _, _, _ = _assemble_outer_k_circ(
+            domain, [c.outer_quads for c in comps], pde, param, dt,
+            hardened=hardened,
+        )
     no = len(apts)
     nc = sum(cp.p_coarse**2 for cp in domain.coarse_patches)
     nf = sum(c.n_fine_cluster for c in comps)

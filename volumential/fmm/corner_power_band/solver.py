@@ -7,8 +7,15 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+from scipy.linalg import lu_factor, lu_solve
 
-from . import basis as _bs, eval as _ev, geometry as _g, operator as _op
+from . import (
+    _precond as _pc,
+    basis as _bs,
+    eval as _ev,
+    geometry as _g,
+    operator as _op,
+)
 
 
 def _solve_gmres_or_lu(matvec, build_dense, rhs, gmres_tol):
@@ -123,7 +130,8 @@ def solve_polygon_laplace_power_band(
     boundary_data: Callable[[_g.BoundaryPoints2D], np.ndarray], *,
     options: _op.CornerOptions | None = None, panels_per_shortest_side: int = 4,
     use_compressed_coarse: bool = False, gmres_tol: float = 1e-15,
-    deep_rcip_levels: int = 45,
+    deep_rcip_levels: int = 45, precondition: bool = False,
+    matrix_free: bool = False,
 ) -> tuple[_ev.CornerBVPSolution, dict[str, Any]]:
     """Solve an interior 2D Laplace/Yukawa/Helmholtz BVP via power-band RCIP."""
     opts = _op.CornerOptions() if options is None else options
@@ -139,7 +147,10 @@ def solve_polygon_laplace_power_band(
         and not use_compressed_coarse
     ):
         return _solve_direct_power_band(
-            domain, boundary_data, opts, cp, star_s, hc, cr, gmres_tol=gmres_tol,
+            domain, boundary_data, opts, cp, star_s, hc, cr,
+            gmres_tol=gmres_tol, precondition=precondition,
+            matrix_free=matrix_free,
+            panels_per_shortest_side=panels_per_shortest_side,
         )
     if opts.basis not in ("power_band", "dyadic_rcip"):
         raise ValueError(
@@ -234,10 +245,49 @@ def solve_polygon_laplace_power_band(
 
 def _solve_direct_power_band(
     dom, bdata, opts, c_panels, star_s, hc, cr, *, gmres_tol=1e-15,
+    precondition: bool = False, matrix_free: bool = False,
+    panels_per_shortest_side: int = 4,
 ):
     del hc
     kind, (pn, pv) = opts.kind.lower(), _g._validate_pde(opts.pde, opts.param)
     dt, nc = _g._pde_dtype(pn), opts.n_coarse
+    if matrix_free:
+        linop, precond, meta = _pc.build_corner_bie_linear_operator(
+            dom, options=opts,
+            panels_per_shortest_side=panels_per_shortest_side,
+            right_preconditioned=precondition,
+        )
+        pb, bpts, slb, slm = meta["pb"], meta["bpts"], meta["slb"], meta["slm"]
+        mp, xm, sw, scx = meta["mp"], meta["xm"], meta["sw"], meta["scx"]
+        nbr, npb, ntot = len(bpts), pb.num_nodes, meta["n_total"]
+        sgn = -1.0 if kind == "dirichlet" else 1.0
+        rhs = np.zeros(ntot, dt)
+        if xm is not None:
+            rhs[slm] = 2.0 * sgn * np.asarray(bdata(xm), dt) * sw
+        for i in range(nbr):
+            rhs[slb[i]] = 2.0 * sgn * np.asarray(bdata(bpts[i]), dt) * scx
+        z, its, res = _ev._mgs_gmres(linop.matvec, rhs, tol=gmres_tol)
+        ys = precond.apply(z) if precondition else z
+        how = "gmres"
+        sol_p = [
+            it for i in range(nbr) for it in _ev._expand_pb_branch_panels(
+                i // 2, i % 2, float(cr[i // 2]), pb, ys[slb[i]],
+            )
+        ]
+        if xm is not None:
+            ym = ys[slm] / sw
+            sol_p.extend((p, ym[i * nc : (i + 1) * nc]) for i, p in enumerate(mp))
+        return (
+            _ev.CornerBVPSolution(dom, kind, sol_p, cr, opts, bdata),
+            {
+                "basis": "power_band", "pde": pn, "param": pv,
+                "mode": "direct_power_band", "unknowns": ntot,
+                "nodes_per_side": npb, "gmres_iters": its, "solver": how,
+                "residual": res, "lebesgue_norm": pb.lebesgue_norm,
+                "outer_shells": 0, "preconditioned": precondition,
+                "matrix_free": True,
+            },
+        )
     pb = _bs.build_power_band_basis(
         band=opts.band, tol=opts.power_tol, kind=kind, n_coarse=nc,
         include_constant=opts.include_constant,
@@ -269,9 +319,24 @@ def _solve_direct_power_band(
     if kind == "neumann" and pn == "laplace":
         a_sys += np.concatenate([np.tile(scx, nbr), sw])[:, None] * ones[None, :]
     a_sys[np.diag_indices(ntot)] += 1.0
-    ys, its, how, res = _solve_gmres_or_lu(
-        lambda v: a_sys @ v, lambda: a_sys, rhs, gmres_tol,
-    )
+    if precondition:
+        c_sls = [slice(2 * c * npb, 2 * (c + 1) * npb) for c in range(nbr // 2)]
+        c_lus = [lu_factor(a_sys[sl, sl]) for sl in c_sls]
+
+        def _apply_minv(v: np.ndarray) -> np.ndarray:
+            o = v.copy()
+            for sl, lu_c in zip(c_sls, c_lus, strict=True):
+                o[sl] = lu_solve(lu_c, v[sl])
+            return o
+
+        z, its, how, res = _solve_gmres_or_lu(
+            lambda v: a_sys @ _apply_minv(v), lambda: a_sys, rhs, gmres_tol,
+        )
+        ys = _apply_minv(z) if how == "gmres" else z
+    else:
+        ys, its, how, res = _solve_gmres_or_lu(
+            lambda v: a_sys @ v, lambda: a_sys, rhs, gmres_tol,
+        )
     sol_p = [
         it for i in range(nbr) for it in _ev._expand_pb_branch_panels(
             i // 2, i % 2, float(cr[i // 2]), pb, ys[slb[i]],
@@ -287,5 +352,6 @@ def _solve_direct_power_band(
             "mode": "direct_power_band", "unknowns": ntot, "nodes_per_side": npb,
             "gmres_iters": its if how == "gmres" else 0, "solver": how,
             "residual": res, "lebesgue_norm": pb.lebesgue_norm, "outer_shells": 0,
+            "preconditioned": precondition, "matrix_free": False,
         },
     )

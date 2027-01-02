@@ -691,3 +691,261 @@ def test_unified_vertex_config_and_hardening_facade_compat(_cube_dom_p8) -> None
         res_kw.err_near_vertex, rel=1e-12
     )
     gc.collect()
+
+
+def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
+    """All 15 RCIP Loopty stages pass ISL discharge, lint, 1-cc, and parity."""
+    import loopty
+    from lanky.ledger import Status
+    from loopty import decided_facts
+
+    from volumential.fmm.recursive_3d_rcip import (
+        _lens_3d as l3,
+        _loopty_bundle as lb,
+        _vertex_quad as vq,
+        primitives as pr,
+        vertex_domains as vd,
+    )
+
+    stages = lb.build_rcip_stage_schedules(target="c")
+    assert len(stages) == 15
+
+    nonpoly = {
+        "tsinh_3d_real",
+        "tsinh_3d_helm",
+        "cp_flat_3d",
+        "cp_bilin_3d",
+        "bary_batch",
+    }
+    for name, sched in stages.items():
+        if name not in nonpoly:
+            term_f = decided_facts(sched.term)
+            sched_f = sched.facts()
+            assert not any(f.status == Status.REFUTED for f in term_f), name
+            assert not any(f.status == Status.REFUTED for f in sched_f), name
+        kw = (
+            {"inline_temps": False}
+            if name in ("cp_flat_3d", "cp_bilin_3d")
+            else {}
+        )
+        rep = loopty.lint_numerics(sched, **kw)
+        assert rep.passed, f"{name}: {rep.findings}"
+
+    bundle = lb.get_rcip_stage_bundle()
+    assert bundle is not None
+    assert len(bundle) == 15
+    assert bundle.cc_invocations <= 1
+
+    rng = np.random.default_rng(12345)
+    xt = rng.normal(size=(19, 3))
+    xs = rng.normal(size=(27, 3)) + np.array([2.5, 0.0, 0.0])
+    ns = rng.normal(size=(27, 3))
+    ns /= np.linalg.norm(ns, axis=-1, keepdims=True)
+    ws = rng.uniform(0.1, 1.0, size=27)
+    sig_r = rng.normal(size=27)
+    sig_c = rng.normal(size=27) + 1j * rng.normal(size=27)
+
+    for pde, param, diff in (
+        ("laplace", 0.0, False),
+        ("yukawa", 1.3, False),
+        ("yukawa", 1.3, True),
+        ("helmholtz", 1.7, False),
+        ("helmholtz", 1.7, True),
+    ):
+        got = lb.eval_dlp_3d_block_loopty(
+            xt, xs, ns, ws, pde, param, diff_only=diff,
+        )
+        assert got is not None
+        ref = (
+            pr.dlp_kernel_3d_diff_from_laplace(
+                xt[:, None, :], xs[None, :, :], ns[None, :, :], pde, param,
+            )
+            if diff
+            else pr.dlp_kernel_3d_split(
+                xt[:, None, :], xs[None, :, :], ns[None, :, :], 1.0,
+                pde, param, "full",
+            )
+        ) * ws[None, :]
+        err = float(np.max(np.abs(got - ref)) / max(np.max(np.abs(ref)), 1.0))
+        assert err < 1e-13
+        if not diff:
+            sig = sig_c if pde == "helmholtz" else sig_r
+            mv = lb.apply_dlp_3d_matvec_loopty(
+                xt, xs, ns, ws, sig, pde, param,
+            )
+            assert mv is not None
+            mv_ref = ref @ sig
+            merr = float(
+                np.max(np.abs(mv - mv_ref)) / max(np.max(np.abs(mv_ref)), 1.0),
+            )
+            assert merr < 1e-13
+
+    # Flat & bilinear tsinh + closest-point parity
+    dom_cube = vd.make_recursive_cube_domain()
+    dom_tet = vd.make_recursive_tetrahedron_domain()
+    for face, is_flat in (
+        (dom_cube.clusters[0].faces[0], True),
+        (dom_tet.clusters[0].faces[0], False),
+    ):
+        assert face.bilinear_geom is not None
+        us = pr.gl_panel(4, 0.0, 0.5)[0]
+        vs = pr.gl_panel(4, 0.0, 0.5)[0]
+        ptn = rng.uniform(0.05, 0.45, size=(7, 3)) + np.array([0.0, 0.0, 0.35])
+        uq, wuq = pr.sinh_quad_1d_batch(
+            0.0, 0.5, rng.uniform(0.05, 0.45, size=7), np.full(7, 0.15), 14,
+        )
+        vq_, wvq = pr.sinh_quad_1d_batch(
+            0.0, 0.5, rng.uniform(0.05, 0.45, size=7), np.full(7, 0.15), 14,
+        )
+        lu = pr.barycentric_lagrange_batch(us, uq)
+        lv = pr.barycentric_lagrange_batch(vs, vq_)
+        shp = (len(ptn), uq.shape[1], vq_.shape[1])
+        pq, nq, jq = face.eval_fn(
+            np.broadcast_to(uq[:, :, None], shp),
+            np.broadcast_to(vq_[:, None, :], shp),
+        )
+        got_t = lb.eval_bilinear_face_tsinh_3d_loopty(
+            ptn, uq, wuq, lu, vq_, wvq, lv, face.bilinear_geom,
+            "helmholtz", 1.5, is_flat=is_flat,
+        )
+        assert got_t is not None
+        kv = pr.dlp_kernel_3d_split(
+            ptn[:, None, None, :], pq, nq, 1.0, "helmholtz", 1.5, "full",
+        ) * jq
+        kv *= wuq[:, :, None] * wvq[:, None, :]
+        ref_t = np.matmul(
+            np.swapaxes(lu, -1, -2), np.matmul(kv, lv),
+        ).reshape(-1, 16)
+        terr = float(
+            np.max(np.abs(got_t - ref_t)) / max(np.max(np.abs(ref_t)), 1.0),
+        )
+        assert terr < 1e-13
+
+    pt_cp = rng.uniform(-0.5, 1.5, size=(17, 3))
+    f_flat = dom_cube.clusters[0].faces[0]
+    assert f_flat.flat_geom is not None and f_flat.bilinear_geom is not None
+    cp_f = lb.closest_point_flat_quad_loopty(
+        pt_cp, f_flat.bilinear_geom, 0.1, 0.7, 0.2, 0.8,
+    )
+    assert cp_f is not None
+    u0, v0, d0 = vq._closest_point_flat_quad(
+        pt_cp, f_flat.flat_geom, 0.1, 0.7, 0.2, 0.8,
+    )
+    assert float(np.max(np.abs(cp_f[0] - u0))) < 1e-14
+    assert float(np.max(np.abs(cp_f[1] - v0))) < 1e-14
+    assert float(np.max(np.abs(cp_f[2] - d0))) < 1e-14
+
+    f_bil = dom_tet.clusters[0].faces[0]
+    assert f_bil.bilinear_geom is not None
+    cp_b = lb.closest_point_bilinear_quad_loopty(
+        pt_cp, f_bil.bilinear_geom, 0.1, 0.7, 0.2, 0.8,
+        n_iter=6, refine_edges=True,
+    )
+    assert cp_b is not None
+    _, _, db0, _, _ = vq._closest_point_general_quad(
+        pt_cp, f_bil, 0.1, 0.7, 0.2, 0.8, n_iter=6, refine_edges=True,
+    )
+    assert float(np.max(np.abs(cp_b[2] - db0))) < 1e-11
+
+    # Axisymmetric 3D DLP parity (size >= 1024 hits Loopty StageBundle path)
+    dphi = rng.uniform(0.01, 3.0, size=40)
+    wphi = rng.uniform(0.1, 1.0, size=40)
+    rs_a = rng.uniform(0.1, 1.0, size=32)
+    zs_a = rng.uniform(-0.5, 0.5, size=32)
+    nrs_a = rng.normal(size=32)
+    nzs_a = rng.normal(size=32)
+    js_a = rng.uniform(0.5, 1.5, size=32)
+    wu_a = rng.uniform(0.1, 1.0, size=32)
+    for pde, param in (("laplace", 0.0), ("yukawa", 1.4), ("helmholtz", 1.9)):
+        got_a = lb.eval_dlp_axi_3d_loopty(
+            0.6, 0.25, rs_a, zs_a, nrs_a, nzs_a, js_a, wu_a, dphi, wphi,
+            pde, param, scale=2.0,
+        )
+        assert got_a is not None
+        ref_a = (
+            2.0
+            * l3._dlp_axi_3d(
+                0.6, 0.25, rs_a[None, :], zs_a[None, :], nrs_a[None, :],
+                nzs_a[None, :], dphi[:, None], pde, param,
+            )
+            * js_a[None, :]
+            * wphi[:, None]
+            * wu_a[None, :]
+        )
+        aerr = float(
+            np.max(np.abs(got_a - ref_a)) / max(np.max(np.abs(ref_a)), 1.0),
+        )
+        assert aerr < 1e-14
+
+
+@pytest.mark.parametrize(
+    ("geom", "pde", "param"),
+    [
+        ("cube", "laplace", 0.0),
+        ("cube", "helmholtz", 1.5),
+        ("tetrahedron", "laplace", 0.0),
+        ("tetrahedron", "yukawa", 1.2),
+    ],
+)
+def test_3d_vertex_block_preconditioner_and_matrix_free_operator(
+    geom: str, pde: str, param: float,
+) -> None:
+    """3D block preconditioner cuts GMRES iters and matches dense to <1e-11."""
+    from scipy.sparse.linalg import gmres
+
+    import volumential.fmm.recursive_3d_rcip as r3d
+
+    dom = (
+        r3d.make_recursive_cube_domain()
+        if geom == "cube"
+        else r3d.make_recursive_tetrahedron_domain()
+    )
+    precond = r3d.build_vertex_block_preconditioner(
+        dom, pde=pde, param=param, p_shell=3, n_sub=8,
+    )
+    assert precond.as_linear_operator().shape == (
+        precond.n_total, precond.n_total,
+    )
+
+    linop_pre, _, pts = r3d.build_vertex_bie_linear_operator(
+        dom, pde=pde, param=param, preconditioner=precond,
+        right_preconditioned=True,
+    )
+    linop_un, _, _ = r3d.build_vertex_bie_linear_operator(
+        dom, pde=pde, param=param, preconditioner=precond,
+        right_preconditioned=False, include_local_diag=True,
+    )
+    rhs = -2.0 * r3d.free_space_green_3d(
+        pts, dom.exterior_source, pde=pde, param=param,
+    )
+    it_u, it_p = [0], [0]
+    sol_u, info_u = gmres(
+        linop_un, rhs, rtol=1e-12, atol=0.0, restart=150, maxiter=300,
+        callback=lambda _: it_u.__setitem__(0, it_u[0] + 1),
+        callback_type="pr_norm",
+    )
+    z_p, info_p = gmres(
+        linop_pre, rhs, rtol=1e-12, atol=0.0, restart=100, maxiter=200,
+        callback=lambda _: it_p.__setitem__(0, it_p[0] + 1),
+        callback_type="pr_norm",
+    )
+    assert info_u == 0 and info_p == 0
+    sol_p = precond.apply(z_p)
+    rel_diff = float(np.linalg.norm(sol_p - sol_u) / np.linalg.norm(sol_u))
+    assert rel_diff < 1e-11
+    assert it_p[0] < it_u[0]
+    assert it_p[0] <= 18
+
+    if pde == "laplace":
+        res_dense = r3d.solve_3d_vertex_recursive_rcip(
+            dom, pde=pde, param=param, p_shell=3, n_sub=8,
+            l_rhs_exact=2, matrix_free=False,
+        )
+        res_mf = r3d.solve_3d_vertex_recursive_rcip(
+            dom, pde=pde, param=param, p_shell=3, n_sub=8,
+            l_rhs_exact=2, matrix_free=True,
+        )
+        assert res_mf.gmres_iters == res_dense.gmres_iters
+        assert abs(res_mf.err_interior - res_dense.err_interior) < 1e-12
+        assert abs(res_mf.err_near_vertex - res_dense.err_near_vertex) < 1e-12
+    gc.collect()

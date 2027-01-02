@@ -13,6 +13,8 @@ from numpy.polynomial.legendre import leggauss
 from scipy.sparse.linalg import gmres
 from scipy.special import erf, erfc, erfcx, hankel1, kn
 
+from . import _loopty_bundle as _lb
+
 
 def _pde_dtype(pde: str) -> type:
     return np.complex128 if pde.lower() == "helmholtz" else np.float64
@@ -44,6 +46,16 @@ def barycentric_lagrange_batch(
     src_nodes: np.ndarray, dst_nodes_2d: np.ndarray,
 ) -> np.ndarray:
     """Build batched 1D barycentric Lagrange interpolation matrices."""
+    dst_arr = np.asarray(dst_nodes_2d)
+    if (
+        dst_arr.ndim == 2
+        and dst_arr.size >= 256
+        and not np.iscomplexobj(src_nodes)
+        and not np.iscomplexobj(dst_arr)
+    ):
+        lp_out = _lb.barycentric_lagrange_batch_loopty(src_nodes, dst_arr)
+        if lp_out is not None:
+            return lp_out
     a, b = float(np.min(src_nodes)), float(np.max(src_nodes))
     scale, mid = (0.5 * (b - a) if b > a else 1.0), 0.5 * (a + b)
     src, dst = (src_nodes - mid) / scale, (dst_nodes_2d - mid) / scale
@@ -190,6 +202,18 @@ def dlp_kernel_2d(
     curvature_diag: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate the 2D double-layer kernel ``dG(xt, xs) / dn_y``."""
+    if (
+        pde == "laplace"
+        and xt.ndim == 2
+        and xs.ndim == 2
+        and len(xt) * len(xs) >= 64
+    ):
+        val_lp = _lb.eval_dlp_2d_laplace_loopty(xt, xs, ns)
+        if val_lp is not None:
+            if curvature_diag is not None and val_lp.shape[0] == val_lp.shape[1]:
+                idx = np.arange(val_lp.shape[0])
+                val_lp[idx, idx] = -curvature_diag / (4.0 * np.pi)
+            return val_lp
     dx, dy = xt[:, None, 0] - xs[None, :, 0], xt[:, None, 1] - xs[None, :, 1]
     r2 = dx * dx + dy * dy
     mask = r2 > 0.0
@@ -238,6 +262,22 @@ def dlp_kernel_3d_split(
     pde: str = "laplace", param: float = 0.0, part: str = "full",
 ) -> np.ndarray:
     """Evaluate 3D double-layer kernel or its exact windowed short/long split."""
+    if (
+        part == "full"
+        and xt.ndim == 3
+        and xs.ndim == 3
+        and ns.ndim == 3
+        and xt.shape[1] == 1
+        and xs.shape[0] == 1
+        and ns.shape[0] == 1
+        and xt.shape[0] * xs.shape[1] >= 64
+    ):
+        ws1 = np.ones(xs.shape[1], dtype=np.float64)
+        lp_blk = _lb.eval_dlp_3d_block_loopty(
+            xt[:, 0, :], xs[0, :, :], ns[0, :, :], ws1, pde, param,
+        )
+        if lp_blk is not None:
+            return lp_blk
     nz, r2s, r, rs, dot = _geom_3d(xt, xs, ns)
     inv = 1.0 / (4.0 * np.pi * r2s * rs)
     if part == "full":
@@ -315,6 +355,22 @@ def dlp_kernel_3d_diff_from_laplace(
     xt: np.ndarray, xs: np.ndarray, ns: np.ndarray, pde: str, param: float,
 ) -> np.ndarray:
     """Evaluate bounded perturbation ``d(G_k - G_0)/dn_y`` cancellation-free."""
+    if (
+        pde in ("yukawa", "helmholtz")
+        and xt.ndim == 3
+        and xs.ndim == 3
+        and ns.ndim == 3
+        and xt.shape[1] == 1
+        and xs.shape[0] == 1
+        and ns.shape[0] == 1
+        and xt.shape[0] * xs.shape[1] >= 64
+    ):
+        ws1 = np.ones(xs.shape[1], dtype=np.float64)
+        lp_blk = _lb.eval_dlp_3d_block_loopty(
+            xt[:, 0, :], xs[0, :, :], ns[0, :, :], ws1, pde, param, diff_only=True,
+        )
+        if lp_blk is not None:
+            return lp_blk
     nz, r2s, r, rs, dot = _geom_3d(xt, xs, ns)
     kr, small = param * r, param * r < 1e-2
     if pde == "yukawa":

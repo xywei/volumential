@@ -8,7 +8,7 @@ from itertools import pairwise
 
 import numpy as np
 
-from . import primitives as _pr, vertex_domains as _vd
+from . import _loopty_bundle as _lb, primitives as _pr, vertex_domains as _vd
 
 
 def _quad_orders(order) -> tuple[int, int]:
@@ -226,8 +226,16 @@ def _eval_face_quad_block(
         df = pos_t - os[None, :]
         if np.all(np.abs(df @ nsv) <= 1e-14 * np.linalg.norm(df, axis=-1)):
             return np.zeros((nt, ns), dt)
-        uc_a, vc_a, dest = _closest_point_flat_quad(
-            pos_t, face.flat_geom, ua, ub, va, vb,
+        if face.bilinear_geom is not None and nt >= 8:
+            cp_fl = _lb.closest_point_flat_quad_loopty(
+                pos_t, face.bilinear_geom, ua, ub, va, vb,
+            )
+        else:
+            cp_fl = None
+        uc_a, vc_a, dest = (
+            _closest_point_flat_quad(pos_t, face.flat_geom, ua, ub, va, vb)
+            if cp_fl is None
+            else cp_fl
         )
         d1, d2 = (ub - ua) * e1, (vb - va) * e2
         diam = max(
@@ -299,9 +307,21 @@ def _eval_face_quad_block(
             juc = np.broadcast_to(face.flat_geom[1], (len(ci), 3))
             jvc = np.broadcast_to(face.flat_geom[2], (len(ci), 3))
         else:
-            ucc, vcc, dc, juc, jvc = _closest_point_general_quad(
-                pos_t[ci], face, ua, ub, va, vb,
-                n_iter=6 if hardened else 3, refine_edges=hardened,
+            cp_bl = (
+                _lb.closest_point_bilinear_quad_loopty(
+                    pos_t[ci], face.bilinear_geom, ua, ub, va, vb,
+                    n_iter=6 if hardened else 3, refine_edges=hardened,
+                )
+                if face.bilinear_geom is not None
+                else None
+            )
+            ucc, vcc, dc, juc, jvc = (
+                _closest_point_general_quad(
+                    pos_t[ci], face, ua, ub, va, vb,
+                    n_iter=6 if hardened else 3, refine_edges=hardened,
+                )
+                if cp_bl is None
+                else cp_bl
             )
             if hardened:
                 rf, rm = dc > fth * diam, (dc <= fth * diam) & (dc > mth * diam)
@@ -311,7 +331,15 @@ def _eval_face_quad_block(
                     ci[kp], ucc[kp], vcc[kp], dc[kp], juc[kp], jvc[kp],
                 )
     if np.any(far):
-        km[far] = _keval(pos_t[far, None, :], ps[None], nrms[None]) * ws[None]
+        pf = pos_t[far]
+        lp_far = _lb.eval_dlp_3d_block_loopty(
+            pf, ps, nrms, ws, pde, param, diff_only=diff_only,
+        )
+        km[far] = (
+            _keval(pf[:, None, :], ps[None], nrms[None]) * ws[None]
+            if lp_far is None
+            else lp_far
+        )
     if np.any(mid):
         hi_c = hardened and high_accuracy_close
         nmu = max(14, ou + 6) if hi_c else max(12, ou + 4)
@@ -322,11 +350,15 @@ def _eval_face_quad_block(
         uum, vvm = np.meshgrid(um, vm, indexing="ij")
         pm, nma, jm = face.eval_fn(uum, vvm)
         wm = (wum[:, None] * wvm[None, :] * jm).ravel()
-        k_m = _keval(
-            pos_t[mid, None, :], pm.reshape(1, -1, 3), nma.reshape(1, -1, 3),
+        pm_2d, nm_2d = pm.reshape(-1, 3), nma.reshape(-1, 3)
+        ptm = pos_t[mid]
+        k_mw = _lb.eval_dlp_3d_block_loopty(
+            ptm, pm_2d, nm_2d, wm, pde, param, diff_only=diff_only,
         )
+        if k_mw is None:
+            k_mw = _keval(ptm[:, None, :], pm_2d[None], nm_2d[None]) * wm[None]
         km[mid] = np.matmul(
-            lum.T, np.matmul((k_m * wm[None]).reshape(-1, nmu, nmv), lvm),
+            lum.T, np.matmul(k_mw.reshape(-1, nmu, nmv), lvm),
         ).reshape(-1, ns)
     if len(ci) > 0:
         su = np.maximum(np.linalg.norm(juc, axis=-1), 1e-12)
@@ -336,6 +368,15 @@ def _eval_face_quad_block(
             ptn = pos_t[ixs]
             lu = _pr.barycentric_lagrange_batch(us, uq)
             lv = _pr.barycentric_lagrange_batch(vs, vq)
+            if face.bilinear_geom is not None:
+                blk_lp = _lb.eval_bilinear_face_tsinh_3d_loopty(
+                    ptn, uq, wuq, lu, vq, wvq, lv, face.bilinear_geom,
+                    pde, param, diff_only=diff_only,
+                    is_flat=(face.flat_geom is not None),
+                )
+                if blk_lp is not None:
+                    km[ixs] = blk_lp
+                    return
             shp = (len(ptn), uq.shape[1], vq.shape[1])
             pq, nq, jq = face.eval_fn(
                 np.broadcast_to(uq[:, :, None], shp),
