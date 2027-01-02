@@ -73,6 +73,9 @@ from volumential.fmm.cutcell_local_fit.surface import (
     SurfacePanelMesh,
     position_rounding_slack,
 )
+from volumential.fmm.cutcell_local_fit.surface_bie import (
+    check_double_layer_identity,
+)
 
 
 __all__ = [
@@ -101,6 +104,7 @@ __all__ = [
     "adaptive_volume_potential_at_points",
     "add_nodal_noise",
     "candidate_box_schedule",
+    "check_double_layer_identity",
     "compute_cut_piece",
     "compute_panel_jump_indicator",
     "direct_panel_misfit",

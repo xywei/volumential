@@ -581,3 +581,68 @@ def test_load_extension_geometry_accepts_legacy_v1_fingerprint(
     )
     with pytest.raises(ValueError, match="does not match"):
         _normal_hybrid.load_extension_geometry(legacy_path, other, workers=1)
+
+
+def test_check_double_layer_identity_trigger_and_resolved() -> None:
+    """Verify ``check_double_layer_identity`` catches under-resolved near rows
+    and stays silent at ``<= 1e-10`` on a well-resolved smooth panel mesh.
+    """
+    import warnings
+
+    ball = clf.make_benchmark_body("offset_ball")
+    mesh_fine = ball.build_base_panels(0.45, order=10)
+    with warnings.catch_warnings(record=True) as rec_ok:
+        warnings.simplefilter("always")
+        defect_fine = surface_bie.check_double_layer_identity(
+            mesh_fine, n_probes=12, duffy_order=14, warn_tol=1.0e-6
+        )
+    assert defect_fine < 1.0e-10
+    assert len(rec_ok) == 0
+
+    # Trigger case: coarse mesh without near correction exhibits >= 1e-3 drift
+    mesh_coarse = ball.build_base_panels(0.95, order=4)
+    with pytest.warns(UserWarning, match="double-layer identity defect"):
+        defect_bad = surface_bie.check_double_layer_identity(
+            mesh_coarse, n_probes=12, close_ratio=0.0, warn_tol=1.0e-3
+        )
+    assert defect_bad > 1.0e-2
+
+
+def test_bvp_near_field_preset_fast_accuracy_and_cache_separation() -> None:
+    """Verify ``near_field_preset='fast'`` reduces exact-row work while keeping
+    ``<= 1e-10`` agreement against ``'standard'`` and separating cache keys.
+    """
+    clear_volpot_near_cache()
+    n = 3
+    h = 2.0 / n
+    g = np.arange(n, dtype=np.int64)
+    gi, gj, gk = np.meshgrid(g, g, g, indexing="ij")
+    lo = -1.0 + h * np.stack([gi.ravel(), gj.ravel(), gk.ravel()], axis=1)
+    hs = np.full(len(lo), h, dtype=np.float64)
+    pts = lo[:, None, :] + h * BOX_NODES[None, :, :]
+    f_arr = (
+        np.cos(3.0 * pts[..., 0])
+        * np.cos(2.5 * pts[..., 1])
+        * np.cos(2.0 * pts[..., 2])
+    )
+    rng = np.random.default_rng(314)
+    tgt = rng.standard_normal((48, 3))
+    tgt = 0.55 * tgt / np.linalg.norm(tgt, axis=1, keepdims=True)
+
+    p_std = bvp._get_or_build_cached_near_plan(lo, hs, tgt, "standard")
+    p_fast = bvp._get_or_build_cached_near_plan(lo, hs, tgt, "fast")
+    assert len(_VOLPOT_NEAR_CACHE) == 2
+    assert len(p_fast.exact_bi) < len(p_std.exact_bi)
+
+    v_std = bvp._eval_volume_potential_multilevel(
+        lo, hs, f_arr, tgt, cache_prefix_len=len(tgt), near_field_preset="standard"
+    )
+    v_fast = bvp._eval_volume_potential_multilevel(
+        lo, hs, f_arr, tgt, cache_prefix_len=len(tgt), near_field_preset="fast"
+    )
+    rel_err = float(
+        np.max(np.abs(v_fast - v_std)) / max(float(np.max(np.abs(v_std))), 1e-30)
+    )
+    assert rel_err < 1.0e-10
+    with pytest.raises(ValueError, match="unsupported near_field_preset"):
+        bvp._build_near_field_plan(lo, hs, tgt, near_field_preset="bad")  # type: ignore[arg-type]
