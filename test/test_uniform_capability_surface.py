@@ -933,9 +933,7 @@ _ALLOWED_PRIVATE_KERNEL_ENUM_SITES: frozenset[tuple[str, str]] = frozenset(
     {
         ("fmm/distributed_mpi/_comm.py", "DistributedKernelType"),
         ("fmm/engine_selection.py", "KernelFamily"),
-        ("fmm/fast_volume_pareto/types.py", "ParetoKernelKind"),
         ("fmm/list1_factored_table/_types.py", "KernelKind"),
-        ("fmm/list1_sog_table/_types.py", "KernelKind"),
         ("fmm/octree_bie_multigrid/types.py", "MGKernelFamily"),
         ("fmm/unified_boxcode/local_ball_layer/meshes.py", "LayerKernelKind"),
         ("fmm/unified_boxcode/windows.py", "KernelKind"),
