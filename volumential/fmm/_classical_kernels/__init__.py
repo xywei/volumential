@@ -21,6 +21,7 @@ from volumential.fmm._classical_kernels._builders import (
     _apply_classical_assumptions as _apply_classical_assumptions,
     _specialize_classical_kernel as _specialize_classical_kernel,
     build_classical_aot_kernels,
+    classical_lir_stage,
     classical_schedule,
     native_c_classical_kernel,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "build_classical_aot_kernels",
     "build_classical_external_modules",
     "classical_aot_source_digest",
+    "classical_lir_stage",
     "classical_schedule",
     "direct_2d_laplace_pg3_kernel",
     "direct_3d_helm_pg3_kernel",

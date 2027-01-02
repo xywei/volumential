@@ -99,8 +99,8 @@ def _mg_project_leaf_list1_core(
     dim: Int, family_code: Int, param: Real, mu: Real, nu: Real,
     alpha: _T_lir, beta: _T_lir, gamma: _T_lir, rank1_alpha: Real,
     use_weight_scaling: Int, a_inv: Arr[Fin[9], Real], aniso_pref: Real,
-    k_tbl: Arr[Fin[68], Real], has_nrm: Int, has_delta_csr: Int,
-    has_diag_out: Int, store_fine_l1: Int, pair_start: Int, n_chunk: Int,
+    k_tbl: Arr[Fin[68], Real], has_nrm: Int,
+    has_diag_out: Int, pair_start: Int, n_chunk: Int,
     max_nsd: Int, list1_tgt: Arr[Fin[_n_pairs_d], np.int64],
     list1_src: Arr[Fin[_n_pairs_d], np.int64],
     leaf_starts: Arr[Fin[_n_leaves_d], np.int64],
@@ -111,15 +111,17 @@ def _mg_project_leaf_list1_core(
     isw_p: Arr[Fin[_n_nodes_d], Real], q_flat: Arr[Fin[_n_qflat_d], Real],
     q_offsets: Arr[Fin[_n_leaves_d], np.int64],
     leaf_ranks: Arr[Fin[_n_leaves_d], np.int64],
-    d_indptr: Arr[Fin[_n_dp_d], np.int32], d_indices: Arr[Fin[_n_dnz_d], np.int32],
-    d_data: Arr[Fin[_n_dnz_d], _T_lir],
     diag_offsets: Arr[Fin[_n_leaves_d], np.int64],
     diag_out: Arr[Fin[_n_diag_d], _T_lir],
-    fine_l1_offsets: Arr[Fin[_n_pairs_d], np.int64],
-    fine_l1_out: Arr[Fin[_n_fine_d], _T_lir],
     mrow_ws: Arr[Fin[_n_wm_d], _T_lir], trow_ws: Arr[Fin[_n_wt_d], _T_lir],
     list1_out: Arr[Fin[_n_pairs_d], Fin[_r_pad_d], Fin[_r_pad_d], _T_lir],
-    is_vec: Const[bool], is_c: Const[bool],
+    d_indptr: Arr[Fin[_n_dp_d], np.int32] | None = None,
+    d_indices: Arr[Fin[_n_dnz_d], np.int32] | None = None,
+    d_data: Arr[Fin[_n_dnz_d], _T_lir] | None = None,
+    fine_l1_offsets: Arr[Fin[_n_pairs_d], np.int64] | None = None,
+    fine_l1_out: Arr[Fin[_n_fine_d], _T_lir] | None = None,
+    *,
+    is_vec: Const[bool] = False, is_c: Const[bool] = False,
 ) -> None:
     """Unified 2D/3D scalar (real/complex) or vector leaf List-1 projection."""
     usl, udl = (1 if abs(gamma) > 0.0 else 0), (1 if abs(beta) > 0.0 else 0)
@@ -185,7 +187,10 @@ def _mg_project_leaf_list1_core(
                     if udl != 0:
                         val += beta * (complex(g4[2], g4[3]) if is_c else g4[2]) * dn
                     mrow_ws[mb0 + j] = val * wj
-            if has_delta_csr != 0:
+            if (
+                d_indptr is not None and d_indices is not None
+                and d_data is not None
+            ):
                 for ci in range(nc):
                     gr = nc * gi + ci
                     p0, p1 = d_indptr[gr], d_indptr[gr + 1]
@@ -211,7 +216,7 @@ def _mg_project_leaf_list1_core(
                     dr = diag_offsets[bt] + (nc * i + ci) * nsd
                     for j in range(nsd):
                         diag_out[dr + j] = mrow_ws[mb + j]
-            if store_fine_l1 != 0:
+            if fine_l1_offsets is not None and fine_l1_out is not None:
                 for ci in range(nc):
                     mb = mb0 + ci * max_nsd
                     fr = fine_l1_offsets[kp] + (nc * i + ci) * nsd
@@ -501,30 +506,36 @@ _omg_lu_trsm_sub_c16 = _omg_lu_trsm_sub.specialize(T_lir=np.dtype("<c16"))
 @kernel(non_polyhedral=True)
 def _mg_batch_lu_core(
     blk_start: Int, n_chunk: Int, blk_sizes: Arr[Fin[_n_blk_d], np.int64],
-    own_starts: Arr[Fin[_n_blk_d], np.int64], own_ends: Arr[Fin[_n_blk_d], np.int64],
     in_offsets: Arr[Fin[_n_blk_d], np.int64],
     out_offsets: Arr[Fin[_n_blk_d], np.int64],
     ws_in_offsets: Arr[Fin[_n_chk_d], np.int64],
-    ws_out_offsets: Arr[Fin[_n_chk_d], np.int64],
     ws_piv_offsets: Arr[Fin[_n_chk_d], np.int64],
     in_mats: Arr[Fin[_n_tot_nn_d], _T_lir], lu_work: Arr[Fin[_n_ws_nn_d], _T_lir],
-    rhs_work: Arr[Fin[_n_ws_out_d], _T_lir], piv_work: Arr[Fin[_n_ws_n_d], np.int64],
+    piv_work: Arr[Fin[_n_ws_n_d], np.int64],
     out_arr: Arr[Fin[_n_tot_out_d], _T_lir],
     status_flags: Arr[Fin[_n_blk_d], np.int32],
-    symmetrize: Int, is_ras: Const[bool], is_c: Const[bool],
+    symmetrize: Int,
+    own_starts: Arr[Fin[_n_blk_d], np.int64] | None = None,
+    own_ends: Arr[Fin[_n_blk_d], np.int64] | None = None,
+    ws_out_offsets: Arr[Fin[_n_chk_d], np.int64] | None = None,
+    rhs_work: Arr[Fin[_n_ws_out_d], _T_lir] | None = None,
+    *,
+    is_ras: Const[bool] = False, is_c: Const[bool] = False,
 ) -> None:
     """Invert variable-size blocks or extract ``inv(A)[o0:o1, :]`` via LU."""
     for loc_b in range(n_chunk):
         fail_b = local_scratch((1,), np.int32)
         b = blk_start + loc_b
         n = blk_sizes[b]
-        o0, o1 = (own_starts[b] if is_ras else 0), (own_ends[b] if is_ras else n)
+        o0 = own_starts[b] if (is_ras and own_starts is not None) else 0
+        o1 = own_ends[b] if (is_ras and own_ends is not None) else n
         n_own = o1 - o0
         if n <= 0 or n_own <= 0:
             status_flags[b] = 0
             continue
         ib, ob = in_offsets[b], out_offsets[b]
-        wi, wo = ws_in_offsets[loc_b], ws_out_offsets[loc_b]
+        wi = ws_in_offsets[loc_b]
+        wo = ws_out_offsets[loc_b] if (is_ras and ws_out_offsets is not None) else 0
         pb = ws_piv_offsets[loc_b]
         if is_ras:
             for i in range(n):
@@ -549,7 +560,7 @@ def _mg_batch_lu_core(
         if fail == 0:
             zero = complex(0.0, 0.0) if is_c else 0.0
             one = complex(1.0, 0.0) if is_c else 1.0
-            if is_ras:
+            if is_ras and rhs_work is not None:
                 for z in range(n * n_own):
                     rhs_work[wo + z] = zero
                 fnz = n
@@ -590,9 +601,15 @@ def _mg_batch_lu_core(
         status_flags[b] = fail
 
 
-mg_batch_invert_blocks_lir_kernel = _mg_batch_lu_core.specialize(is_ras=False)
+mg_batch_invert_blocks_lir_kernel = _mg_batch_lu_core.specialize(
+    is_ras=False, own_starts=None, own_ends=None, ws_out_offsets=None,
+    rhs_work=None,
+)
 mg_batch_invert_blocks_lir_kernel.__name__ = "mg_batch_invert_blocks_lir_kernel"
-mg_batch_ras_own_rows_lir_kernel = _mg_batch_lu_core.specialize(is_ras=True)
+mg_batch_ras_own_rows_lir_kernel = _mg_batch_lu_core.specialize(
+    is_ras=True, own_starts=True, own_ends=True, ws_out_offsets=True,
+    rhs_work=True,
+)
 mg_batch_ras_own_rows_lir_kernel.__name__ = "mg_batch_ras_own_rows_lir_kernel"
 
 

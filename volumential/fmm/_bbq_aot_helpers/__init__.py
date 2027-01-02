@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import math
-import threading
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from loopty import Schedule
+from loopty import Schedule, StageBundle, StageSpec
 from loopty.ir.lir_schedule import DisjointWriteContract
 from scipy import special as sp_special
 
@@ -22,7 +22,6 @@ from volumential.fmm._bie_common.dispatch import (
     as_i32 as _i,
     as_i64 as _i6,
     as_rc as _r,
-    compile_stage_bundle,
     thread_scope,
 )
 from volumential.fmm._bie_common.quadrature import lagrange_tables_padded
@@ -31,9 +30,6 @@ from volumential.fmm._bie_common.special_lir import MAX_ORDER_P2, build_sh_table
 
 _A = np.ndarray
 _L = tuple[int, float, float | complex, float | complex]
-_D2 = {False: np.zeros((1, 1)), True: np.zeros((1, 1), np.complex128)}
-_D3 = {False: np.zeros((1, 1, 1)), True: np.zeros((1, 1, 1), np.complex128)}
-_LOCK, _STATE = threading.Lock(), {"initialized": False, "handle": None}
 
 
 def _st(base: str, is_c: bool) -> str:
@@ -289,7 +285,7 @@ class BBQAOTHelpers:
         np_i = _f(pn).size // max(1, nb * 3)
         self._self_run(
             "self_apply", q, ly, tbl, pn, is_c, nt,
-            _r(dens, is_c).reshape(np_i, nb), out.reshape(np_i, nb), _D3[is_c],
+            _r(dens, is_c).reshape(np_i, nb), out.reshape(np_i, nb),
         )
 
     def build_self_blocks(
@@ -300,7 +296,7 @@ class BBQAOTHelpers:
         np_i = _f(pn).size // max(1, nb * 3)
         self._self_run(
             "build_self_blocks", q, ly, tbl, pn, is_c, nt,
-            _D2[is_c], _D2[is_c], sb.reshape(np_i, nb, nb),
+            sb.reshape(np_i, nb, nb),
         )
 
     def touching_sinh_apply(
@@ -375,17 +371,25 @@ class BBQAOTHelpers:
         )
 
 
-def _compile_bbq_stage_bundle() -> tuple[Any | None, bool]:
+def _make_bbq_stage_bundle() -> StageBundle:
     p2l_c = DisjointWriteContract(
         loop_var="p", buffers=("t_data",),
         statement="pair_t_off prefix sums partition t_data into disjoint ranges",
     )
     stages: dict[str, Any] = {
-        "eval_reg_basis_balls_f64": Schedule(
-            _sk.bbq_eval_reg_basis_balls_kernel
-        ).parallelize_disjoint("b"),
-        "closest_point_pairs_f64": Schedule(_qk.bbq_closest_point_pairs_kernel)
-        .parallelize_disjoint("p").schedule_dynamic("p", policy="dynamic", chunk=8),
+        "eval_reg_basis_balls_f64": StageSpec(
+            _sk.bbq_eval_reg_basis_balls_kernel,
+            schedules={"c": lambda k: Schedule(k).parallelize_disjoint("b")},
+        ),
+        "closest_point_pairs_f64": StageSpec(
+            _qk.bbq_closest_point_pairs_kernel,
+            schedules={
+                "c": lambda k: (
+                    Schedule(k).parallelize_disjoint("p")
+                    .schedule_dynamic("p", policy="dynamic", chunk=8)
+                ),
+            },
+        ),
     }
     sq = _qk.bbq_self_quad_kernel
     specs: tuple[tuple[str, Any, bool, str, int, Any], ...] = (
@@ -404,8 +408,20 @@ def _compile_bbq_stage_bundle() -> tuple[Any | None, bool]:
             "target_specific_addthm",
             _sk.bbq_target_specific_addthm_kernel, True, "t", 16, None,
         ),
-        ("self_apply", sq.specialize(build_blocks=False), True, "p", 0, None),
-        ("build_self_blocks", sq.specialize(build_blocks=True), True, "p", 0, None),
+        (
+            "self_apply",
+            sq.specialize(
+                build_blocks=False, density=True, out=True, self_blocks=None
+            ),
+            True, "p", 0, None,
+        ),
+        (
+            "build_self_blocks",
+            sq.specialize(
+                build_blocks=True, density=None, out=None, self_blocks=True
+            ),
+            True, "p", 0, None,
+        ),
         (
             "touching_sinh_apply",
             _qk.bbq_touching_sinh_apply_kernel, True, "i", 2, None,
@@ -416,34 +432,47 @@ def _compile_bbq_stage_bundle() -> tuple[Any | None, bool]:
             _qk.bbq_rrqr_compress_blocks_kernel, False, "p", 4, None,
         ),
     )
+
+    def _sched_fn(pl: str, ch: int, ct: Any) -> Any:
+        def _build(k: Any) -> Schedule:
+            sc = (
+                Schedule(k).parallelize_disjoint(pl, contract=ct)
+                if ct is not None else Schedule(k).parallelize_disjoint(pl)
+            )
+            return (
+                sc.schedule_dynamic(pl, policy="dynamic", chunk=ch)
+                if ch > 0 else sc
+            )
+        return _build
+
     for dt, is_c in ((np.float64, False), (np.complex128, True)):
         for pfx, knl, hic, pl, ch, ct in specs:
             sp = knl.specialize(T_RC=dt, **({"is_complex": is_c} if hic else {}))
-            sc = (
-                Schedule(sp).parallelize_disjoint(pl, contract=ct)
-                if ct is not None
-                else Schedule(sp).parallelize_disjoint(pl)
+            stages[_st(pfx, is_c)] = StageSpec(
+                sp, schedules={"c": _sched_fn(pl, ch, ct)}
             )
-            stages[_st(pfx, is_c)] = (
-                sc.schedule_dynamic(pl, policy="dynamic", chunk=ch) if ch > 0 else sc
-            )
-    return compile_stage_bundle(
-        stages, name="volumential_bbq_helpers_v025", compose_inner_contracts=True
+    return StageBundle.from_specs(
+        stages, name="volumential_bbq_helpers_v026", compose_inner_contracts=True,
+        max_cache_entries=4,
     )
 
 
+_BBQ_STAGE_BUNDLE: StageBundle = _make_bbq_stage_bundle()
+
+
+@lru_cache(maxsize=1)
 def load_bbq_aot_helpers() -> BBQAOTHelpers | None:
     """Load (or compile once into disk cache) the Loopty Fast BBQ helpers."""
-    if _STATE["initialized"]:
-        return _STATE["handle"]
-    with _LOCK:
-        if not _STATE["initialized"]:
-            b, omp = _compile_bbq_stage_bundle()
-            _STATE["handle"] = (
-                BBQAOTHelpers(b, openmp=omp) if b is not None else None
+    for omp, nat in ((True, True), (False, True), (False, False)):
+        try:
+            compiled = _BBQ_STAGE_BUNDLE.for_target(
+                "c", openmp=omp, opt_level=3, native=nat,
+                extra_flags=DEFAULT_EXTRA_CFLAGS, cache=True,
             )
-            _STATE["initialized"] = True
-        return _STATE["handle"]
+            return BBQAOTHelpers(compiled, openmp=omp)
+        except Exception:
+            continue
+    return None
 
 
 def bbq_aot_helpers_available() -> bool:

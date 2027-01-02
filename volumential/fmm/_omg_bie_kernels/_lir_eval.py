@@ -99,20 +99,26 @@ def mg_apply_vertex_sheet_block_lir_kernel(
 @kernel(non_polyhedral=True)
 def _mg_leaf_smoother_core(
     starts: Arr[Fin[_n_leaves_d], np.int64], ends: Arr[Fin[_n_leaves_d], np.int64],
-    is_coupled: Arr[Fin[_n_leaves_d], np.int32],
     d0_inv_offsets: Arr[Fin[_n_leaves_d], np.int64],
     d0_inv_data: Arr[Fin[_n_inv_d], _T_lir],
-    patch_idx_offsets: Arr[Fin[_n_leaves_d + 1], np.int64],
-    patch_idx_data: Arr[Fin[_n_pidx_d], np.int64],
-    patch_inv_offsets: Arr[Fin[_n_leaves_d], np.int64],
-    patch_inv_data: Arr[Fin[_n_pinv_d], _T_lir], omega: Real,
+    omega: Real,
     rhs: Arr[Fin[_n_dof_d], _T_lir], out: Arr[Fin[_n_dof_d], _T_lir],
-    is_ras: Const[bool],
+    is_coupled: Arr[Fin[_n_leaves_d], np.int32] | None = None,
+    patch_idx_offsets: Arr[Fin[_n_leaves_d + 1], np.int64] | None = None,
+    patch_idx_data: Arr[Fin[_n_pidx_d], np.int64] | None = None,
+    patch_inv_offsets: Arr[Fin[_n_leaves_d], np.int64] | None = None,
+    patch_inv_data: Arr[Fin[_n_pinv_d], _T_lir] | None = None,
+    *,
+    is_ras: Const[bool] = False,
 ) -> None:
     """Apply variable-size leaf block-Jacobi or RAS smoother in parallel."""
     for b in Fin[_n_leaves_d]:
         s0, nb = starts[b], ends[b] - starts[b]
-        if is_ras and is_coupled[b] != 0:
+        if (
+            is_ras and is_coupled is not None and patch_idx_offsets is not None
+            and patch_idx_data is not None and patch_inv_offsets is not None
+            and patch_inv_data is not None and is_coupled[b] != 0
+        ):
             tmp_r = local_scratch((256,), _T_lir)
             p0, p1 = patch_idx_offsets[b], patch_idx_offsets[b + 1]
             nps, io = p1 - p0, patch_inv_offsets[b]
@@ -142,12 +148,16 @@ def _mg_leaf_smoother_core(
 
 
 mg_apply_leaf_block_jacobi_lir_kernel = _mg_leaf_smoother_core.specialize(
-    is_ras=False,
+    is_ras=False, is_coupled=None, patch_idx_offsets=None, patch_idx_data=None,
+    patch_inv_offsets=None, patch_inv_data=None,
 )
 mg_apply_leaf_block_jacobi_lir_kernel.__name__ = (
     "mg_apply_leaf_block_jacobi_lir_kernel"
 )
-mg_apply_leaf_ras_lir_kernel = _mg_leaf_smoother_core.specialize(is_ras=True)
+mg_apply_leaf_ras_lir_kernel = _mg_leaf_smoother_core.specialize(
+    is_ras=True, is_coupled=True, patch_idx_offsets=True, patch_idx_data=True,
+    patch_inv_offsets=True, patch_inv_data=True,
+)
 mg_apply_leaf_ras_lir_kernel.__name__ = "mg_apply_leaf_ras_lir_kernel"
 
 
@@ -190,10 +200,13 @@ def mg_leaf_curl_spmm_batched_lir_kernel(
 def mg_compute_block_norms_lir_kernel(
     nrows: Arr[Fin[_n_blocks_d], np.int64], ncols: Arr[Fin[_n_blocks_d], np.int64],
     offsets: Arr[Fin[_n_blocks_d], np.int64], data: Arr[Fin[_n_data_d], _T_lir],
-    norm_mode: Int, v_offsets: Arr[Fin[_n_blocks_d], np.int64],
-    w_offsets: Arr[Fin[_n_blocks_d], np.int64],
-    work_v: Arr[Fin[_n_wv_d], _T_lir], work_w: Arr[Fin[_n_ww_d], _T_lir],
-    out_norms: Arr[Fin[_n_blocks_d], Real], is_c: Const[bool],
+    norm_mode: Int, out_norms: Arr[Fin[_n_blocks_d], Real],
+    v_offsets: Arr[Fin[_n_blocks_d], np.int64] | None = None,
+    w_offsets: Arr[Fin[_n_blocks_d], np.int64] | None = None,
+    work_v: Arr[Fin[_n_wv_d], _T_lir] | None = None,
+    work_w: Arr[Fin[_n_ww_d], _T_lir] | None = None,
+    *,
+    is_c: Const[bool] = False,
 ) -> None:
     """Compute real or complex Frobenius (0) or 10-iter spectral (1) norms."""
     for b in Fin[_n_blocks_d]:
@@ -202,93 +215,95 @@ def mg_compute_block_norms_lir_kernel(
             out_norms[b] = 0.0
             continue
         base = offsets[b]
-        if norm_mode == 0:
+        if (
+            norm_mode == 0 or v_offsets is None or w_offsets is None
+            or work_v is None or work_w is None
+        ):
             s2 = 0.0
             for k in range(m * n):
                 av = abs(data[base + k])
                 s2 += av * av
             out_norms[b] = math.sqrt(s2)
-            continue
-        vo, wo, bj, bc2 = v_offsets[b], w_offsets[b], 0, -1.0
-        for j in range(n):
-            c2 = 0.0
-            for i in range(m):
-                av = abs(data[base + i * n + j])
-                c2 += av * av
-            if c2 > bc2:
-                bc2, bj = c2, j
-        if bc2 <= 1e-300:
-            out_norms[b] = 0.0
-            continue
-        for j in range(n):
-            work_v[vo + j] = 1.0 if j == bj else 0.0
-        sig = 0.0
-        for _it in range(10):
-            wn2 = 0.0
-            for i in range(m):
-                ro = base + i * n
-                acc = data[ro] * work_v[vo]
-                for j in range(1, n):
-                    acc += data[ro + j] * work_v[vo + j]
-                work_w[wo + i] = acc
-                aw = abs(acc)
-                wn2 += aw * aw
-            if wn2 <= 1e-300:
-                sig = 0.0
-                break
-            iw = 1.0 / math.sqrt(wn2)
-            for i in range(m):
-                work_w[wo + i] = work_w[wo + i] * iw
-            vn2 = 0.0
+        else:
+            vo, wo, bj, bc2 = v_offsets[b], w_offsets[b], 0, -1.0
             for j in range(n):
-                d0 = data[base + j]
-                acc = (complex(d0.real, -d0.imag) if is_c else d0) * work_w[wo]
-                for i in range(1, m):
-                    di = data[base + i * n + j]
-                    acc += (
-                        complex(di.real, -di.imag) if is_c else di
-                    ) * work_w[wo + i]
-                work_v[vo + j] = acc
-                av2 = abs(acc)
-                vn2 += av2 * av2
-            if vn2 <= 1e-300:
-                sig = 0.0
-                break
-            sig = math.sqrt(vn2)
-            iv = 1.0 / sig
+                c2 = 0.0
+                for i in range(m):
+                    av = abs(data[base + i * n + j])
+                    c2 += av * av
+                if c2 > bc2:
+                    bc2, bj = c2, j
+            if bc2 <= 1e-300:
+                out_norms[b] = 0.0
+                continue
             for j in range(n):
-                work_v[vo + j] = work_v[vo + j] * iv
-        out_norms[b] = sig
+                work_v[vo + j] = 1.0 if j == bj else 0.0
+            sig = 0.0
+            for _it in range(10):
+                wn2 = 0.0
+                for i in range(m):
+                    ro = base + i * n
+                    acc = data[ro] * work_v[vo]
+                    for j in range(1, n):
+                        acc += data[ro + j] * work_v[vo + j]
+                    work_w[wo + i] = acc
+                    aw = abs(acc)
+                    wn2 += aw * aw
+                if wn2 <= 1e-300:
+                    sig = 0.0
+                    break
+                iw = 1.0 / math.sqrt(wn2)
+                for i in range(m):
+                    work_w[wo + i] = work_w[wo + i] * iw
+                vn2 = 0.0
+                for j in range(n):
+                    d0 = data[base + j]
+                    acc = (complex(d0.real, -d0.imag) if is_c else d0) * work_w[wo]
+                    for i in range(1, m):
+                        di = data[base + i * n + j]
+                        acc += (
+                            complex(di.real, -di.imag) if is_c else di
+                        ) * work_w[wo + i]
+                    work_v[vo + j] = acc
+                    av2 = abs(acc)
+                    vn2 += av2 * av2
+                if vn2 <= 1e-300:
+                    sig = 0.0
+                    break
+                sig = math.sqrt(vn2)
+                iv = 1.0 / sig
+                for j in range(n):
+                    work_v[vo + j] = work_v[vo + j] * iv
+            out_norms[b] = sig
 
 
 @kernel(non_polyhedral=True)
 def mg_batched_leaf_topo_bfs_lir_kernel(
-    has_node_elem: Int, has_comp_ids: Int, has_straddling: Int,
     leaf_starts: Arr[Fin[_n_leaves_d], np.int64],
     leaf_ends: Arr[Fin[_n_leaves_d], np.int64],
     perm: Arr[Fin[_n_nodes_d], np.int64],
     nbr_indptr: Arr[Fin[_n_ent_d + 1], np.int32],
     nbr_indices: Arr[Fin[_n_nbr_d], np.int32],
-    node_elem: Arr[Fin[_n_nodes_d], np.int64],
-    comp_ids: Arr[Fin[_n_nodes_d], np.int64],
-    straddling_flags: Arr[Fin[_n_ent_d], np.int32],
     stamp: Arr[Fin[_n_ent_d], np.int32], ent_label: Arr[Fin[_n_ent_d], np.int32],
     ent_comp: Arr[Fin[_n_ent_d], np.int32], bfs_queue: Arr[Fin[_n_ent_d], np.int32],
     loc_ents: Arr[Fin[_n_ent_d], np.int32],
     out_sheet_id: Arr[Fin[_n_nodes_d], np.int32],
     out_leaf_n_sheets: Arr[Fin[_n_leaves_d], np.int32],
     out_is_boundary: Arr[Fin[_n_nodes_d], np.int32],
+    node_elem: Arr[Fin[_n_nodes_d], np.int64] | None = None,
+    comp_ids: Arr[Fin[_n_nodes_d], np.int64] | None = None,
+    straddling_flags: Arr[Fin[_n_ent_d], np.int32] | None = None,
 ) -> None:
     """Pure-Loopty leaf topological BFS sheet partitioner and boundary detector."""
     for b in Fin[_n_leaves_d]:
         s0, m, st, nle = leaf_starts[b], leaf_ends[b] - leaf_starts[b], b + 1, 0
         for p in range(m):
             gi = perm[s0 + p]
-            ent = node_elem[gi] if has_node_elem != 0 else gi
+            ent = node_elem[gi] if node_elem is not None else gi
             if stamp[ent] != st:
                 stamp[ent] = st
                 ent_label[ent] = -1
-                ent_comp[ent] = comp_ids[gi] if has_comp_ids != 0 else -1
+                ent_comp[ent] = comp_ids[gi] if comp_ids is not None else -1
                 loc_ents[nle] = ent
                 nle += 1
         csh = 0
@@ -306,7 +321,7 @@ def mg_batched_leaf_topo_bfs_lir_kernel(
                     en = nbr_indices[p]
                     if stamp[en] != st or ent_label[en] != -1:
                         continue
-                    if has_comp_ids != 0 and ent_comp[en] != c0:
+                    if comp_ids is not None and ent_comp[en] != c0:
                         continue
                     ent_label[en] = csh
                     bfs_queue[qt] = en
@@ -315,10 +330,13 @@ def mg_batched_leaf_topo_bfs_lir_kernel(
         out_leaf_n_sheets[b] = csh
         for p in range(m):
             gi = perm[s0 + p]
-            ent = node_elem[gi] if has_node_elem != 0 else gi
+            ent = node_elem[gi] if node_elem is not None else gi
             lbl = ent_label[ent]
             out_sheet_id[s0 + p] = lbl
-            is_b = 1 if (has_straddling != 0 and straddling_flags[ent] != 0) else 0
+            is_b = (
+                1 if (straddling_flags is not None and straddling_flags[ent] != 0)
+                else 0
+            )
             if is_b == 0:
                 for q in csr_segment_for(nbr_indptr, ent):
                     en = nbr_indices[q]
@@ -390,11 +408,12 @@ def mg_extract_leaf_curl_csr_lir_kernel(
     ws_v0: Arr[Fin[_n_raw_d], Real], ws_v1: Arr[Fin[_n_raw_d], Real],
     ws_v2: Arr[Fin[_n_raw_d], Real], aq_starts: Arr[Fin[_n_leaves_d], np.int64],
     nnz_starts: Arr[Fin[_n_leaves_d], np.int64],
-    out_aq_idx: Arr[Fin[_n_out_aq_d], np.int64],
-    out_row_counts: Arr[Fin[_n_out_aq_d], np.int64],
-    out_col_idx: Arr[Fin[_n_out_nz_d], np.int32],
-    out_v0: Arr[Fin[_n_out_nz_d], Real], out_v1: Arr[Fin[_n_out_nz_d], Real],
-    out_v2: Arr[Fin[_n_out_nz_d], Real],
+    out_aq_idx: Arr[Fin[_n_out_aq_d], np.int64] | None = None,
+    out_row_counts: Arr[Fin[_n_out_aq_d], np.int64] | None = None,
+    out_col_idx: Arr[Fin[_n_out_nz_d], np.int32] | None = None,
+    out_v0: Arr[Fin[_n_out_nz_d], Real] | None = None,
+    out_v1: Arr[Fin[_n_out_nz_d], Real] | None = None,
+    out_v2: Arr[Fin[_n_out_nz_d], Real] | None = None,
 ) -> None:
     """Pure-Loopty 2-phase heapsort-merge leaf surface-curl CSR extractor."""
     for b in Fin[_n_leaves_d]:
@@ -455,11 +474,18 @@ def mg_extract_leaf_curl_csr_lir_kernel(
             if a0 == 0.0 and a1 == 0.0 and a2 == 0.0:
                 continue
             if rid != pr:
-                if phase == 1:
+                if (
+                    phase == 1 and out_aq_idx is not None
+                    and out_row_counts is not None
+                ):
                     out_aq_idx[qb + nr] = rid
                     out_row_counts[qb + nr] = 0
                 pr, nr = rid, nr + 1
-            if phase == 1:
+            if (
+                phase == 1 and out_row_counts is not None
+                and out_col_idx is not None and out_v0 is not None
+                and out_v1 is not None and out_v2 is not None
+            ):
                 out_row_counts[qb + nr - 1] += 1
                 out_col_idx[zb + nu] = cid
                 out_v0[zb + nu] = a0

@@ -11,7 +11,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy import linalg as sla, sparse as sps
 
-from volumential.fmm._bie_common.dispatch import DUMMY_I64, as_f64, as_i32, as_i64
+from volumential.fmm._bie_common.dispatch import as_f64, as_i32, as_i64
 from volumential.fmm._omg_bie_kernels import (
     load_omg_bie_aot_helpers as _get_mg_compiled_lib,
     native_c_omg_bie_kernel as _get_mg_loopty_kernel,
@@ -737,23 +737,25 @@ class OctreeBIEMultigrid:
                 or (is_ras and self._leaf_ras_c is None)):
             return None
         d0o, d0f = self._leaf_d0_c
-        nl, oc = len(self._leaf_d0_inv), np.empty_like(r_tp)
+        oc = np.empty_like(r_tp)
+        kw: dict[str, Any] = {
+            "starts": as_i64(self._dof_leaf_starts),
+            "ends": as_i64(self._dof_leaf_ends),
+            "d0_inv_offsets": as_i64(d0o), "d0_inv_data": d0f,
+            "omega": float(w), "rhs": np.ascontiguousarray(r_tp, self.dtype),
+            "out": oc,
+        }
         if is_ras:
             assert self._leaf_ras_c is not None
             coup, pio, pif, pvo, pvf = self._leaf_ras_c
-        else:
-            coup, pio, pif, pvo, pvf = (
-                np.zeros(nl, np.int32), np.zeros(nl + 1, np.int64),
-                DUMMY_I64, d0o, d0f,
+            kw.update(
+                is_coupled=as_i32(coup), patch_idx_offsets=as_i64(pio),
+                patch_idx_data=as_i64(pif), patch_inv_offsets=as_i64(pvo),
+                patch_inv_data=pvf,
             )
         self._c_lib.call(
             "leaf_ras" if is_ras else "leaf_block_jacobi",
-            is_complex=self.is_complex, n_threads=self.config.n_threads,
-            starts=as_i64(self._dof_leaf_starts), ends=as_i64(self._dof_leaf_ends),
-            is_coupled=as_i32(coup), d0_inv_offsets=as_i64(d0o), d0_inv_data=d0f,
-            patch_idx_offsets=as_i64(pio), patch_idx_data=as_i64(pif),
-            patch_inv_offsets=as_i64(pvo), patch_inv_data=pvf,
-            omega=float(w), rhs=np.ascontiguousarray(r_tp, self.dtype), out=oc,
+            is_complex=self.is_complex, n_threads=self.config.n_threads, **kw,
         )
         return oc
 

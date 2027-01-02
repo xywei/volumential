@@ -7,7 +7,7 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from loopty import LIRSchedule, Schedule
+from loopty import LIRSchedule, Schedule, StageBundle, StageSpec
 
 from volumential._runtime.native_c_backend import (
     NativeCKernel,
@@ -171,6 +171,64 @@ _LIR_DISJOINT_WAIVE = (
 )
 
 
+_LIR_FULL_OPTS: dict[str, dict[str, bool]] = {
+    "p2p_2d_bessel": {
+        "tgt_boxes": True, "tgt_start": True, "tgt_end": True,
+        "src_start": True, "src_end": True, "pair_offs": True, "pair_src": True,
+        "qr": True, "qi": True, "dr": True, "di": True, "out_i": True,
+    },
+    "bessel2d_src": {"qr": True, "qi": True, "dr": True, "di": True},
+    "bessel2d_eval": {"out_i": True},
+    "fmm3d_src": {"qr": True, "qi": True, "dr": True, "di": True, "out_i": True},
+    "fmm3d_eval": {"c_i": True, "out_i": True},
+}
+
+
+def _make_classical_lir_bundles() -> dict[str, StageBundle]:
+    def _par(pv: str) -> Any:
+        return lambda k: Schedule(k).parallelize_disjoint(
+            pv, waive_reason=_LIR_DISJOINT_WAIVE
+        )
+
+    return {
+        nm: StageBundle.from_specs(
+            {"op": StageSpec(fn, schedules={"c": _par(pv)})},
+            name=f"volumential_cl_lir_{nm}_v023",
+            max_cache_entries=32,
+        )
+        for nm, fn, pv in _LIR_2D_KERNELS + _LIR_3D_KERNELS
+    }
+
+
+_CLASSICAL_LIR_BUNDLES: dict[str, StageBundle] = _make_classical_lir_bundles()
+
+
+@lru_cache(maxsize=128)
+def _classical_lir_stage_cached(
+    name: str, items: tuple[tuple[str, Any], ...],
+) -> Any:
+    bundle = _CLASSICAL_LIR_BUNDLES[name]
+    opt_flags = dict(items)
+    for omp, nat in ((True, True), (False, True), (False, False)):
+        try:
+            return bundle.for_params(
+                target="c",
+                compile_options={
+                    "openmp": omp, "opt_level": 3, "native": nat,
+                    "extra_flags": ("-ffast-math",), "cache": True,
+                },
+                **opt_flags,
+            )["op"]
+        except Exception:
+            continue
+    raise RuntimeError(f"Failed to compile classical LIR StageBundle {name!r}")
+
+
+def classical_lir_stage(name: str, **opt_flags: Any) -> Any:
+    """Return a compiled ``Optional[Arr]``-specialized classical LIR stage."""
+    return _classical_lir_stage_cached(name, tuple(sorted(opt_flags.items())))
+
+
 def build_classical_aot_kernels(
     target: str = "c", *,
     dtypes: tuple[tuple[str, str], ...] = (("f32", "<f4"), ("f64", "<f8")),
@@ -185,7 +243,9 @@ def build_classical_aot_kernels(
         for sub_name, sub_fn in _SPECIAL_LIR_SUBKERNELS + _LIR_2D_SUBKERNELS:
             specs[sub_name] = sub_fn.to_lir().kernel
         for kind_name, fn, par_var in _LIR_2D_KERNELS + _LIR_3D_KERNELS:
-            lk = fn.to_lir().kernel
+            opt_kw = _LIR_FULL_OPTS.get(kind_name)
+            sp_fn = fn.specialize(**opt_kw) if opt_kw else fn
+            lk = sp_fn.to_lir().kernel
             specs[f"classical_{kind_name}_f64"] = (
                 LIRSchedule(lk).parallelize_disjoint(
                     par_var, waive_reason=_LIR_DISJOINT_WAIVE

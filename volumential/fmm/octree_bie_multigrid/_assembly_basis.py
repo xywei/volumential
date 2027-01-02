@@ -461,22 +461,14 @@ def _stage0_and_1a(st: SimpleNamespace) -> None:
             cidc = as_i64(st.surface_component_ids) if has_cid else None
             sf32 = as_i32(sflags) if sflags is not None else None
             ws_e = np.zeros(nent, np.int32)
-            lib_b.call(
-                "batched_leaf_topo_bfs",
-                has_node_elem=int(nec is not None),
-                has_comp_ids=int(cidc is not None),
-                has_straddling=int(sf32 is not None),
+            lib_b.topo_bfs(
                 leaf_starts=as_i64(tree.leaf_starts),
                 leaf_ends=as_i64(tree.leaf_ends), perm=perm_c,
                 nbr_indptr=as_i32(en_ip),
                 nbr_indices=(
                     as_i32(en_ix) if en_ix.size > 0 else np.zeros(1, np.int32)
                 ),
-                node_elem=nec if nec is not None else perm_c,
-                comp_ids=cidc if cidc is not None else perm_c,
-                straddling_flags=(
-                    sf32 if sf32 is not None else np.zeros(nent, np.int32)
-                ),
+                node_elem=nec, comp_ids=cidc, straddling_flags=sf32,
                 stamp=ws_e, ent_label=np.empty(nent, np.int32),
                 ent_comp=np.empty(nent, np.int32),
                 bfs_queue=np.empty(nent, np.int32),

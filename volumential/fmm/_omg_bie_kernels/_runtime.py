@@ -3,20 +3,18 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Iterator
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from loopty import Schedule
+from loopty import Schedule, StageBundle, StageSpec
 from loopty.runtime import set_num_threads as _loopty_set_num_threads
 
 from volumential.fmm._bie_common.dispatch import (
-    DUMMY_I32,
     as_f64,
     as_rc,
-    compile_stage_bundle,
     thread_scope,
 )
 from volumential.fmm._omg_bie_kernels import (
@@ -30,10 +28,9 @@ EXTERNAL_C_HELPER_RATIONALE: dict[str, str] = {}
 _OMG_EXT_C_SOURCE: str = ""
 _ZERO_AINV_9 = np.zeros(9, dtype=np.float64)
 _CHUNK_PAIRS, _CHUNK_SCALAR, _SMALL_K, _SMALL_RAS = 64, 256, 24, 12
-_LOCK = threading.RLock()
-_STATE: dict[str, Any] = {
-    "b_init": False, "bundle": None, "f_init": False, "fac": None,
-}
+_OMG_EXTRA_FLAGS: tuple[str, ...] = (
+    "-funroll-loops", "-fno-math-errno", "-fno-trapping-math",
+)
 
 
 def _omg_ext_func_specs() -> tuple[dict[str, Any], ...]:
@@ -125,42 +122,180 @@ _LIR_SPECS: dict[str, tuple[Any, bool, bool, str | None, str]] = {
 _OMG_LIR_KERNELS: dict[str, Any] = {k: v[0] for k, v in _LIR_SPECS.items()}
 
 
-def _build_omg_stage_schedules() -> dict[str, Schedule]:
-    stages: dict[str, Schedule] = {}
+_OPT_FULL_DEFAULTS: dict[str, dict[str, Any]] = {
+    "compute_block_norms": {
+        "v_offsets": True, "w_offsets": True, "work_v": True, "work_w": True,
+    },
+    "batched_leaf_topo_bfs": {
+        "node_elem": True, "comp_ids": True, "straddling_flags": True,
+    },
+    "extract_leaf_curl_csr": {
+        "out_aq_idx": True, "out_row_counts": True, "out_col_idx": True,
+        "out_v0": True, "out_v1": True, "out_v2": True,
+    },
+    "project_leaf_list1": {
+        "d_indptr": True, "d_indices": True, "d_data": True,
+        "fine_l1_offsets": True, "fine_l1_out": True,
+    },
+    "project_vec_leaf_list1": {
+        "d_indptr": True, "d_indices": True, "d_data": True,
+        "fine_l1_offsets": True, "fine_l1_out": True,
+    },
+}
+
+
+def _proj_l1_stage(base: str, ic: bool, use_d: bool, use_f: bool) -> str:
+    suf = "" if (use_d and use_f) else f"_d{int(use_d)}f{int(use_f)}"
+    return f"{base}{suf}{'_c16' if ic else ''}"
+
+
+def _bfs_stage(has_e: bool, has_c: bool) -> str:
+    return (
+        "batched_leaf_topo_bfs"
+        if (has_e and has_c)
+        else f"batched_leaf_topo_bfs_e{int(has_e)}c{int(has_c)}"
+    )
+
+
+def _iter_omg_stage_specs() -> list[tuple[str, Any, str | None, str]]:
+    items: list[tuple[str, Any, str | None, str]] = []
     for name, (base, is_poly, has_isc, lv, reason) in _LIR_SPECS.items():
         variants = (
             (("", np.dtype("<f8"), False), ("_c16", np.dtype("<c16"), True))
             if is_poly else (("", None, False),)
         )
+        opt_kw = _OPT_FULL_DEFAULTS.get(name, {})
         for suf, dt, ic in variants:
-            k = (
-                base.specialize(T_lir=dt, **({"is_c": ic} if has_isc else {}))
-                if dt is not None else base
-            )
-            sc = Schedule(k)
-            stages[f"{name}{suf}"] = (
-                sc.schedule_dynamic(lv, policy="guided", waive_reason=reason)
-                if lv is not None else sc
-            )
-    return stages
+            sp_kw = {
+                **({"T_lir": dt} if dt is not None else {}),
+                **({"is_c": ic} if has_isc else {}),
+                **opt_kw,
+            }
+            k = base.specialize(**sp_kw) if sp_kw else base
+            items.append((f"{name}{suf}", k, lv, reason))
+    for suf, dt, ic in (
+        ("", np.dtype("<f8"), False), ("_c16", np.dtype("<c16"), True)
+    ):
+        kf = _le.mg_compute_block_norms_lir_kernel.specialize(
+            T_lir=dt, is_c=ic, v_offsets=None, w_offsets=None,
+            work_v=None, work_w=None,
+        )
+        items.append((
+            f"compute_block_norms_frob{suf}", kf, "b", "disjoint block workspaces",
+        ))
+    kc = _le.mg_extract_leaf_curl_csr_lir_kernel.specialize(
+        out_aq_idx=None, out_row_counts=None, out_col_idx=None,
+        out_v0=None, out_v1=None, out_v2=None,
+    )
+    items.append(("extract_leaf_curl_csr_count", kc, "b", "disjoint leaf slices"))
+    for use_d, use_f in ((True, False), (False, True), (False, False)):
+        opt_p = {
+            "d_indptr": True if use_d else None,
+            "d_indices": True if use_d else None,
+            "d_data": True if use_d else None,
+            "fine_l1_offsets": True if use_f else None,
+            "fine_l1_out": True if use_f else None,
+        }
+        for base_nm, base_k, dt, ic in (
+            ("project_leaf_list1", _lp.mg_project_leaf_list1_lir_kernel,
+             np.dtype("<f8"), False),
+            ("project_leaf_list1", _lp.mg_project_leaf_list1_lir_kernel,
+             np.dtype("<c16"), True),
+            ("project_vec_leaf_list1", _lp.mg_project_vec_leaf_list1_lir_kernel,
+             None, False),
+        ):
+            sp_kw = {
+                **({"T_lir": dt, "is_c": ic} if dt is not None else {}),
+                **opt_p,
+            }
+            items.append((
+                _proj_l1_stage(base_nm, ic, use_d, use_f),
+                base_k.specialize(**sp_kw),
+                "loc_p",
+                "disjoint pair/diag outputs",
+            ))
+    for has_e, has_c in ((True, False), (False, True), (False, False)):
+        kb = _le.mg_batched_leaf_topo_bfs_lir_kernel.specialize(
+            node_elem=True if has_e else None,
+            comp_ids=True if has_c else None,
+            straddling_flags=True if has_e else None,
+        )
+        items.append((_bfs_stage(has_e, has_c), kb, None, ""))
+    return items
 
 
+def _build_omg_stage_schedules() -> dict[str, Schedule]:
+    return {
+        nm: (
+            Schedule(k).schedule_dynamic(lv, policy="guided", waive_reason=reason)
+            if lv is not None else Schedule(k)
+        )
+        for nm, k, lv, reason in _iter_omg_stage_specs()
+    }
+
+
+def _ident_sched(k: Any) -> Schedule:
+    return Schedule(k)
+
+
+def _make_omg_main_bundle() -> StageBundle:
+    def _sched(lv: str | None, reason: str) -> Any:
+        return (
+            (lambda k: Schedule(k).schedule_dynamic(
+                lv, policy="guided", waive_reason=reason
+            ))
+            if lv is not None else _ident_sched
+        )
+
+    specs = {
+        nm: StageSpec(k, schedules={"c": _sched(lv, reason)})
+        for nm, k, lv, reason in _iter_omg_stage_specs()
+    }
+    return StageBundle.from_specs(
+        specs, name="volumential_omg_bie_v023", max_cache_entries=4,
+    )
+
+
+_OMG_MAIN_BUNDLE: StageBundle = _make_omg_main_bundle()
+_OMG_BFS_BUNDLE: StageBundle = StageBundle.from_specs(
+    {"op": StageSpec(_le.mg_batched_leaf_topo_bfs_lir_kernel)},
+    name="volumential_omg_bfs_v023",
+    max_cache_entries=16,
+)
+
+
+def _for_target_omg(bundle: StageBundle) -> Any | None:
+    for omp, nat in ((True, True), (False, True), (False, False)):
+        try:
+            return bundle.for_target(
+                "c", openmp=omp, opt_level=3, native=nat,
+                extra_flags=_OMG_EXTRA_FLAGS, cache=True,
+            )
+        except Exception:
+            continue
+    return None
+
+
+def _for_params_omg(bundle: StageBundle, **params: Any) -> Any | None:
+    for omp, nat in ((True, True), (False, True), (False, False)):
+        try:
+            return bundle.for_params(
+                target="c",
+                compile_options={
+                    "openmp": omp, "opt_level": 3, "native": nat,
+                    "extra_flags": _OMG_EXTRA_FLAGS, "cache": True,
+                },
+                **params,
+            )
+        except Exception:
+            continue
+    return None
+
+
+@lru_cache(maxsize=1)
 def load_omg_bie_stage_bundle() -> Any | None:
     """Compile (once, 1 ``cc`` call, disk-cached) the OMG ``StageBundle``."""
-    if not _STATE["b_init"]:
-        with _LOCK:
-            if not _STATE["b_init"]:
-                _STATE["bundle"], _ = compile_stage_bundle(
-                    _build_omg_stage_schedules(),
-                    name="volumential_omg_bie_v021_c8g5",
-                    extra_flags=(
-                        "-funroll-loops", "-fno-math-errno",
-                        "-fno-trapping-math",
-                    ),
-                    use_from_stages=True,
-                )
-                _STATE["b_init"] = True
-    return _STATE["bundle"]
+    return _for_target_omg(_OMG_MAIN_BUNDLE)
 
 
 def _sn(base: str, ic: bool) -> str:
@@ -255,6 +390,38 @@ class OmgBieHelperLibrary:
             for p0 in range(0, n, chunk):
                 fn(**{key: p0, "n_chunk": min(chunk, n - p0)}, **kw)
 
+    def topo_bfs(
+        self, *, node_elem: np.ndarray | None = None,
+        comp_ids: np.ndarray | None = None,
+        straddling_flags: np.ndarray | None = None,
+        n_threads: int = 0, **kw: Any,
+    ) -> None:
+        """Run leaf topological BFS via ``Optional[Arr]`` specialization."""
+        has_e = node_elem is not None
+        has_c = comp_ids is not None
+        has_s = straddling_flags is not None
+        if has_e == has_s:
+            fn = self._bundle[_bfs_stage(has_e, has_c)]
+        else:
+            compiled = _for_params_omg(
+                _OMG_BFS_BUNDLE,
+                node_elem=True if has_e else None,
+                comp_ids=True if has_c else None,
+                straddling_flags=True if has_s else None,
+            )
+            if compiled is None:
+                raise RuntimeError("Failed to compile OMG-BIE topo BFS StageBundle")
+            fn = compiled["op"]
+        opt_kw = {
+            k: v for k, v in (
+                ("node_elem", node_elem), ("comp_ids", comp_ids),
+                ("straddling_flags", straddling_flags),
+            )
+            if v is not None
+        }
+        with thread_scope(int(n_threads)):
+            fn(**kw, **opt_kw)
+
     def norms(
         self, nrows: np.ndarray, ncols: np.ndarray, offsets: np.ndarray,
         data: np.ndarray, mode: int, out: np.ndarray, n_threads: int = 0,
@@ -264,22 +431,26 @@ class OmgBieHelperLibrary:
         if nb <= 0:
             return
         ic = bool(np.iscomplexobj(data))
+        if int(mode) == 0:
+            self.call(
+                "compute_block_norms_frob", is_complex=ic, n_threads=n_threads,
+                nrows=nrows, ncols=ncols, offsets=offsets[:nb], data=data,
+                norm_mode=0, out_norms=out[:nb],
+            )
+            return
         dt = _dt(ic)
         vo, wo = np.zeros(nb, np.int64), np.zeros(nb, np.int64)
-        if int(mode) == 0:
-            wv, ww = np.empty(1, dt), np.empty(1, dt)
-        else:
-            nrp, ncp = np.maximum(nrows, 0), np.maximum(ncols, 0)
-            if nb > 1:
-                np.cumsum(ncp[:-1], out=vo[1:])
-                np.cumsum(nrp[:-1], out=wo[1:])
-            wv = np.empty(max(1, int(np.sum(ncp))), dt)
-            ww = np.empty(max(1, int(np.sum(nrp))), dt)
+        nrp, ncp = np.maximum(nrows, 0), np.maximum(ncols, 0)
+        if nb > 1:
+            np.cumsum(ncp[:-1], out=vo[1:])
+            np.cumsum(nrp[:-1], out=wo[1:])
+        wv = np.empty(max(1, int(np.sum(ncp))), dt)
+        ww = np.empty(max(1, int(np.sum(nrp))), dt)
         self.call(
             "compute_block_norms", is_complex=ic, n_threads=n_threads,
             nrows=nrows, ncols=ncols, offsets=offsets[:nb], data=data,
-            norm_mode=int(mode), v_offsets=vo, w_offsets=wo, work_v=wv,
-            work_w=ww, out_norms=out[:nb],
+            norm_mode=int(mode), out_norms=out[:nb], v_offsets=vo, w_offsets=wo,
+            work_v=wv, work_w=ww,
         )
 
     def proj_l1(
@@ -292,7 +463,8 @@ class OmgBieHelperLibrary:
         xyz_p: np.ndarray, nrm_p: np.ndarray, w_p: np.ndarray,
         sw_p: np.ndarray, isw_p: np.ndarray, q_flat: np.ndarray,
         q_offsets: np.ndarray, leaf_ranks: np.ndarray,
-        d_indptr: np.ndarray, d_indices: np.ndarray, d_data: np.ndarray,
+        d_indptr: np.ndarray | None, d_indices: np.ndarray | None,
+        d_data: np.ndarray | None,
         has_delta: bool, diag_offsets: np.ndarray, diag_out: np.ndarray,
         store_fine_l1: bool, fine_l1_offsets: np.ndarray | None,
         fine_l1_out: np.ndarray | None, list1_out: np.ndarray,
@@ -306,39 +478,53 @@ class OmgBieHelperLibrary:
         dt, nc = _dt(ic), (d if is_vec else 1)
         mnsd = max(nc, nc * int(np.max(leaf_ends - leaf_starts)))
         ch = min(npi, _CHUNK_PAIRS if is_vec else _CHUNK_SCALAR)
-        self.run_chunks(
-            "project_vec_leaf_list1" if is_vec else "project_leaf_list1",
-            npi, ch, n_threads, "pair_start", is_complex=ic, dim=d,
-            family_code=int(family_code), param=float(param), mu=float(mu),
-            nu=float(nu), alpha=_sv(alpha, ic), beta=_sv(beta, ic),
-            gamma=_sv(gamma, ic), rank1_alpha=float(rank1_alpha),
-            use_weight_scaling=int(use_weight_scaling), a_inv=ainv9(a_inv),
-            aniso_pref=float(aniso_pref), k_tbl=OMG_BESSEL_K_TABLE,
-            has_nrm=1, has_delta_csr=int(has_delta), has_diag_out=1,
-            store_fine_l1=int(store_fine_l1), max_nsd=mnsd,
-            list1_tgt=list1_tgt, list1_src=list1_src,
-            leaf_starts=leaf_starts, leaf_ends=leaf_ends, xyz_p=xyz_p,
-            nrm_p=nrm_p, w_p=w_p, sw_p=sw_p, isw_p=isw_p,
-            q_flat=q_flat.ravel(), q_offsets=q_offsets, leaf_ranks=leaf_ranks,
-            d_indptr=d_indptr,
-            d_indices=d_indices if d_indices.size > 0 else DUMMY_I32,
-            d_data=as_rc(d_data, ic) if d_data.size > 0 else np.empty(1, dt),
-            diag_offsets=diag_offsets, diag_out=diag_out.ravel(),
-            fine_l1_offsets=(
-                fine_l1_offsets if (store_fine_l1 and fine_l1_offsets is not None)
-                else list1_tgt
-            ),
-            fine_l1_out=(
-                fine_l1_out.ravel() if (store_fine_l1 and fine_l1_out is not None)
-                else np.empty(1, dt)
-            ),
-            mrow_ws=np.empty(ch * nc * mnsd, dt),
-            trow_ws=np.empty(ch * nc * rp, dt), list1_out=list1_out,
+        use_d = bool(
+            has_delta and d_indptr is not None and d_indices is not None
+            and d_data is not None and d_indices.size > 0 and d_data.size > 0
         )
+        use_f = bool(
+            store_fine_l1 and fine_l1_offsets is not None
+            and fine_l1_out is not None
+        )
+        opt_kw: dict[str, Any] = {}
+        if use_d:
+            assert d_indptr is not None and d_indices is not None
+            assert d_data is not None
+            opt_kw["d_indptr"] = d_indptr
+            opt_kw["d_indices"] = d_indices
+            opt_kw["d_data"] = as_rc(d_data, ic)
+        if use_f:
+            assert fine_l1_offsets is not None and fine_l1_out is not None
+            opt_kw["fine_l1_offsets"] = fine_l1_offsets
+            opt_kw["fine_l1_out"] = fine_l1_out.ravel()
+        base_nm = "project_vec_leaf_list1" if is_vec else "project_leaf_list1"
+        fn = self._bundle[_proj_l1_stage(base_nm, ic, use_d, use_f)]
+        common_kw = {
+            "dim": d, "family_code": int(family_code), "param": float(param),
+            "mu": float(mu), "nu": float(nu), "alpha": _sv(alpha, ic),
+            "beta": _sv(beta, ic), "gamma": _sv(gamma, ic),
+            "rank1_alpha": float(rank1_alpha),
+            "use_weight_scaling": int(use_weight_scaling),
+            "a_inv": ainv9(a_inv), "aniso_pref": float(aniso_pref),
+            "k_tbl": OMG_BESSEL_K_TABLE, "has_nrm": 1, "has_diag_out": 1,
+            "max_nsd": mnsd, "list1_tgt": list1_tgt, "list1_src": list1_src,
+            "leaf_starts": leaf_starts, "leaf_ends": leaf_ends, "xyz_p": xyz_p,
+            "nrm_p": nrm_p, "w_p": w_p, "sw_p": sw_p, "isw_p": isw_p,
+            "q_flat": q_flat.ravel(), "q_offsets": q_offsets,
+            "leaf_ranks": leaf_ranks, "diag_offsets": diag_offsets,
+            "diag_out": diag_out.ravel(),
+            "mrow_ws": np.empty(ch * nc * mnsd, dt),
+            "trow_ws": np.empty(ch * nc * rp, dt),
+            "list1_out": list1_out, **opt_kw,
+        }
+        with thread_scope(int(n_threads)):
+            for p0 in range(0, npi, ch):
+                fn(pair_start=p0, n_chunk=min(ch, npi - p0), **common_kw)
 
     def _run_lu_lir(
-        self, stage: str, ic: bool, n: int, szv: np.ndarray, osv: np.ndarray,
-        oev: np.ndarray, io: np.ndarray, oo: np.ndarray, inm: np.ndarray,
+        self, stage: str, ic: bool, n: int, szv: np.ndarray,
+        osv: np.ndarray | None, oev: np.ndarray | None,
+        io: np.ndarray, oo: np.ndarray, inm: np.ndarray,
         outa: np.ndarray, flags: np.ndarray, sym: int, nt: int,
         nrp: np.ndarray | None = None,
     ) -> None:
@@ -347,24 +533,24 @@ class OmgBieHelperLibrary:
         fn = self._bundle[_sn(stage, ic)]
         with thread_scope(int(nt)):
             for b0, b1 in _chunks(nnp if nrp is None else (nnp + nrp), 1024 * 1024):
-                fn(
-                    blk_start=b0, n_chunk=b1 - b0, blk_sizes=szv,
-                    own_starts=osv, own_ends=oev, in_offsets=io[:n],
-                    out_offsets=oo[:n], ws_in_offsets=_ws_offs(nnp, b0, b1),
-                    ws_out_offsets=(
-                        np.zeros(b1 - b0, np.int64) if nrp is None
-                        else _ws_offs(nrp, b0, b1)
-                    ),
-                    ws_piv_offsets=_ws_offs(szp, b0, b1), in_mats=inm.ravel(),
-                    lu_work=np.empty(max(1, int(np.sum(nnp[b0:b1]))), dt),
-                    rhs_work=(
-                        np.empty(1, dt) if nrp is None
-                        else np.empty(max(1, int(np.sum(nrp[b0:b1]))), dt)
-                    ),
-                    piv_work=np.empty(max(1, int(np.sum(szp[b0:b1]))), np.int64),
-                    out_arr=outa.ravel(), status_flags=flags[:n],
-                    symmetrize=int(sym),
-                )
+                kw: dict[str, Any] = {
+                    "blk_start": b0, "n_chunk": b1 - b0, "blk_sizes": szv,
+                    "in_offsets": io[:n], "out_offsets": oo[:n],
+                    "ws_in_offsets": _ws_offs(nnp, b0, b1),
+                    "ws_piv_offsets": _ws_offs(szp, b0, b1),
+                    "in_mats": inm.ravel(),
+                    "lu_work": np.empty(max(1, int(np.sum(nnp[b0:b1]))), dt),
+                    "piv_work": np.empty(max(1, int(np.sum(szp[b0:b1]))), np.int64),
+                    "out_arr": outa.ravel(), "status_flags": flags[:n],
+                    "symmetrize": int(sym),
+                }
+                if nrp is not None:
+                    assert osv is not None and oev is not None
+                    kw["own_starts"] = osv
+                    kw["own_ends"] = oev
+                    kw["ws_out_offsets"] = _ws_offs(nrp, b0, b1)
+                    kw["rhs_work"] = np.empty(max(1, int(np.sum(nrp[b0:b1]))), dt)
+                fn(**kw)
 
     def mg_batch_invert_blocks_f64(
         self, nb: int, sizes: Any, offs: Any, in_b: Any, out_i: Any, flags: Any,
@@ -403,7 +589,7 @@ class OmgBieHelperLibrary:
             flags[:nb] = _status_flags(info, o3)
             return
         self._run_lu_lir(
-            "batch_invert_blocks", ic, nb, szv, szv, szv, offs, offs, in_b,
+            "batch_invert_blocks", ic, nb, szv, None, None, offs, offs, in_b,
             out_i, flags, sym, nt,
         )
 
@@ -491,15 +677,11 @@ class OmgBieHelperLibrary:
         return float(np.max(obm))
 
 
+@lru_cache(maxsize=1)
 def load_omg_bie_aot_helpers() -> OmgBieHelperLibrary | None:
     """Compile (once, disk-cached) and return the pure-Loopty OMG facade."""
-    if not _STATE["f_init"]:
-        with _LOCK:
-            if not _STATE["f_init"]:
-                b = load_omg_bie_stage_bundle()
-                _STATE["fac"] = OmgBieHelperLibrary(b) if b is not None else None
-                _STATE["f_init"] = True
-    return _STATE["fac"]
+    b = load_omg_bie_stage_bundle()
+    return OmgBieHelperLibrary(b) if b is not None else None
 
 
 def omg_bie_aot_helpers_available() -> bool:

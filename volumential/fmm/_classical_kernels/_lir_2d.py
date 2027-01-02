@@ -37,142 +37,154 @@ _Ipo, _Ipr = _A[_F[_n_po2], Int], _A[_F[_n_pr2], Int]
 
 
 @kernel(non_polyhedral=True)
-def _cl_p2p_2d_bessel_range_sub(
-    is_helm: Int, nd: Int, has_chg: Int, has_dip: Int, pg: Int, kr: Real, ki: Real,
-    sc_r: Real, sc_i: Real, t0: Int, t1: Int, s0: Int, s1: Int, n_src: Int,
-    n_tgt: Int, tx: _Rt, ty: _Rt, sx: _Rs, sy: _Rs, qr: _Rd, qi: _Rdi,
-    dr: _Rdp, di: _Rdpi, k_tbl: _K68, h_s2: _H28, h_ws: _H28,
-    out_r: _Ro, out_i: _Roi,
+def lir_p2p_2d_bessel(
+    is_helm: Int, nd: Int, pg: Int, kr: Real, ki: Real,
+    sc_r: Real, sc_i: Real, n_work: Int, n_src: Int, n_tgt: Int,
+    tx: _Rt, ty: _Rt, sx: _Rs, sy: _Rs, k_tbl: _K68, h_s2: _H28, h_ws: _H28,
+    out_r: _Ro,
+    tgt_boxes: _Itb | None = None, tgt_start: _Ibx | None = None,
+    tgt_end: _Ibx | None = None, src_start: _Ibx | None = None,
+    src_end: _Ibx | None = None, pair_offs: _Ipo | None = None,
+    pair_src: _Ipr | None = None,
+    qr: _Rd | None = None, qi: _Rdi | None = None,
+    dr: _Rdp | None = None, di: _Rdpi | None = None,
+    out_i: _Roi | None = None,
 ) -> None:
-    """Evaluate 2D Yukawa/Helmholtz P2P over ``[t0, t1) x [s0, s1)``."""
+    """Unified 2D Yukawa/Helmholtz direct and ragged box-list P2P."""
     k2r, k2i = kr * kr - ki * ki, 2.0 * kr * ki
     k3r, k3i = k2r * kr - k2i * ki, k2r * ki + k2i * kr
     nc = 1 if pg == 1 else (3 if pg == 2 else 6)
     sgn_h = -1.0 if is_helm != 0 else 1.0
-    k01 = local_scratch((Fin[2],), dtype=Real)
-    h01 = local_scratch((Fin[4],), dtype=Real)
-    ar = local_scratch((Fin[6],), dtype=Real)
-    ai = local_scratch((Fin[6],), dtype=Real)
-    for d in range(nd):
-        ob = d * 6 * n_tgt
-        for i in range(t0, t1):
-            txi, tyi = tx[i], ty[i]
-            for c0 in range(nc):
-                ar[c0] = 0.0
-                ai[c0] = 0.0
-            for j in range(s0, s1):
-                dx, dy = txi - sx[j], tyi - sy[j]
-                r2 = dx * dx + dy * dy
-                if r2 == 0.0:
-                    continue
-                r = math.sqrt(r2)
-                ir, ir2, zr, zi = 1.0 / r, 1.0 / r2, kr * r, ki * r
-                h0r, h0i, h1r, h1i = 0.0, 0.0, 0.0, 0.0
-                if is_helm == 0:
-                    _cl_bessel_k01_sub(zr, k_tbl, k01)
-                    h0r, h1r = k01[0], k01[1]
-                else:
-                    _cl_hankel1_01_sub(zr, zi, h_s2, h_ws, h01)
-                    h0r, h0i, h1r, h1i = h01[0], h01[1], h01[2], h01[3]
-                a1r = -(kr * h1r - ki * h1i) * ir
-                a1i = -(kr * h1i + ki * h1r) * ir
-                iz2 = 1.0 / (zr * zr + zi * zi)
-                izr, izi = zr * iz2, -zi * iz2
-                h2r = 2.0 * (izr * h1r - izi * h1i) + sgn_h * h0r
-                h2i = 2.0 * (izr * h1i + izi * h1r) + sgn_h * h0i
-                a2r = (k2r * h2r - k2i * h2i) * ir2
-                a2i = (k2r * h2i + k2i * h2r) * ir2
-                if has_chg != 0:
-                    qjr = qr[d * n_src + j]
-                    qji = qi[d * n_src + j] if is_helm != 0 else 0.0
-                    ar[0] += qjr * h0r - qji * h0i
-                    ai[0] += qjr * h0i + qji * h0r
-                    if pg >= 2:
-                        c1r = qjr * a1r - qji * a1i
-                        c1i = qjr * a1i + qji * a1r
-                        ar[1] += c1r * dx
-                        ai[1] += c1i * dx
-                        ar[2] += c1r * dy
-                        ai[2] += c1i * dy
-                        if pg == 3:
-                            c2r = qjr * a2r - qji * a2i
-                            c2i = qjr * a2i + qji * a2r
-                            ar[3] += c1r + c2r * dx * dx
-                            ai[3] += c1i + c2i * dx * dx
-                            ar[4] += c2r * dx * dy
-                            ai[4] += c2i * dx * dy
-                            ar[5] += c1r + c2r * dy * dy
-                            ai[5] += c1i + c2i * dy * dy
-                if has_dip != 0:
-                    jb = d * 2 * n_src + j
-                    pxr, pyr = dr[jb], dr[jb + n_src]
-                    pxi = di[jb] if is_helm != 0 else 0.0
-                    pyi = di[jb + n_src] if is_helm != 0 else 0.0
-                    alr, ali = pxr * dx + pyr * dy, pxi * dx + pyi * dy
-                    ar[0] -= a1r * alr - a1i * ali
-                    ai[0] -= a1r * ali + a1i * alr
-                    if pg >= 2:
-                        a2ar = a2r * alr - a2i * ali
-                        a2ai = a2r * ali + a2i * alr
-                        ar[1] -= (a1r * pxr - a1i * pxi) + a2ar * dx
-                        ai[1] -= (a1r * pxi + a1i * pxr) + a2ai * dx
-                        ar[2] -= (a1r * pyr - a1i * pyi) + a2ar * dy
-                        ai[2] -= (a1r * pyi + a1i * pyr) + a2ai * dy
-                    if pg == 3:
-                        h3r = 4.0 * (izr * h2r - izi * h2i) + sgn_h * h1r
-                        h3i = 4.0 * (izr * h2i + izi * h2r) + sgn_h * h1i
-                        ir3 = ir2 * ir
-                        a3r = -(k3r * h3r - k3i * h3i) * ir3
-                        a3i = -(k3r * h3i + k3i * h3r) * ir3
-                        a3ar = a3r * alr - a3i * ali
-                        a3ai = a3r * ali + a3i * alr
-                        txxr, txxi = alr + 2.0 * pxr * dx, ali + 2.0 * pxi * dx
-                        txyr, txyi = pxr * dy + pyr * dx, pxi * dy + pyi * dx
-                        tyyr, tyyi = alr + 2.0 * pyr * dy, ali + 2.0 * pyi * dy
-                        ar[3] -= (a2r * txxr - a2i * txxi) + a3ar * dx * dx
-                        ai[3] -= (a2r * txxi + a2i * txxr) + a3ai * dx * dx
-                        ar[4] -= (a2r * txyr - a2i * txyi) + a3ar * dx * dy
-                        ai[4] -= (a2r * txyi + a2i * txyr) + a3ai * dx * dy
-                        ar[5] -= (a2r * tyyr - a2i * tyyi) + a3ar * dy * dy
-                        ai[5] -= (a2r * tyyi + a2i * tyyr) + a3ai * dy * dy
-            for c in range(nc):
-                vr, vi = ar[c], ai[c]
-                out_r[ob + c * n_tgt + i] += sc_r * vr - sc_i * vi
-                if is_helm != 0:
-                    out_i[ob + c * n_tgt + i] += sc_r * vi + sc_i * vr
-
-
-@kernel(non_polyhedral=True)
-def lir_p2p_2d_bessel(
-    is_helm: Int, is_direct: Int, nd: Int, has_chg: Int, has_dip: Int, pg: Int,
-    kr: Real, ki: Real, sc_r: Real, sc_i: Real, n_work: Int, n_src: Int, n_tgt: Int,
-    tgt_boxes: _Itb, tgt_start: _Ibx, tgt_end: _Ibx, src_start: _Ibx,
-    src_end: _Ibx, pair_offs: _Ipo, pair_src: _Ipr, tx: _Rt, ty: _Rt, sx: _Rs,
-    sy: _Rs, qr: _Rd, qi: _Rdi, dr: _Rdp, di: _Rdpi, k_tbl: _K68, h_s2: _H28,
-    h_ws: _H28, out_r: _Ro, out_i: _Roi,
-) -> None:
-    """Unified 2D Yukawa/Helmholtz direct and ragged box-list P2P."""
     for bi in range(n_work):
-        if is_direct != 0:
-            _cl_p2p_2d_bessel_range_sub(
-                is_helm, nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i, bi, bi + 1,
-                0, n_src, n_src, n_tgt, tx, ty, sx, sy, qr, qi, dr, di, k_tbl,
-                h_s2, h_ws, out_r, out_i,
-            )
-        else:
+        k01 = local_scratch((Fin[2],), dtype=Real)
+        h01 = local_scratch((Fin[4],), dtype=Real)
+        ar = local_scratch((Fin[6],), dtype=Real)
+        ai = local_scratch((Fin[6],), dtype=Real)
+        if (
+            tgt_boxes is not None and tgt_start is not None
+            and tgt_end is not None and src_start is not None
+            and src_end is not None and pair_offs is not None
+            and pair_src is not None
+        ):
             tb = tgt_boxes[bi]
             t0, t1 = tgt_start[tb], tgt_end[tb]
-            if t1 <= t0:
-                continue
-            for ki_i in range(pair_offs[bi], pair_offs[bi + 1]):
+            kp0, kp1 = pair_offs[bi], pair_offs[bi + 1]
+        else:
+            t0, t1 = bi, bi + 1
+            kp0, kp1 = 0, 1
+        if t1 <= t0:
+            continue
+        for ki_i in range(kp0, kp1):
+            if (
+                src_start is not None and src_end is not None
+                and pair_src is not None
+            ):
                 sb = pair_src[ki_i]
                 s0, s1 = src_start[sb], src_end[sb]
-                if s1 > s0:
-                    _cl_p2p_2d_bessel_range_sub(
-                        is_helm, nd, has_chg, has_dip, pg, kr, ki, sc_r, sc_i,
-                        t0, t1, s0, s1, n_src, n_tgt, tx, ty, sx, sy, qr, qi,
-                        dr, di, k_tbl, h_s2, h_ws, out_r, out_i,
-                    )
+            else:
+                s0, s1 = 0, n_src
+            if s1 <= s0:
+                continue
+            for d in range(nd):
+                ob = d * 6 * n_tgt
+                for i in range(t0, t1):
+                    txi, tyi = tx[i], ty[i]
+                    for c0 in range(nc):
+                        ar[c0] = 0.0
+                        ai[c0] = 0.0
+                    for j in range(s0, s1):
+                        dx, dy = txi - sx[j], tyi - sy[j]
+                        r2 = dx * dx + dy * dy
+                        if r2 == 0.0:
+                            continue
+                        r = math.sqrt(r2)
+                        ir, ir2, zr, zi = 1.0 / r, 1.0 / r2, kr * r, ki * r
+                        h0r, h0i, h1r, h1i = 0.0, 0.0, 0.0, 0.0
+                        if is_helm == 0:
+                            _cl_bessel_k01_sub(zr, k_tbl, k01)
+                            h0r, h1r = k01[0], k01[1]
+                        else:
+                            _cl_hankel1_01_sub(zr, zi, h_s2, h_ws, h01)
+                            h0r, h0i, h1r, h1i = h01[0], h01[1], h01[2], h01[3]
+                        a1r = -(kr * h1r - ki * h1i) * ir
+                        a1i = -(kr * h1i + ki * h1r) * ir
+                        iz2 = 1.0 / (zr * zr + zi * zi)
+                        izr, izi = zr * iz2, -zi * iz2
+                        h2r = 2.0 * (izr * h1r - izi * h1i) + sgn_h * h0r
+                        h2i = 2.0 * (izr * h1i + izi * h1r) + sgn_h * h0i
+                        a2r = (k2r * h2r - k2i * h2i) * ir2
+                        a2i = (k2r * h2i + k2i * h2r) * ir2
+                        if qr is not None:
+                            qjr = qr[d * n_src + j]
+                            qji = (
+                                qi[d * n_src + j]
+                                if (is_helm != 0 and qi is not None) else 0.0
+                            )
+                            ar[0] += qjr * h0r - qji * h0i
+                            ai[0] += qjr * h0i + qji * h0r
+                            if pg >= 2:
+                                c1r = qjr * a1r - qji * a1i
+                                c1i = qjr * a1i + qji * a1r
+                                ar[1] += c1r * dx
+                                ai[1] += c1i * dx
+                                ar[2] += c1r * dy
+                                ai[2] += c1i * dy
+                                if pg == 3:
+                                    c2r = qjr * a2r - qji * a2i
+                                    c2i = qjr * a2i + qji * a2r
+                                    ar[3] += c1r + c2r * dx * dx
+                                    ai[3] += c1i + c2i * dx * dx
+                                    ar[4] += c2r * dx * dy
+                                    ai[4] += c2i * dx * dy
+                                    ar[5] += c1r + c2r * dy * dy
+                                    ai[5] += c1i + c2i * dy * dy
+                        if dr is not None:
+                            jb = d * 2 * n_src + j
+                            pxr, pyr = dr[jb], dr[jb + n_src]
+                            pxi = (
+                                di[jb]
+                                if (is_helm != 0 and di is not None) else 0.0
+                            )
+                            pyi = (
+                                di[jb + n_src]
+                                if (is_helm != 0 and di is not None) else 0.0
+                            )
+                            alr = pxr * dx + pyr * dy
+                            ali = pxi * dx + pyi * dy
+                            ar[0] -= a1r * alr - a1i * ali
+                            ai[0] -= a1r * ali + a1i * alr
+                            if pg >= 2:
+                                a2ar = a2r * alr - a2i * ali
+                                a2ai = a2r * ali + a2i * alr
+                                ar[1] -= (a1r * pxr - a1i * pxi) + a2ar * dx
+                                ai[1] -= (a1r * pxi + a1i * pxr) + a2ai * dx
+                                ar[2] -= (a1r * pyr - a1i * pyi) + a2ar * dy
+                                ai[2] -= (a1r * pyi + a1i * pyr) + a2ai * dy
+                            if pg == 3:
+                                h3r = 4.0 * (izr * h2r - izi * h2i) + sgn_h * h1r
+                                h3i = 4.0 * (izr * h2i + izi * h2r) + sgn_h * h1i
+                                ir3 = ir2 * ir
+                                a3r = -(k3r * h3r - k3i * h3i) * ir3
+                                a3i = -(k3r * h3i + k3i * h3r) * ir3
+                                a3ar = a3r * alr - a3i * ali
+                                a3ai = a3r * ali + a3i * alr
+                                txxr = alr + 2.0 * pxr * dx
+                                txxi = ali + 2.0 * pxi * dx
+                                txyr = pxr * dy + pyr * dx
+                                txyi = pxi * dy + pyi * dx
+                                tyyr = alr + 2.0 * pyr * dy
+                                tyyi = ali + 2.0 * pyi * dy
+                                ar[3] -= (a2r * txxr - a2i * txxi) + a3ar * dx * dx
+                                ai[3] -= (a2r * txxi + a2i * txxr) + a3ai * dx * dx
+                                ar[4] -= (a2r * txyr - a2i * txyi) + a3ar * dx * dy
+                                ai[4] -= (a2r * txyi + a2i * txyr) + a3ai * dx * dy
+                                ar[5] -= (a2r * tyyr - a2i * tyyi) + a3ar * dy * dy
+                                ai[5] -= (a2r * tyyi + a2i * tyyr) + a3ai * dy * dy
+                    for c in range(nc):
+                        vr, vi = ar[c], ai[c]
+                        out_r[ob + c * n_tgt + i] += sc_r * vr - sc_i * vi
+                        if is_helm != 0 and out_i is not None:
+                            out_i[ob + c * n_tgt + i] += sc_r * vi + sc_i * vr
 
 
 @kernel(non_polyhedral=True)
@@ -234,12 +246,14 @@ def lir_bessel2d_radial(
 
 @kernel(non_polyhedral=True)
 def lir_bessel2d_src(
-    is_helm: Int, is_p2l: Int, p: Int, nd: Int, has_chg: Int, has_dip: Int,
+    is_helm: Int, is_p2l: Int, p: Int, nd: Int,
     kr: Real, ki: Real, n_tbox: Int, n_src: Int, tgt_boxes: _Itb, level: _Ibx,
     s_lvl: _Rlv, centers: _Rcn, src_start: _Ibx, src_end: _Ibx, pair_offs: _Ipo,
-    pair_src: _Ipr, sx: _Rs, sy: _Rs, qr: _Rd, qi: _Rdi, dr: _Rdp, di: _Rdpi,
+    pair_src: _Ipr, sx: _Rs, sy: _Rs,
     k_tbl: _K68, h_s2: _H28, h_ws: _H28, ws_r: _Rws, ws_i: _Rws,
     out_re: _Rmp, out_im: _Rmpi,
+    qr: _Rd | None = None, qi: _Rdi | None = None,
+    dr: _Rdp | None = None, di: _Rdpi | None = None,
 ) -> None:
     """Unified 2D Yukawa/Helmholtz P2M (``is_p2l=0``) and List-4 P2L."""
     n_m, w_span = 2 * p + 1, p + 4
@@ -263,18 +277,24 @@ def lir_bessel2d_src(
                 )
                 for d in range(nd):
                     mb = b * box_stride + d * n_m
-                    if has_chg != 0:
+                    if qr is not None:
                         qjr = qr[d * n_src + i]
-                        qji = qi[d * n_src + i] if is_helm != 0 else 0.0
+                        qji = (
+                            qi[d * n_src + i]
+                            if (is_helm != 0 and qi is not None) else 0.0
+                        )
                         for m_i in range(n_m):
                             vr, vi = ws_r[f_o + m_i + 1], ws_i[f_o + m_i + 1]
                             out_re[mb + m_i] += qjr * vr - qji * vi
                             out_im[mb + m_i] += qjr * vi + qji * vr
-                    if has_dip != 0:
+                    if dr is not None:
                         jb = d * 2 * n_src + i
                         dxr, dyr = dr[jb], dr[jb + n_src]
-                        dxi = di[jb] if is_helm != 0 else 0.0
-                        dyi = di[jb + n_src] if is_helm != 0 else 0.0
+                        dxi = di[jb] if (is_helm != 0 and di is not None) else 0.0
+                        dyi = (
+                            di[jb + n_src]
+                            if (is_helm != 0 and di is not None) else 0.0
+                        )
                         dpr_p, dpi_p = 0.5 * (dxr - dyi), 0.5 * (dxi + dyr)
                         dpr_m, dpi_m = 0.5 * (dxr + dyi), 0.5 * (dxi - dyr)
                         for m_i in range(n_m):
@@ -315,7 +335,7 @@ def lir_bessel2d_eval(
     level: _Ibx, s_lvl: _Rlv, centers: _Rcn, tgt_start: _Ibx, tgt_end: _Ibx,
     pair_offs: _Ipo, pair_src: _Ipr, tx: _Rt, ty: _Rt, c_re: _Rmp, c_im: _Rmpi,
     k_tbl: _K68, h_s2: _H28, h_ws: _H28, ws_r: _Rws, ws_i: _Rws,
-    out_r: _Ro, out_i: _Roi,
+    out_r: _Ro, out_i: _Roi | None = None,
 ) -> None:
     """2D Yukawa/Helmholtz L2P (``is_local=1``) or List-3 M2P (``is_local=0``)."""
     n_m, off = 2 * p + 1, p + (pg - 1)
@@ -430,12 +450,11 @@ def lir_bessel2d_eval(
                     for c in range(nc):
                         vr, vi = ar[c], ai[c]
                         out_r[ob + c * n_tgt + i] += sc_r * vr - sc_i * vi
-                        if is_helm != 0:
+                        if is_helm != 0 and out_i is not None:
                             out_i[ob + c * n_tgt + i] += sc_r * vi + sc_i * vr
 
 
 _LIR_2D_SUBKERNELS = (
-    ("_cl_p2p_2d_bessel_range_sub", _cl_p2p_2d_bessel_range_sub),
     ("_cl_bessel2d_basis_sub", _cl_bessel2d_basis_sub),
 )
 

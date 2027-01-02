@@ -77,7 +77,7 @@ def _run_uts_poly_kernel(
     dt = np.dtype(np.float64 if dtype is None else dtype)
     dt_s = "<f4" if dt == np.float32 else "<f8"
     has_dip = bool(normals is not None and dipoles is not None)
-    n_src, nt = int(sources.shape[0]), int(targets.shape[0])
+    nt = int(targets.shape[0])
     if n_balls <= 4096:
         sb = None if s_off is None else as_i64(s_off).tobytes()
         src_rows, tgt_rows = _cached_src_tgt_rows(
@@ -102,14 +102,9 @@ def _run_uts_poly_kernel(
         kw["forces"] = np.ascontiguousarray(forces, dtype=dt)
     else:
         kw["charges"] = np.ascontiguousarray(charges, dtype=dt)
-        kw["normals"] = (
-            np.ascontiguousarray(normals, dtype=dt)
-            if has_dip and normals is not None else np.zeros((n_src, 3), dtype=dt)
-        )
-        kw["dipoles"] = (
-            np.ascontiguousarray(dipoles, dtype=dt)
-            if has_dip and dipoles is not None else np.zeros(n_src, dtype=dt)
-        )
+        if has_dip and normals is not None and dipoles is not None:
+            kw["normals"] = np.ascontiguousarray(normals, dtype=dt)
+            kw["dipoles"] = np.ascontiguousarray(dipoles, dtype=dt)
     _uts_kernel(kind, dt_s, parallel=parallel, has_ord1=has_ord1, has_dip=has_dip)(
         **kw
     )

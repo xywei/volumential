@@ -30,11 +30,6 @@ from volumential._runtime.native_c_backend import (
     NativeCKernel,
     compile_native_c_kernel,
 )
-from volumential.fmm._bie_common.dispatch import (
-    DUMMY_F64 as _DUMMY_F64,
-    DUMMY_I32 as _DUMMY_I32,
-    DUMMY_I64 as _DUMMY_I64,
-)
 
 
 (
@@ -49,7 +44,6 @@ _rag_l1, _rag_l2, _rag_bsr = Ragged("omg_l1"), Ragged("omg_l2"), Ragged("omg_bsr
 _rag_v2b, _rag_grp = Ragged("omg_v2b"), Ragged("omg_grp")
 _rag_curl, _rag_vl2 = Ragged("omg_curl"), Ragged("omg_vl2")
 _T_omg = DType("T_omg", default=Real, kind="real_or_complex")
-_DUMMY_I8: np.ndarray = np.zeros(1, dtype=np.int8)
 
 
 @kernel
@@ -465,6 +459,3 @@ def set_omg_omp_threads(n_threads: int) -> None:
     """Configure OpenMP thread count via :func:`loopty.runtime.set_num_threads`."""
     if n_threads > 0:
         _loopty_set_num_threads(int(n_threads))
-
-
-_ = (_DUMMY_F64, _DUMMY_I32, _DUMMY_I64)

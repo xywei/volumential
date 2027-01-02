@@ -34,10 +34,6 @@ from volumential.fmm._omg_bie_kernels._lir_proj_linalg import (
 )
 from volumential.fmm._omg_bie_kernels._poly_kernels import (
     _DIM_KERNELS,
-    _DUMMY_F64,
-    _DUMMY_I8,
-    _DUMMY_I32,
-    _DUMMY_I64,
     _OMG_BIE_KERNELS,
     _OUTER_LOOP_NAME,
     _apply_omg_bie_c_schedule,
@@ -81,10 +77,6 @@ __all__ = [
     "EXTERNAL_C_HELPER_RATIONALE",
     "OMG_BESSEL_K_TABLE",
     "_DIM_KERNELS",
-    "_DUMMY_F64",
-    "_DUMMY_I8",
-    "_DUMMY_I32",
-    "_DUMMY_I64",
     "_OMG_BIE_KERNELS",
     "_OMG_EXT_C_SOURCE",
     "_OMG_LIR_KERNELS",

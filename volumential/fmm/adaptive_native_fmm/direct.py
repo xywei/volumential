@@ -123,15 +123,13 @@ def _build_adaptive_tree_lir(
     n_tgt = n_src if same else int(tgt.shape[1])  # type: ignore[union-attr]
     n_ch, budget = (4 if dim == 2 else 8), _ArenaBudget(max_memory_bytes)
     sx, sy = np.ascontiguousarray(src[0], float), np.ascontiguousarray(src[1], float)
-    sz = np.ascontiguousarray(src[2], float) if dim == 3 else sx
-    if same:
-        tx = ty = tz = np.zeros(1)
-    else:
+    sz = np.ascontiguousarray(src[2], float) if dim == 3 else None
+    tx = ty = tz = None
+    if not same:
         assert tgt is not None
-        tx, ty = (
-            np.ascontiguousarray(tgt[0], float), np.ascontiguousarray(tgt[1], float)
-        )
-        tz = np.ascontiguousarray(tgt[2], float) if dim == 3 else tx
+        tx = np.ascontiguousarray(tgt[0], float)
+        ty = np.ascontiguousarray(tgt[1], float)
+        tz = np.ascontiguousarray(tgt[2], float) if dim == 3 else None
 
     cap = max(256, (n_src // max(1, max_leaf_size)) * 3 + 64)
     box_arrs = [budget.alloc((cap,), np.int32) for _ in range(10)] + [
@@ -147,9 +145,7 @@ def _build_adaptive_tree_lir(
     src_inv_perm = budget.alloc((n_src,), np.int32)
     tmp_src = budget.alloc((n_src,), np.int32)
     if same:
-        tgt_perm, tgt_inv_perm, tmp_tgt = (
-            np.zeros(1, np.int32), src_inv_perm, np.zeros(1, np.int32)
-        )
+        tgt_perm, tgt_inv_perm, tmp_tgt = None, src_inv_perm, None
     else:
         tgt_perm = budget.alloc((n_tgt,), np.int32)
         tgt_perm[:] = np.arange(n_tgt, dtype=np.int32)
@@ -164,10 +160,27 @@ def _build_adaptive_tree_lir(
     src_start[0], src_end[0], tgt_start[0], tgt_end[0] = 0, n_src, 0, n_tgt
 
     lvl_starts, max_d, nb = [0, 1], 0, 1
-    st_part = bundle["tree_level_partition"]
+    part_stage = (
+        (
+            "tree_level_partition_same_3d"
+            if dim == 3 else "tree_level_partition_same_2d"
+        )
+        if same else (
+            "tree_level_partition" if dim == 3 else "tree_level_partition_diff_2d"
+        )
+    )
+    st_part = bundle[part_stage]
     st_pop = bundle["tree_populate_children"]
-    st_gather = bundle["tree_gather_soa"]
-    st_col, st_lists = bundle["tree_colleagues_pass"], bundle["tree_lists1234_pass"]
+    st_gather = bundle["tree_gather_soa" if dim == 3 else "tree_gather_soa_2d"]
+    st_col_cnt, st_col_fill = (
+        bundle["tree_colleagues_pass"], bundle["tree_colleagues_fill"]
+    )
+    st_lst_cnt, st_lst_fill = (
+        bundle["tree_lists1234_count"], bundle["tree_lists1234_pass"]
+    )
+    part_opt: tuple[Any, ...] = tuple(
+        a for a in (sz, tx, ty, tz, tgt_perm, tmp_tgt) if a is not None
+    )
 
     for lv in range(max_level + 1):
         b0, b1 = lvl_starts[lv], lvl_starts[lv + 1]
@@ -184,9 +197,9 @@ def _build_adaptive_tree_lir(
         )
         n_act = budget.alloc((n_lv,), np.int32, zero=True)
         st_part(
-            dim, n_ch, b0, int(same), max_leaf_size, cx, cy, cz, src_start, src_end,
-            tgt_start, tgt_end, is_leaf, sx, sy, sz, tx, ty, tz, src_perm, tmp_src,
-            tgt_perm, tmp_tgt, ch_s0, ch_ns, ch_t0, ch_nt, n_act,
+            dim, n_ch, b0, max_leaf_size, cx, cy, cz, src_start, src_end,
+            tgt_start, tgt_end, is_leaf, sx, sy, src_perm, tmp_src,
+            ch_s0, ch_ns, ch_t0, ch_nt, n_act, *part_opt,
         )
         child_base = np.zeros(n_lv, np.int32)
         if n_lv > 1:
@@ -223,18 +236,24 @@ def _build_adaptive_tree_lir(
     leaf_boxes = np.ascontiguousarray(np.nonzero(is_leaf_i32)[0], np.int32)
 
     src_soa = budget.alloc((dim, n_src), float)
-    st_gather(
-        dim, src_perm, sx, sy, sz, src_inv_perm, src_soa[0], src_soa[1],
-        np.empty(n_src) if dim == 2 else src_soa[2],
-    )
+    if dim == 3:
+        st_gather(
+            src_perm, sx, sy, src_inv_perm, src_soa[0], src_soa[1], sz, src_soa[2]
+        )
+    else:
+        st_gather(src_perm, sx, sy, src_inv_perm, src_soa[0], src_soa[1])
     if same:
         tgt_soa, tgt_perm_out = src_soa, src_perm
     else:
+        assert tgt_perm is not None and tx is not None and ty is not None
         tgt_soa = budget.alloc((dim, n_tgt), float)
-        st_gather(
-            dim, tgt_perm, tx, ty, tz, tgt_inv_perm, tgt_soa[0], tgt_soa[1],
-            np.empty(n_tgt) if dim == 2 else tgt_soa[2],
-        )
+        if dim == 3:
+            st_gather(
+                tgt_perm, tx, ty, tgt_inv_perm, tgt_soa[0], tgt_soa[1],
+                tz, tgt_soa[2],
+            )
+        else:
+            st_gather(tgt_perm, tx, ty, tgt_inv_perm, tgt_soa[0], tgt_soa[1])
         tgt_perm_out = tgt_perm
     t1 = time.perf_counter()
 
@@ -246,33 +265,32 @@ def _build_adaptive_tree_lir(
         b0, b1 = int(level_box_starts[lv]), int(level_box_starts[lv + 1])
         if b1 <= b0:
             continue
-        st_col(
-            dim, n_ch, b0, b1 - b0, 0, parent, children, ix_s, iy_s, iz_s, col_offs,
-            col_cnt, col_ids,
+        st_col_cnt(
+            dim, n_ch, b0, b1 - b0, parent, children, ix_s, iy_s, iz_s, col_offs,
+            col_ids, col_cnt,
         )
         col_offs[b0] = col_cur
         np.cumsum(col_cnt[b0:b1], out=col_offs[b0 + 1 : b1 + 1])
         col_offs[b0 + 1 : b1 + 1] += col_cur
         col_cur = int(col_offs[b1])
-        st_col(
-            dim, n_ch, b0, b1 - b0, 1, parent, children, ix_s, iy_s, iz_s, col_offs,
-            col_cnt, col_ids,
+        st_col_fill(
+            dim, n_ch, b0, b1 - b0, parent, children, ix_s, iy_s, iz_s, col_offs,
+            col_ids,
         )
 
     c_l = tuple(budget.alloc((nb,), np.int32, zero=True) for _ in range(4))
     o_l = tuple(budget.alloc((nb + 1,), np.int32, zero=True) for _ in range(4))
-    l_args = (
+    l_base = (
         dim, n_ch, af_k.POW2_TABLE, parent, level, children, is_leaf_i32, ix_s,
-        iy_s, iz_s, src_start, src_end, tgt_start, tgt_end, col_offs, col_ids,
-        *c_l, *o_l,
+        iy_s, iz_s, src_start, src_end, tgt_start, tgt_end, col_offs, col_ids, *o_l,
     )
-    st_lists(dim, n_ch, 0, *l_args[2:], *(np.zeros(1, np.int32) for _ in range(4)))
+    st_lst_cnt(*l_base, *c_l)
     for ca, oa in zip(c_l, o_l, strict=True):
         np.cumsum(ca, out=oa[1:])
     nnz = tuple(int(o[nb]) for o in o_l)
     budget.free(*c_l)
     l_bufs = tuple(budget.alloc((max(1, n),), np.int32) for n in nnz)
-    st_lists(dim, n_ch, 1, *l_args[2:], *l_bufs)
+    st_lst_fill(*l_base, *l_bufs)
     budget.free(col_offs, col_cnt, col_ids)
     t2 = time.perf_counter()
 

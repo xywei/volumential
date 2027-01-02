@@ -41,8 +41,6 @@ def ts_scalar_3d_kernel(
     centers: Arr[Fin[_n_balls], Fin[3], _T_ts],  # pyright: ignore
     sources: Arr[Fin[_n_src], Fin[3], _T_ts],  # pyright: ignore
     charges: Arr[Fin[_n_src], _T_ts],  # pyright: ignore
-    normals: Arr[Fin[_n_src], Fin[3], _T_ts],  # pyright: ignore
-    dipoles: Arr[Fin[_n_src], _T_ts],  # pyright: ignore
     src_idx: Arr[Fin[_n_balls], _r_src, Fin[_n_src]],  # pyright: ignore
     targets: Arr[Fin[_n_tgt], Fin[3], _T_ts],  # pyright: ignore
     tgt_idx: Arr[Fin[_n_balls], _r_tgt, Distinct[Fin[_n_tgt]]],  # pyright: ignore
@@ -50,12 +48,14 @@ def ts_scalar_3d_kernel(
     inv_l: Arr[Fin[_n_rec], _T_ts],  # pyright: ignore
     lam: _T_ts, c_s: _T_ts,  # pyright: ignore
     out: Arr[Fin[_n_tgt], _T_ts],  # pyright: ignore
+    normals: Arr[Fin[_n_src], Fin[3], _T_ts] | None = None,  # pyright: ignore
+    dipoles: Arr[Fin[_n_src], _T_ts] | None = None,  # pyright: ignore
     *,
     has_ord1: Const[bool] = True,  # pyright: ignore
-    has_dip: Const[bool] = False,  # pyright: ignore
     mode: Const[int] = 0,  # pyright: ignore
 ):
     """Evaluate O(p) 3D scalar TS layer: mode 0=Laplace, 1=Frac, 2=Biharmonic."""
+    has_dip = normals is not None and dipoles is not None
     two_lam = let(2.0 * lam)
     for b in centers.dom:
         cx, cy, cz = let(centers[b, 0]), let(centers[b, 1]), let(centers[b, 2])
@@ -153,7 +153,7 @@ def ts_scalar_3d_kernel(
                     sum_du = let(acc[1]) if has_dip else let(0.0)
                     sum_dv = let(acc[2]) if has_dip else let(0.0)
                     dip_sc = let(r_pow * inv_rsq)
-                if has_dip:
+                if normals is not None and dipoles is not None:
                     nx, ny, nz = (
                         let(normals[j, 0]), let(normals[j, 1]), let(normals[j, 2])
                     )
@@ -162,9 +162,7 @@ def ts_scalar_3d_kernel(
                         - sum_dv * (nx * vx + ny * vy + nz * vz)
                     )
                 else:
-                    out[it] += charges[j] * r_pow * sum_m + 0.0 * (
-                        normals[j, 0] + dipoles[j]
-                    )
+                    out[it] += charges[j] * r_pow * sum_m
             out[it] = c_s * out[it]
 
 
@@ -288,7 +286,9 @@ def _specialize_uts_kernel(
         raise ValueError(f"Unknown universal TS kernel kind: {kind!r}")
     kw: dict[str, Any] = {"T_ts": np.dtype(dtype_str), "has_ord1": bool(has_ord1)}
     if base_kind != "ts_elasticity_3d":
-        kw["has_dip"] = bool(dip_flag)
+        present = True if dip_flag else None
+        kw["normals"] = present
+        kw["dipoles"] = present
     return _UNIVERSAL_TS_KERNELS[base_kind].specialize(**kw)
 
 
