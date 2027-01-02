@@ -1,205 +1,290 @@
 # SPDX-License-Identifier: MIT
-"""Analytic local-ball construction and off-surface BBQ evaluation helpers."""
+"""Analytic local-ball PDE expansions and off-surface BBQ evaluation helpers."""
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy import special
 
-from volumential.fmm.compressed_bbq.compression import _sinh_1d_rule
-from volumential.fmm.compressed_bbq.expansions import (
-    LocalBallExpansion,
-    eval_bbq_outgoing_and_grad,
-    eval_bbq_regular_basis,
-)
-from volumential.fmm.compressed_bbq.geometry import (
-    closest_point_on_patch_batch,
+from volumential.fmm._bie_common.quadrature import (
     eval_intrinsic_patch_chart,
     eval_patch_tensor_grid,
+    sinh_1d_rule,
 )
-from volumential.fmm.compressed_bbq.kernels import eval_windowed_kernel
+from volumential.fmm.compressed_bbq.geometry import closest_point_on_patch_batch
+from volumential.fmm.compressed_bbq.kernels import (
+    BBQKernelSpec,
+    KernelFamily,
+    eval_windowed_kernel,
+)
+
+
+def eval_solid_harmonics_and_grad(
+    xyz: np.ndarray, radius: float, order: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate pole-free Cartesian regular solid harmonics and gradients."""
+    pts, ir = np.asarray(xyz, float), 1.0 / float(radius)
+    x, y, z = pts[:, 0] * ir, pts[:, 1] * ir, pts[:, 2] * ir
+    r2, n_p, n_m = x * x + y * y + z * z, len(x), (order + 1) ** 2
+    val, g = np.empty((n_p, n_m)), np.empty((n_p, n_m, 3))
+    s2, zxy = math.sqrt(2.0), x + 1j * y
+
+    def _st(ell: int, m: int, f: np.ndarray, dfs: tuple[np.ndarray, ...]) -> None:
+        b, sc = ell * ell + ell, (1.0 if m == 0 else s2)
+        val[:, b + m] = sc * np.real(f)
+        for ax, df in enumerate(dfs):
+            g[:, b + m, ax] = sc * np.real(df) * ir
+        if m != 0:
+            val[:, b - m] = s2 * np.imag(f)
+            for ax, df in enumerate(dfs):
+                g[:, b - m, ax] = s2 * np.imag(df) * ir
+
+    zm = np.full(n_p, 1.0 / math.sqrt(4.0 * math.pi) + 0j, np.complex128)
+    dxm, dym, dzm = (np.zeros(n_p, np.complex128) for _ in range(3))
+    for m in range(order + 1):
+        if m > 0:
+            fac = math.sqrt((2 * m + 1) / (2.0 * m))
+            oz, ox, oy, oz_ = zm, dxm, dym, dzm
+            zm, dxm = fac * zxy * oz, fac * (oz + zxy * ox)
+            dym, dzm = fac * (1j * oz + zxy * oy), fac * (zxy * oz_)
+        _st(m, m, zm, (dxm, dym, dzm))
+        p2, x2, y2, z2 = zm, dxm, dym, dzm
+        if m + 1 <= order:
+            f1 = math.sqrt(2 * m + 3)
+            p1, x1, y1, z1 = f1 * z * p2, f1 * z * x2, f1 * z * y2, f1 * (
+                p2 + z * z2
+            )
+            _st(m + 1, m, p1, (x1, y1, z1))
+            for ell in range(m + 2, order + 1):
+                den = ell * ell - m * m
+                c1 = math.sqrt((4 * ell * ell - 1) / den)
+                num2 = (2 * ell + 1) * ((ell - 1) ** 2 - m * m)
+                c2 = math.sqrt(num2 / ((2 * ell - 3) * den))
+                pl = c1 * z * p1 - c2 * r2 * p2
+                xl = c1 * z * x1 - c2 * (2.0 * x * p2 + r2 * x2)
+                yl = c1 * z * y1 - c2 * (2.0 * y * p2 + r2 * y2)
+                zl = c1 * (p1 + z * z1) - c2 * (2.0 * z * p2 + r2 * z2)
+                _st(ell, m, pl, (xl, yl, zl))
+                p2, x2, y2, z2, p1, x1, y1, z1 = p1, x1, y1, z1, pl, xl, yl, zl
+    return val, g
+
+
+def eval_bbq_regular_basis(
+    xyz: np.ndarray, radius: float, order: int,
+    *, family: KernelFamily = "laplace", param: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Evaluate regular local-ball PDE basis inside ``B(c, radius)``."""
+    fv, fg = eval_solid_harmonics_and_grad(xyz, radius, order)
+    if family in ("laplace", "stokeslet"):
+        return fv, fg
+    r = np.linalg.norm(np.asarray(xyz, float), axis=-1)
+    sr = np.where(r > 1e-30, r, 1.0)
+    rho, z, zr = sr / float(radius), param * sr, param * float(radius)
+    out, iy, df, pz, rp = np.empty_like(fv), family == "yukawa", 1.0, 1.0, np.ones(
+        len(r)
+    )
+    for ell in range(order + 1):
+        if ell > 0:
+            df, pz, rp = df * (2 * ell + 1), pz * zr, rp * rho
+        sc = float(special.spherical_in(ell, zr)) if iy else (pz / df)
+        bs = special.spherical_in(ell, z) if iy else special.spherical_jn(ell, z)
+        l0 = (pz / df) / max(sc, 1e-300) if iy else 1.0
+        rat = np.where(r > 1e-8 * radius, (bs / max(sc, 1e-300)) / rp, l0)
+        out[:, ell * ell : (ell + 1) ** 2] = (
+            rat[:, None] * fv[:, ell * ell : (ell + 1) ** 2]
+        )
+    return out, None
+
+
+def eval_bbq_outgoing_and_grad(
+    xyz: np.ndarray, radius: float, order: int,
+    *, family: KernelFamily = "laplace", param: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate singular outgoing local-ball harmonics and exact gradients."""
+    pts = np.asarray(xyz, float)
+    fv, fg = eval_solid_harmonics_and_grad(pts, radius, order)
+    r2 = np.sum(pts * pts, axis=-1)
+    r, ir = np.sqrt(np.maximum(r2, 1e-30)), 1.0 / float(radius)
+    if family in ("laplace", "stokeslet"):
+        out, grd = np.empty_like(fv), np.empty_like(fg)
+        rr, yr2 = float(radius) / r, pts / np.maximum(r2, 1e-30)[:, None]
+        pb, rr2 = rr.copy(), rr * rr
+        for ell in range(order + 1):
+            i0, i1 = ell * ell, (ell + 1) ** 2
+            sc = (pb * (ir / (2 * ell + 1)))[:, None]
+            out[:, i0:i1] = sc * fv[:, i0:i1]
+            grd[:, i0:i1] = sc[:, :, None] * (
+                fg[:, i0:i1] - (2 * ell + 1) * fv[:, i0:i1, None] * yr2[:, None]
+            )
+            pb = pb * rr2
+        return out, grd
+    iy = family == "yukawa"
+    dt = np.float64 if iy else np.complex128
+    out, grd = np.empty(fv.shape, dt), np.empty(fg.shape, dt)
+    ud, z, zr = pts / r[:, None], param * r, param * float(radius)
+    rad = [
+        special.spherical_kn(e, z) if iy
+        else (special.spherical_jn(e, z) + 1j * special.spherical_yn(e, z))
+        for e in range(order + 2)
+    ]
+    df, pz, irp, irh = 1.0, 1.0, np.ones_like(r), float(radius) / r
+    for ell in range(order + 1):
+        if ell > 0:
+            df, pz, irp = df * (2 * ell + 1), pz * zr, irp * irh
+        i0, i1 = ell * ell, (ell + 1) ** 2
+        sc = (
+            (2.0 * param / math.pi) * float(special.spherical_in(ell, zr))
+            if iy else (1j * param * (pz / df))
+        )
+        ql, qpl = sc * rad[ell] * irp, -sc * param * rad[ell + 1] * irp
+        out[:, i0:i1] = ql[:, None] * fv[:, i0:i1]
+        grd[:, i0:i1] = (
+            ql[:, None, None] * fg[:, i0:i1]
+            + (qpl[:, None] * fv[:, i0:i1])[:, :, None] * ud[:, None]
+        )
+    return out, grd
+
+
+@dataclass(frozen=True)
+class LocalBallExpansion:
+    """Precomputed local-ball PDE expansion for :math:`O(1)` target evaluation."""
+
+    center: np.ndarray
+    radius: float
+    order: int
+    spec: BBQKernelSpec
+    coeffs: np.ndarray
+
+    @property
+    def n_modes(self) -> int:
+        """Number of scalar spherical modes ``(order + 1) ** 2``."""
+        return (self.order + 1) * (self.order + 1)
+
+    def evaluate(self, targets: np.ndarray) -> np.ndarray:
+        """Evaluate the local-ball potential at arbitrary targets inside the ball."""
+        xmc = np.atleast_2d(np.asarray(targets, np.float64)) - self.center[None]
+        if self.spec.is_stokeslet:
+            bv, bg = eval_solid_harmonics_and_grad(xmc, self.radius, self.order)
+            hg = np.einsum("mnd,nk->mdk", bg, self.coeffs)
+            return 0.5 * (
+                bv @ self.coeffs[:, :3] + hg[:, :, 3]
+                - np.einsum("mb,mab->ma", xmc, hg[:, :, :3])
+            )
+        bv = eval_bbq_regular_basis(
+            xmc, self.radius, self.order,
+            family=self.spec.family, param=self.spec.param,
+        )[0]
+        return bv @ self.coeffs
 
 
 def _apply_sym6_vec(k6: np.ndarray, fw: np.ndarray) -> np.ndarray:
     """Apply symmetric 6-channel Stokeslet kernel ``(6, M, N)`` to ``(N, 3)``."""
     f0, f1, f2 = fw[:, 0], fw[:, 1], fw[:, 2]
-    return np.stack(
-        [
-            k6[0] @ f0 + k6[1] @ f1 + k6[2] @ f2,
-            k6[1] @ f0 + k6[3] @ f1 + k6[4] @ f2,
-            k6[2] @ f0 + k6[4] @ f1 + k6[5] @ f2,
-        ],
-        axis=-1,
-    )
+    return np.stack([
+        k6[0] @ f0 + k6[1] @ f1 + k6[2] @ f2,
+        k6[1] @ f0 + k6[3] @ f1 + k6[4] @ f2,
+        k6[2] @ f0 + k6[4] @ f1 + k6[5] @ f2,
+    ], axis=-1)
 
 
 def _assemble_ball_quad_sources(
-    op: Any,
-    c_pt: np.ndarray,
-    radius: float,
-    densities: np.ndarray,
-    *,
-    order: int,
-    multi_rhs: bool,
+    op: Any, c_pt: np.ndarray, radius: float, densities: np.ndarray,
+    *, order: int, multi_rhs: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Assemble adaptive very-near/mid/far quadrature sources for one local ball."""
-    surf, n_p, n_b, q = (
-        op.surface,
-        op.surface.n_panels,
-        op.surface.n_b,
-        op.surface.quad_order,
-    )
-    c_dists = np.linalg.norm(surf.panel_centers - c_pt[None, :], axis=-1)
+    s = op.surface
+    n_p, nb, q, is_st = s.n_panels, s.n_b, s.quad_order, op.spec.is_stokeslet
+    cd = np.linalg.norm(s.panel_centers - c_pt[None], axis=-1)
     if multi_rhs:
-        node_dists = np.min(
-            np.linalg.norm(surf.panel_nodes - c_pt[None, None, :], axis=-1), axis=1
+        nd = np.min(np.linalg.norm(s.panel_nodes - c_pt[None, None], axis=-1), 1)
+        vn = nd <= max(2.2 * radius, 0.55 * s.mean_panel_h)
+        mid = (~vn) & (
+            (nd <= max(4.0 * radius, 1.2 * s.mean_panel_h))
+            | (cd <= 1.8 * s.panel_radii + 2.5 * radius)
         )
-        vn_mask = node_dists <= max(2.2 * radius, 0.55 * surf.mean_panel_h)
-        mid_mask = (~vn_mask) & (
-            (node_dists <= max(4.0 * radius, 1.2 * surf.mean_panel_h))
-            | (c_dists <= 1.8 * surf.panel_radii + 2.5 * radius)
-        )
-        n_sh = 20 if order >= 18 else (16 if op.config.tol <= 5e-8 else 14)
-        pw_b = 1.0 if order >= 18 else (1.1 if op.config.tol <= 5e-8 else 1.4)
-        d_floor = 0.12
+        nsh = 20 if order >= 18 else (16 if op.config.tol <= 5e-8 else 14)
+        pwb = 1.0 if order >= 18 else (1.1 if op.config.tol <= 5e-8 else 1.4)
+        dfl = 0.12
     else:
-        vn_mask = c_dists <= (surf.panel_radii + 2.8 * radius)
-        mid_mask = (~vn_mask) & (c_dists <= (2.4 * surf.panel_radii + 4.0 * radius))
-        n_sh = 20 if op.config.tol <= 5e-8 else 16
-        pw_b = 1.0 if op.config.tol <= 5e-8 else 1.4
-        d_floor = 0.15
-    vn_ids, mid_ids, far_ids = (
-        np.flatnonzero(vn_mask),
-        np.flatnonzero(mid_mask),
-        np.flatnonzero(~(vn_mask | mid_mask)),
+        vn = cd <= (s.panel_radii + 2.8 * radius)
+        mid = (~vn) & (cd <= (2.4 * s.panel_radii + 4.0 * radius))
+        nsh, pwb, dfl = (20, 1.0, 0.15) if op.config.tol <= 5e-8 else (16, 1.4, 0.15)
+    vni, midi, fari = (
+        np.flatnonzero(vn), np.flatnonzero(mid), np.flatnonzero(~(vn | mid))
     )
-
-    y_parts, n_parts, w_parts, d_parts = [], [], [], []
-    n_rhs = densities.shape[0] if multi_rhs else 1
-    d_grid = densities.reshape(n_rhs, n_p, q, q) if multi_rhs else None
-    for pid in map(int, vn_ids):
-        pts_p = surf.panel_nodes[pid]
-        u_c, v_c, _, delta_c = closest_point_on_patch_batch(
-            c_pt[None, :], pts_p, surf.gl_x
+    d3 = (
+        densities.reshape(-1, n_p, nb) if multi_rhs else (
+            np.transpose(densities.reshape(n_p, nb, 3), (2, 0, 1)) if is_st
+            else densities.reshape(1, n_p, nb)
         )
-        d_ref = max(float(delta_c[0]), d_floor)
-        u_q, wu_q = _sinh_1d_rule(float(u_c[0]), d_ref, n_pts=n_sh, panel_width=pw_b)
-        v_q, wv_q = _sinh_1d_rule(float(v_c[0]), d_ref, n_pts=n_sh, panel_width=pw_b)
-        yp_2d, nrm, jac, lu_q, lv_q = eval_patch_tensor_grid(
-            np.ascontiguousarray(pts_p.reshape(q, q * 3)), surf.gl_x, u_q, v_q
+    )
+    nch, d4 = d3.shape[0], d3.reshape(-1, n_p, q, q)
+    yp, np_, wp, dp = [], [], [], []
+    for pid in map(int, vni):
+        ptp = s.panel_nodes[pid]
+        uc, vc, _, dc = closest_point_on_patch_batch(c_pt[None], ptp, s.gl_x)
+        dr = max(float(dc[0]), dfl)
+        uq, wuq = sinh_1d_rule(float(uc[0]), dr, n_pts=nsh, panel_width=pwb)
+        vq, wvq = sinh_1d_rule(float(vc[0]), dr, n_pts=nsh, panel_width=pwb)
+        y2, n2, jc, luq, lvq = eval_patch_tensor_grid(
+            np.ascontiguousarray(ptp.reshape(q, q * 3)), s.gl_x, uq, vq
         )
-        y_parts.append(yp_2d.reshape(-1, 3))
-        n_parts.append(nrm.reshape(-1, 3))
-        w_parts.append((jac * (wu_q[:, None] * wv_q[None, :])).ravel())
-        if multi_rhs:
-            assert d_grid is not None
-            d_parts.append(
-                np.matmul(np.matmul(lu_q, d_grid[:, pid, :, :]), lv_q.T)
-                .reshape(n_rhs, -1)
-                .T
-            )
-        elif op.spec.is_stokeslet:
-            d_parts.append(
-                np.einsum(
-                    "ia,abd,jb->ijd",
-                    lu_q,
-                    densities.reshape(n_p, q, q, 3)[pid],
-                    lv_q,
-                ).reshape(-1, 3)
-            )
-        else:
-            d_parts.append(
-                ((lu_q @ densities.reshape(n_p, q, q)[pid]) @ lv_q.T).ravel()
-            )
-
-    if len(mid_ids) > 0:
+        yp.append(y2.reshape(-1, 3))
+        np_.append(n2.reshape(-1, 3))
+        wp.append((jc * (wuq[:, None] * wvq[None])).ravel())
+        dp.append(np.matmul(np.matmul(luq, d4[:, pid]), lvq.T).reshape(nch, -1).T)
+    if len(midi) > 0:
         op._ensure_off_surface_upsampling()
-        assert (
-            op._bbq_up_nodes is not None
-            and op._bbq_up_normals is not None
-            and op._bbq_up_weights is not None
-        )
-        y_parts.append(op._bbq_up_nodes[mid_ids].reshape(-1, 3))
-        n_parts.append(op._bbq_up_normals[mid_ids].reshape(-1, 3))
-        w_parts.append(op._bbq_up_weights[mid_ids].reshape(-1))
+        yp.append(op._bbq_up_nodes[midi].reshape(-1, 3))
+        np_.append(op._bbq_up_normals[midi].reshape(-1, 3))
+        wp.append(op._bbq_up_weights[midi].reshape(-1))
         if multi_rhs:
-            d_parts.append(
-                np.column_stack(
-                    [
-                        op._upsample_density(densities[r_i])[mid_ids].reshape(-1)
-                        for r_i in range(n_rhs)
-                    ]
-                )
-            )
+            dp.append(np.column_stack([
+                op._upsample_density(densities[r])[midi].reshape(-1)
+                for r in range(nch)
+            ]))
         else:
-            d_up = op._upsample_density(densities)
-            d_parts.append(
-                d_up[mid_ids].reshape(-1, 3)
-                if op.spec.is_stokeslet
-                else d_up[mid_ids].reshape(-1)
-            )
-
-    if len(far_ids) > 0:
-        y_parts.append(surf.panel_nodes[far_ids].reshape(-1, 3))
-        n_parts.append(surf.panel_normals[far_ids].reshape(-1, 3))
-        w_parts.append(surf.panel_weights[far_ids].reshape(-1))
-        if multi_rhs:
-            d_parts.append(
-                densities.reshape(n_rhs, n_p, n_b)[:, far_ids, :]
-                .reshape(n_rhs, -1)
-                .T
-            )
-        else:
-            d_parts.append(
-                densities.reshape(n_p, n_b, 3)[far_ids].reshape(-1, 3)
-                if op.spec.is_stokeslet
-                else densities.reshape(n_p, n_b)[far_ids].reshape(-1)
-            )
-
-    d_src = (
-        np.vstack(d_parts)
-        if (multi_rhs or op.spec.is_stokeslet)
-        else np.concatenate(d_parts)
-    )
-    return np.vstack(y_parts), np.vstack(n_parts), np.concatenate(w_parts), d_src
+            du = op._upsample_density(densities)[midi]
+            dp.append(du.reshape(-1, 3) if is_st else du.reshape(-1, 1))
+    if len(fari) > 0:
+        yp.append(s.panel_nodes[fari].reshape(-1, 3))
+        np_.append(s.panel_normals[fari].reshape(-1, 3))
+        wp.append(s.panel_weights[fari].reshape(-1))
+        dp.append(d3[:, fari].reshape(nch, -1).T)
+    d_out = np.vstack(dp)
+    if not (multi_rhs or is_st):
+        d_out = d_out[:, 0]
+    return np.vstack(yp), np.vstack(np_), np.concatenate(wp), d_out
 
 
 def _build_local_ball_impl(
-    op: Any,
-    center: np.ndarray,
-    radius: float,
-    density: np.ndarray,
-    *,
-    order: int | None = None,
+    op: Any, center: np.ndarray, radius: float, density: np.ndarray,
+    *, order: int | None = None, multi_rhs: bool = False,
 ) -> LocalBallExpansion:
     """Build an analytic :class:`LocalBallExpansion` around ``center``."""
-    c_pt = np.asarray(center, dtype=np.float64).reshape(3)
-    p_ord = op._bbq_order if order is None else int(order)
-    y_src, n_src, w_src, d_src = _assemble_ball_quad_sources(
-        op, c_pt, float(radius), np.asarray(density), order=p_ord, multi_rhs=False
+    cpt = np.asarray(center, float).reshape(3)
+    p = op._bbq_order if order is None else int(order)
+    ys, ns, ws, ds = _assemble_ball_quad_sources(
+        op, cpt, float(radius), np.asarray(density), order=p, multi_rhs=multi_rhs
     )
-    ymc = y_src - c_pt[None, :]
-    o_val, o_grad = eval_bbq_outgoing_and_grad(
-        ymc, radius, p_ord, family=op.spec.family, param=op.spec.param
+    ymc = ys - cpt[None]
+    ov, og = eval_bbq_outgoing_and_grad(
+        ymc, radius, p, family=op.spec.family, param=op.spec.param
     )
     if op.spec.is_stokeslet:
-        coeffs = np.column_stack(
-            [
-                *(o_val.T @ (d_src[:, c] * w_src) for c in range(3)),
-                o_val.T @ (np.sum(ymc * d_src, axis=-1) * w_src),
-            ]
-        )
-    elif op.spec.is_double:
-        coeffs = np.sum(o_grad * n_src[:, None, :], axis=-1).T @ (d_src * w_src)
+        cf = np.column_stack([
+            *(ov.T @ (ds[:, c] * ws) for c in range(3)),
+            ov.T @ (np.sum(ymc * ds, axis=-1) * ws),
+        ])
     else:
-        coeffs = o_val.T @ (d_src * w_src)
+        bm = np.sum(og * ns[:, None], axis=-1) if op.spec.is_double else ov
+        cf = bm.T @ (ds * (ws[:, None] if multi_rhs else ws))
     return LocalBallExpansion(
-        center=c_pt,
-        radius=float(radius),
-        order=p_ord,
-        spec=op.spec,
-        coeffs=np.ascontiguousarray(coeffs),
+        cpt, float(radius), p, op.spec, np.ascontiguousarray(cf)
     )
 
 
@@ -207,198 +292,106 @@ def _safe_ball_radius_impl(
     op: Any, x_star: np.ndarray, normal: np.ndarray, side: float, h_local: float
 ) -> float:
     """Choose maximum safe ball radius ``R`` strictly non-crossing ``Gamma``."""
-    r_cand = 0.38 * h_local
+    rc = 0.38 * h_local
     op._ensure_off_surface_upsampling()
-    assert op._bbq_up_nodes is not None
-    near_p = np.argsort(
-        np.linalg.norm(op.surface.panel_centers - x_star[None, :], axis=-1)
-    )[: min(12, op.surface.n_panels)]
-    check_pts = op._bbq_up_nodes[near_p].reshape(-1, 3)
+    np_ = np.argsort(
+        np.linalg.norm(op.surface.panel_centers - x_star[None], axis=-1)
+    )
+    chk = op._bbq_up_nodes[np_[: min(12, op.surface.n_panels)]].reshape(-1, 3)
     for _ in range(8):
-        if (
-            float(
-                np.min(
-                    np.linalg.norm(
-                        check_pts - (x_star + side * r_cand * normal)[None, :],
-                        axis=-1,
-                    )
-                )
-            )
-            >= 0.96 * r_cand
-        ):
-            return r_cand
-        r_cand *= 0.72
-    return max(r_cand, 0.05 * h_local)
+        d = np.linalg.norm(chk - (x_star + side * rc * normal)[None], axis=-1)
+        if float(np.min(d)) >= 0.96 * rc:
+            return rc
+        rc *= 0.72
+    return max(rc, 0.05 * h_local)
 
 
 def _evaluate_off_surface_impl(
-    op: Any,
-    targets: np.ndarray,
-    density: np.ndarray,
-    *,
-    order: int | None = None,
-    return_ball_count: bool = False,
-    ball_radius_scale: float | None = None,
+    op: Any, targets: np.ndarray, density: np.ndarray, *, order: int | None = None,
+    return_ball_count: bool = False, ball_radius_scale: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, int]:
     """Evaluate layer potential at arbitrary off-surface points (1 or many RHS)."""
-    t_pts = np.atleast_2d(np.asarray(targets, dtype=np.float64))
-    if t_pts.ndim != 2 or t_pts.shape[1] != 3:
-        raise ValueError(f"Expected targets of shape (M, 3), got {t_pts.shape}")
-    m_t, surf = len(t_pts), op.surface
-    n_p, n_b, dens = surf.n_panels, surf.n_b, np.asarray(density)
-    multi_rhs = (not op.spec.is_stokeslet) and dens.ndim == 2
-    dt = (
-        np.complex128
-        if (op.spec.is_complex or bool(np.iscomplexobj(dens)))
-        else np.float64
-    )
+    tp = np.atleast_2d(np.asarray(targets, float))
+    if tp.ndim != 2 or tp.shape[1] != 3:
+        raise ValueError(f"Expected targets of shape (M, 3), got {tp.shape}")
+    mt, s = len(tp), op.surface
+    np_, nb, dens = s.n_panels, s.n_b, np.asarray(density)
+    multi = (not op.spec.is_stokeslet) and dens.ndim == 2
+    is_c = op.spec.is_complex or bool(np.iscomplexobj(dens))
+    dt = np.complex128 if is_c else np.float64
     out = (
-        np.zeros((dens.shape[0], m_t), dtype=dt)
-        if multi_rhs
-        else (
-            np.zeros((m_t, 3), dtype=np.float64)
-            if op.spec.is_stokeslet
-            else np.zeros(m_t, dtype=dt)
-        )
+        np.zeros((dens.shape[0], mt), dt) if multi
+        else (np.zeros((mt, 3)) if op.spec.is_stokeslet else np.zeros(mt, dt))
     )
-    if m_t == 0:
+    if mt == 0:
         return (out, 0) if return_ball_count else out
-
-    lb_dists = (
-        np.linalg.norm(t_pts[:, None, :] - surf.panel_centers[None, :, :], axis=-1)
-        - surf.panel_radii[None, :]
+    lb = (
+        np.linalg.norm(tp[:, None] - s.panel_centers[None], axis=-1)
+        - s.panel_radii[None]
     )
-    thresh = (
-        (0.55 if surf.quad_order >= 10 else 0.75)
-        if (multi_rhs or ball_radius_scale is not None)
-        else 0.85
+    thr = (
+        (0.55 if s.quad_order >= 10 else 0.75)
+        if (multi or ball_radius_scale is not None) else 0.85
     )
-    is_close = np.min(lb_dists, axis=1) <= thresh * surf.max_panel_h
-    far_ids, close_ids = np.flatnonzero(~is_close), np.flatnonzero(is_close)
-
-    if len(far_ids) > 0:
-        diff_f = t_pts[far_ids, None, :] - surf.nodes[None, :, :]
+    icl = np.min(lb, axis=1) <= thr * s.max_panel_h
+    fi, ci = np.flatnonzero(~icl), np.flatnonzero(icl)
+    if len(fi) > 0:
+        narg = s.normals[None] if op.spec.is_double else None
+        kf = eval_windowed_kernel(tp[fi, None] - s.nodes[None], narg, op.spec)
         if op.spec.is_stokeslet:
-            fw = (
-                dens.reshape(n_p * n_b, 3).astype(np.float64, copy=False)
-                * surf.quad_weights[:, None]
-            )
-            out[far_ids] = _apply_sym6_vec(
-                eval_windowed_kernel(diff_f, None, op.spec, part="full"), fw
-            )
+            fw = dens.reshape(np_ * nb, 3).astype(float, copy=False)
+            out[fi] = _apply_sym6_vec(kf, fw * s.quad_weights[:, None])
+        elif multi:
+            out[:, fi] = (dens.astype(dt, copy=False) * s.quad_weights[None]) @ kf.T
         else:
-            k_f = eval_windowed_kernel(
-                diff_f,
-                surf.normals[None, :, :] if op.spec.is_double else None,
-                op.spec,
-                part="full",
+            out[fi] = kf @ (
+                dens.reshape(np_ * nb).astype(dt, copy=False) * s.quad_weights
             )
-            if multi_rhs:
-                out[:, far_ids] = (
-                    dens.astype(dt, copy=False) * surf.quad_weights[None, :]
-                ) @ k_f.T
-            else:
-                out[far_ids] = k_f @ (
-                    dens.reshape(n_p * n_b).astype(dt, copy=False)
-                    * surf.quad_weights
+    n_b = 0
+    if len(ci) > 0:
+        ncl, p = len(ci), (op._bbq_order if order is None else int(order))
+        xsa, nsa = np.empty((ncl, 3)), np.empty((ncl, 3))
+        da, sa, ha = np.full(ncl, float("inf")), np.ones(ncl), np.empty(ncl)
+        nchk = 5 if (multi or ball_radius_scale is not None) else 4
+        for li, tid in enumerate(ci):
+            for pid in map(int, np.argsort(lb[tid])[: min(nchk, np_)]):
+                us, vs, ds, _ = closest_point_on_patch_batch(
+                    tp[tid : tid + 1], s.panel_nodes[pid], s.gl_x
                 )
-
-    n_balls = 0
-    if len(close_ids) > 0:
-        n_cl, p_ord = (
-            len(close_ids),
-            (op._bbq_order if order is None else int(order)),
-        )
-        x_star_arr, n_star_arr = np.empty((n_cl, 3)), np.empty((n_cl, 3))
-        dist_arr, side_arr, h_loc_arr = (
-            np.full(n_cl, float("inf")),
-            np.ones(n_cl),
-            np.empty(n_cl),
-        )
-        n_chk = 5 if (multi_rhs or ball_radius_scale is not None) else 4
-        for loc_i, tid in enumerate(close_ids):
-            for pid in map(int, np.argsort(lb_dists[tid])[: min(n_chk, n_p)]):
-                u_s, v_s, d_s, _ = closest_point_on_patch_batch(
-                    t_pts[tid : tid + 1], surf.panel_nodes[pid], surf.gl_x
-                )
-                if float(d_s[0]) < dist_arr[loc_i]:
-                    pt_s, nr_s, _ = eval_intrinsic_patch_chart(
-                        surf.panel_nodes[pid], surf.gl_x, u_s, v_s
+                if float(ds[0]) < da[li]:
+                    ps, nrs, _ = eval_intrinsic_patch_chart(
+                        s.panel_nodes[pid], s.gl_x, us, vs
                     )
-                    dist_arr[loc_i], x_star_arr[loc_i], n_star_arr[loc_i] = (
-                        float(d_s[0]),
-                        pt_s[0],
-                        nr_s[0],
-                    )
-                    h_loc_arr[loc_i] = float(surf.panel_widths[pid])
-                    side_arr[loc_i] = (
-                        -1.0
-                        if float(np.dot(t_pts[tid] - pt_s[0], nr_s[0])) < 0.0
-                        else 1.0
-                    )
-
-        uncovered = np.ones(n_cl, dtype=bool)
-        for seed in np.argsort(dist_arr):
-            if not uncovered[seed]:
+                    da[li], xsa[li], nsa[li] = float(ds[0]), ps[0], nrs[0]
+                    ha[li] = float(s.panel_widths[pid])
+                    dot = float(np.dot(tp[tid] - ps[0], nrs[0]))
+                    sa[li] = -1.0 if dot < 0.0 else 1.0
+        unc = np.ones(ncl, bool)
+        for sd in np.argsort(da):
+            if not unc[sd]:
                 continue
-            x_st, n_st, side, h_loc, d_seed = (
-                x_star_arr[seed],
-                n_star_arr[seed],
-                float(side_arr[seed]),
-                float(h_loc_arr[seed]),
-                float(dist_arr[seed]),
-            )
-            safe_r = op._safe_ball_radius(x_st, n_st, side, h_loc)
+            xst, nst = xsa[sd], nsa[sd]
+            side, hl, dsd = float(sa[sd]), float(ha[sd]), float(da[sd])
+            sr = rad = op._safe_ball_radius(xst, nst, side, hl)
             if ball_radius_scale is not None:
                 rad = max(
-                    min(
-                        safe_r, max(float(ball_radius_scale) * h_loc, 0.65 * d_seed)
-                    ),
-                    0.05 * h_loc,
+                    min(sr, max(float(ball_radius_scale) * hl, 0.65 * dsd)),
+                    0.05 * hl,
                 )
-                if d_seed > 1.85 * rad:
-                    rad = min(safe_r, 0.65 * d_seed)
+                if dsd > 1.85 * rad:
+                    rad = min(sr, 0.65 * dsd)
+            ctr, rem = xst + side * rad * nst, np.flatnonzero(unc)
+            drem = np.linalg.norm(tp[ci[rem]] - ctr[None], axis=-1)
+            cov = rem[(sa[rem] == side) & (drem <= 0.9999999 * rad)]
+            if sd not in cov:
+                cov = np.append(cov, sd)
+            n_b += 1
+            val = _build_local_ball_impl(
+                op, ctr, rad, dens, order=p, multi_rhs=multi
+            ).evaluate(tp[ci[cov]])
+            if multi:
+                out[:, ci[cov]] = val.T
             else:
-                rad = safe_r
-            center = x_st + side * rad * n_st
-            rem_idx = np.flatnonzero(uncovered)
-            in_ball = (side_arr[rem_idx] == side) & (
-                np.linalg.norm(t_pts[close_ids[rem_idx]] - center[None, :], axis=-1)
-                <= 0.9999999 * rad
-            )
-            cov = rem_idx[in_ball]
-            if seed not in cov:
-                cov = np.append(cov, seed)
-            n_balls += 1
-            if multi_rhs:
-                y_src, n_src, w_src, d_mat = _assemble_ball_quad_sources(
-                    op, center, rad, dens, order=p_ord, multi_rhs=True
-                )
-                o_val, o_grad = eval_bbq_outgoing_and_grad(
-                    y_src - center[None, :],
-                    rad,
-                    p_ord,
-                    family=op.spec.family,
-                    param=op.spec.param,
-                )
-                b_mat = (
-                    np.sum(o_grad * n_src[:, None, :], axis=-1)
-                    if op.spec.is_double
-                    else o_val
-                )
-                b_val = eval_bbq_regular_basis(
-                    t_pts[close_ids[cov]] - center[None, :],
-                    rad,
-                    p_ord,
-                    family=op.spec.family,
-                    param=op.spec.param,
-                )[0]
-                out[:, close_ids[cov]] = (
-                    b_val @ (b_mat.T @ (d_mat * w_src[:, None]))
-                ).T
-            else:
-                ball = op.build_local_ball(center, rad, dens, order=p_ord)
-                out[close_ids[cov]] = ball.evaluate(t_pts[close_ids[cov]])
-            uncovered[cov] = False
-
-    return (out, n_balls) if return_ball_count else out
+                out[ci[cov]] = val
+            unc[cov] = False
+    return (out, n_b) if return_ball_count else out

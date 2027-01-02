@@ -45,33 +45,16 @@ except ImportError:
         return np.ascontiguousarray(rz @ ry @ rx, dtype=np.float64)
 
 
-#: Supported 3D PDE family identifiers (canonical registry names + UTS extensions).
 UniversalPDEKind = str
-
-#: Continuous symmetry class determining whether 1D zonal collapse applies.
 PDESymmetryKind = Literal[
-    "isotropic",
-    "affine_isotropic",
-    "gauge_isotropic",
-    "non_reducible",
+    "isotropic", "affine_isotropic", "gauge_isotropic", "non_reducible"
 ]
-
-#: Selected local-expansion execution strategy.
 LocalExpansionStrategy = Literal["target_specific", "shared_ball"]
 
-#: Ordered tuple of all supported PDE kernels in this module.
 ALL_UNIVERSAL_PDE_KINDS: tuple[str, ...] = (
-    "laplace",
-    "yukawa",
-    "helmholtz",
-    "biharmonic",
-    "modified_biharmonic",
-    "anisotropic_diffusion",
-    "advection_diffusion",
-    "stokes",
-    "navier_elasticity",
-    "fractional_laplacian",
-    "windowed_rke_erf",
+    "laplace", "yukawa", "helmholtz", "biharmonic", "modified_biharmonic",
+    "anisotropic_diffusion", "advection_diffusion", "stokes",
+    "navier_elasticity", "fractional_laplacian", "windowed_rke_erf",
 )
 
 DEFAULT_YUKAWA_KAPPA: float = 2.0
@@ -112,8 +95,8 @@ class UniversalPDESpec:
             or any(v <= 0.0 for v in self.aniso_eigenvalues)
         ):
             raise ValueError(
-                "aniso_eigenvalues must be 3 positive numbers, "
-                f"got {self.aniso_eigenvalues!r}"
+                "aniso_eigenvalues must be 3 positive numbers, got "
+                f"{self.aniso_eigenvalues!r}"
             )
         if self.kind in ("stokes", "navier_elasticity") and self.mu <= 0.0:
             raise ValueError(f"{self.kind} requires mu > 0, got {self.mu}")
@@ -125,8 +108,8 @@ class UniversalPDESpec:
             0.0 < self.fractional_s < 1.5
         ):
             raise ValueError(
-                "fractional_laplacian requires s in (0, 1.5), "
-                f"got {self.fractional_s}"
+                "fractional_laplacian requires s in (0, 1.5), got "
+                f"{self.fractional_s}"
             )
         if self.kind == "windowed_rke_erf" and self.sigma <= 0.0:
             raise ValueError(
@@ -201,56 +184,50 @@ class UniversalPDESpec:
     def fractional_prefactor(self) -> float:
         """Normalization :math:`c_s = \\Gamma(3/2-s)/(4^s \\pi^{3/2} \\Gamma(s))`."""
         s = float(self.fractional_s)
-        return float(
-            math.gamma(1.5 - s) / ((4.0**s) * (math.pi**1.5) * math.gamma(s))
-        )
+        den = (4.0**s) * (math.pi**1.5) * math.gamma(s)
+        return float(math.gamma(1.5 - s) / den)
 
     def radial_kernel_scalar(self, r: np.ndarray) -> np.ndarray:
         """Evaluate the underlying 1D radial scalar kernel :math:`G(r)`."""
-        dist = np.asarray(r, dtype=np.float64)
-        if self.kind == "laplace":
-            return _INV_4PI / dist
-        if self.kind == "yukawa":
-            return _INV_4PI * np.exp(-self.kappa * dist) / dist
-        if self.kind == "helmholtz":
-            return _INV_4PI * np.exp(1j * self.wavenumber * dist) / dist
-        if self.kind == "biharmonic":
-            return -_INV_8PI * dist
-        if self.kind == "modified_biharmonic":
+        d = np.asarray(r, dtype=np.float64)
+        k = self.kind
+        if k == "laplace":
+            return _INV_4PI / d
+        if k == "yukawa":
+            return _INV_4PI * np.exp(-self.kappa * d) / d
+        if k == "helmholtz":
+            return _INV_4PI * np.exp(1j * self.wavenumber * d) / d
+        if k == "biharmonic":
+            return -_INV_8PI * d
+        if k == "modified_biharmonic":
             kap = self.kappa
-            return (-_INV_4PI / (kap * kap)) * np.expm1(-kap * dist) / dist
-        if self.kind == "anisotropic_diffusion":
-            return (_INV_4PI / self.det_a_sqrt) / dist
-        if self.kind == "advection_diffusion":
-            kap = float(np.linalg.norm(self.drift))
-            return _INV_4PI * np.exp(-kap * dist) / dist
-        if self.kind == "fractional_laplacian":
+            return (-_INV_4PI / (kap * kap)) * np.expm1(-kap * d) / d
+        if k == "anisotropic_diffusion":
+            return (_INV_4PI / self.det_a_sqrt) / d
+        if k == "advection_diffusion":
+            return _INV_4PI * np.exp(-float(np.linalg.norm(self.drift)) * d) / d
+        if k == "fractional_laplacian":
             return self.fractional_prefactor * np.power(
-                dist, -2.0 * self.fractional_lambda
+                d, -2.0 * self.fractional_lambda
             )
-        if self.kind == "windowed_rke_erf":
-            sig = self.sigma
-            u = dist / sig
-            small = dist < 1e-4 * sig
-            d_safe = np.where(small, 1.0, dist)
-            u2 = np.where(small, u * u, 0.0)
+        if k == "windowed_rke_erf":
+            sig, u = self.sigma, d / self.sigma
+            sm = d < 1e-4 * sig
+            u2 = np.where(sm, u * u, 0.0)
             lim = (1.0 / (2.0 * (math.pi**1.5) * sig)) * (
                 1.0 - u2 / 3.0 + 0.1 * u2 * u2 - (u2**3) / 42.0
             )
-            return np.where(small, lim, _INV_4PI * special.erf(u) / d_safe)
-        raise ValueError(
-            f"PDE {self.kind!r} is a 3x3 vector kernel; use tensor_kernel_eval"
-        )
+            return np.where(
+                sm, lim, _INV_4PI * special.erf(u) / np.where(sm, 1.0, d)
+            )
+        raise ValueError(f"PDE {k!r} is a 3x3 vector kernel; use tensor_kernel_eval")
 
     def tensor_kernel_eval(self, disp: np.ndarray) -> np.ndarray:
         """Evaluate the :math:`3 \\times 3` Green's tensor for Stokes/Kelvinlet."""
         if not self.is_vector:
             raise ValueError(f"PDE {self.kind!r} is scalar, not a 3x3 tensor")
         return eval_vector_sl_greens_3d(
-            disp,
-            family=self.kind,
-            mu=float(self.mu),
-            nu=float(self.nu),
+            disp, family=self.kind, mu=float(self.mu), nu=float(self.nu),
             diag_tol_sq=0.0,
         )
 

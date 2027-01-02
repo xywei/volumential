@@ -21,23 +21,16 @@ LayerKind = Literal["single", "double", "stokeslet"]
 SetupMode = Literal["proxy_row_id", "full_dense_svd"]
 PairKind = Literal["edge_sharing", "vertex_sharing", "near_non_touching"]
 
-#: Supported PDE kernel families.
 VALID_KERNEL_FAMILIES: frozenset[str] = frozenset(
     {"laplace", "yukawa", "helmholtz", "stokeslet"}
 )
-#: Supported layer-potential kinds.
 VALID_LAYER_KINDS: frozenset[str] = frozenset({"single", "double", "stokeslet"})
-#: Supported touching-block assembly modes.
 VALID_SETUP_MODES: frozenset[str] = frozenset({"proxy_row_id", "full_dense_svd"})
-#: Supported near-neighbor pair geometric classifications.
 VALID_PAIR_KINDS: frozenset[str] = frozenset(
     {"edge_sharing", "vertex_sharing", "near_non_touching"}
 )
-
-_INV_4PI: float = 1.0 / (4.0 * math.pi)
-_INV_8PI: float = 1.0 / (8.0 * math.pi)
-_SQRT_PI: float = math.sqrt(math.pi)
-_PI_32: float = math.pi**1.5
+_I4P, _I8P = 1.0 / (4.0 * math.pi), 1.0 / (8.0 * math.pi)
+_SPI, _P32 = math.sqrt(math.pi), math.pi**1.5
 
 
 @dataclass(frozen=True)
@@ -88,347 +81,196 @@ class BBQKernelSpec:
         return 6 if self.is_stokeslet else 1
 
 
-def _yukawa_erfc_terms(
-    ua: np.ndarray, a_par: float
+def _yuk_ewald(
+    ua: np.ndarray, ap: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute ``(env, a_minus, a_plus)`` for Yukawa Ewald splitting."""
-    env = np.exp(-(ua * ua + a_par * a_par))
-    return env, env * special.erfcx(ua - a_par), env * special.erfcx(ua + a_par)
-
-
-def _yukawa_lim0(sigma: float, kap: float, a_par: float) -> float:
-    """Return the smooth ``r -> 0`` limit of ``G_long`` for Yukawa."""
-    return (1.0 / (2.0 * _PI_32 * sigma)) * math.exp(
-        -(a_par * a_par)
-    ) - _INV_4PI * kap * float(special.erfc(a_par))
+    env = np.exp(-(ua * ua + ap * ap))
+    return env, env * special.erfcx(ua - ap), env * special.erfcx(ua + ap)
 
 
 def _eval_stokeslet_window(
-    dx: np.ndarray,
-    dy: np.ndarray,
-    dz: np.ndarray,
-    r_true: np.ndarray,
-    r: np.ndarray,
-    safe_r2: np.ndarray,
-    nz: np.ndarray,
-    part: str,
-    sigma: float | None,
+    dx: np.ndarray, dy: np.ndarray, dz: np.ndarray, rt: np.ndarray,
+    r: np.ndarray, sr2: np.ndarray, nz: np.ndarray, part: str, sig: float | None,
 ) -> np.ndarray:
     """Evaluate full, short, or long 6-channel symmetric 3D Stokeslet tensor."""
-    if part == "full":
-        c_iso = np.where(nz, _INV_8PI / r, 0.0)
-        c_dyad = np.where(nz, _INV_8PI / (r * safe_r2), 0.0)
+    if part == "short":
+        assert sig is not None
+        u, ci, cd = rt / sig, np.zeros_like(r), np.zeros_like(r)
+        act = nz & (u < 6.5)
+        if np.any(act):
+            ua = u[act]
+            ga = (2.0 / (_SPI * sig)) * np.exp(-(ua * ua))
+            er = special.erfc(ua) / r[act]
+            ci[act], cd[act] = _I8P * (er - ga), _I8P * (er + ga) / sr2[act]
     else:
-        assert sigma is not None
-        u = r_true / sigma
-        if part == "short":
-            c_iso, c_dyad = np.zeros_like(r), np.zeros_like(r)
-            act = nz & (u < 6.5)
-            if np.any(act):
-                ua = u[act]
-                ga = (2.0 / (_SQRT_PI * sigma)) * np.exp(-(ua * ua))
-                erfc_r = special.erfc(ua) / r[act]
-                c_iso[act] = _INV_8PI * (erfc_r - ga)
-                c_dyad[act] = _INV_8PI * (erfc_r + ga) / safe_r2[act]
-        else:
-            c_iso = np.where(nz, _INV_8PI / r, 0.0)
-            c_dyad = np.where(nz, _INV_8PI / (r * safe_r2), 0.0)
+        ci, cd = np.where(nz, _I8P / r, 0.0), np.where(nz, _I8P / (r * sr2), 0.0)
+        if part == "long":
+            assert sig is not None
+            u = rt / sig
             act = u < 6.5
             if np.any(act):
-                ua, ra = u[act], r_true[act]
-                small = ra < 1e-3 * sigma
-                us2 = np.where(small, ua * ua, 0.0)
-                c_iso_s = (1.0 / (2.0 * _PI_32 * sigma)) * (
-                    1.0 - (2.0 / 3.0) * us2 + 0.3 * us2 * us2
-                )
-                c_dyad_s = (1.0 / (6.0 * _PI_32 * sigma**3)) * (
-                    1.0 - 0.6 * us2 + (3.0 / 14.0) * us2 * us2
-                )
-                ga = (2.0 / (_SQRT_PI * sigma)) * np.exp(-(ua * ua))
-                erf_r = np.where(small, 0.0, special.erf(ua) / r[act])
-                c_iso[act] = np.where(small, c_iso_s, _INV_8PI * (erf_r + ga))
-                c_dyad[act] = np.where(
-                    small, c_dyad_s, _INV_8PI * (erf_r - ga) / safe_r2[act]
-                )
-    return np.stack(
-        [
-            c_iso + c_dyad * dx * dx,
-            c_dyad * dx * dy,
-            c_dyad * dx * dz,
-            c_iso + c_dyad * dy * dy,
-            c_dyad * dy * dz,
-            c_iso + c_dyad * dz * dz,
-        ],
-        axis=0,
-    )
+                ua, sm = u[act], rt[act] < 1e-3 * sig
+                u2 = np.where(sm, ua * ua, 0.0)
+                cis = (1.0 - (2 / 3) * u2 + 0.3 * u2 * u2) / (2.0 * _P32 * sig)
+                cds = (1.0 - 0.6 * u2 + (3 / 14) * u2 * u2) / (6.0 * _P32 * sig**3)
+                ga = (2.0 / (_SPI * sig)) * np.exp(-(ua * ua))
+                er = np.where(sm, 0.0, special.erf(ua) / r[act])
+                ci[act] = np.where(sm, cis, _I8P * (er + ga))
+                cd[act] = np.where(sm, cds, _I8P * (er - ga) / sr2[act])
+    return np.stack([
+        ci + cd * dx * dx, cd * dx * dy, cd * dx * dz,
+        ci + cd * dy * dy, cd * dy * dz, ci + cd * dz * dz,
+    ], axis=0)
 
 
-def _eval_scalar_sl_window(
-    spec: BBQKernelSpec,
-    r_true: np.ndarray,
-    r: np.ndarray,
-    r2: np.ndarray,
-    nz: np.ndarray,
-    part: str,
-    sigma: float | None,
+def _eval_scalar_window(
+    spec: BBQKernelSpec, nd: np.ndarray | None, rt: np.ndarray, r: np.ndarray,
+    r2: np.ndarray, sr2: np.ndarray, nz: np.ndarray, part: str, sig: float | None,
 ) -> np.ndarray:
-    """Evaluate full, short, or long scalar single-layer kernel."""
+    """Evaluate full, short, or long scalar single- or double-layer kernel."""
+    fam, par, dl = spec.family, spec.param, spec.is_double
+    ih, iy, ir3 = fam == "helmholtz", fam == "yukawa", 1.0 / (r * sr2)
     if part == "full":
-        base = np.where(nz, _INV_4PI / r, 0.0)
-        if spec.family == "laplace":
-            return base
-        return base * np.exp(
-            (-spec.param if spec.family == "yukawa" else 1j * spec.param) * r
+        if not dl:
+            b = np.where(nz, _I4P / r, 0.0)
+            if fam == "laplace":
+                return b
+            return b * np.exp((-par if iy else 1j * par) * r)
+        assert nd is not None
+        b = np.where(nz, _I4P * nd * ir3, 0.0)
+        if fam == "laplace":
+            return b
+        kr = par * r
+        return b * (
+            (1.0 + kr) * np.exp(-kr) if iy else (1.0 - 1j * kr) * np.exp(1j * kr)
         )
-
-    assert sigma is not None
-    u = r_true / sigma
-    if spec.family == "laplace":
+    assert sig is not None
+    u = rt / sig
+    if iy:
+        ap, uc, kr = 0.5 * par * sig, 6.5 + 0.5 * par * sig, par * r
         if part == "short":
             out = np.zeros_like(r)
-            act = nz & (u < 6.5)
-            if np.any(act):
-                out[act] = _INV_4PI * special.erfc(u[act]) / r[act]
-            return out
-        out = np.where(nz, _INV_4PI / r, 0.0)
-        act = u < 6.5
-        if np.any(act):
-            ua, small = u[act], r_true[act] < 1e-3 * sigma
-            us2 = np.where(small, ua * ua, 0.0)
-            lim = (1.0 / (2.0 * _PI_32 * sigma)) * (
-                1.0 - us2 / 3.0 + 0.1 * us2 * us2 - (us2**3) / 42.0
-            )
-            out[act] = np.where(small, lim, _INV_4PI * special.erf(ua) / r[act])
-        return out
-
-    if spec.family == "yukawa":
-        kap, a_par = spec.param, 0.5 * spec.param * sigma
-        u_cut = 6.5 + a_par
-        if part == "short":
-            out = np.zeros_like(r)
-            act = nz & (u < u_cut)
-            if np.any(act):
-                _, am, ap = _yukawa_erfc_terms(u[act], a_par)
-                out[act] = (0.5 * _INV_4PI) * (am + ap) / r[act]
-            return out
-        out = np.where(nz, _INV_4PI * np.exp(-kap * r) / r, 0.0)
-        act = u < u_cut
-        if np.any(act):
-            ua, small = u[act], r_true[act] < 1e-3 * sigma
-            _, am, ap = _yukawa_erfc_terms(ua, a_par)
-            g_s = np.where(small, 0.0, (0.5 * _INV_4PI) * (am + ap) / r[act])
-            lim0 = _yukawa_lim0(sigma, kap, a_par)
-            c2 = (
-                kap * kap * lim0 - math.exp(-(a_par * a_par)) / (_PI_32 * sigma**3)
-            ) / 6.0
-            out[act] = np.where(small, lim0 + c2 * r2[act], out[act] - g_s)
-        return out
-
-    k_w = spec.param
-    if part == "short":
-        out = np.zeros_like(r)
-        act = nz & (u < 6.5)
-        if np.any(act):
-            ra = r[act]
-            out[act] = _INV_4PI * special.erfc(u[act]) * np.cos(k_w * ra) / ra
-        return out
-    re_val = np.where(nz, _INV_4PI * np.cos(k_w * r) / r, 0.0)
-    act = u < 6.5
-    if np.any(act):
-        ua, ra = u[act], r_true[act]
-        small = ra < 1e-3 * sigma
-        us2 = np.where(small, ua * ua, 0.0)
-        re_lim = (
-            (1.0 / (2.0 * _PI_32 * sigma))
-            * (1.0 - us2 / 3.0 + 0.1 * us2 * us2)
-            * np.cos(k_w * ra)
-        )
-        re_val[act] = np.where(
-            small, re_lim, _INV_4PI * special.erf(ua) * np.cos(k_w * ra) / r[act]
-        )
-    return re_val + 1j * (_INV_4PI * k_w) * np.sinc((k_w / math.pi) * r_true)
-
-
-def _eval_scalar_dl_window(
-    spec: BBQKernelSpec,
-    ndot: np.ndarray,
-    r_true: np.ndarray,
-    r: np.ndarray,
-    safe_r2: np.ndarray,
-    nz: np.ndarray,
-    part: str,
-    sigma: float | None,
-) -> np.ndarray:
-    """Evaluate full, short, or long scalar double-layer kernel."""
-    if part == "full":
-        base = np.where(nz, _INV_4PI * ndot / (r * safe_r2), 0.0)
-        if spec.family == "laplace":
-            return base
-        kr = spec.param * r
-        return base * (
-            (1.0 + kr) * np.exp(-kr)
-            if spec.family == "yukawa"
-            else (1.0 - 1j * kr) * np.exp(1j * kr)
-        )
-
-    assert sigma is not None
-    u = r_true / sigma
-    if spec.family == "laplace":
-        if part == "short":
-            out = np.zeros_like(r)
-            act = nz & (u < 6.5)
-            if np.any(act):
-                ua = u[act]
-                fac = special.erfc(ua) + (2.0 / _SQRT_PI) * ua * np.exp(-(ua * ua))
-                out[act] = _INV_4PI * ndot[act] * fac / (r[act] * safe_r2[act])
-            return out
-        out = np.where(nz, _INV_4PI * ndot / (r * safe_r2), 0.0)
-        act = u < 6.5
-        if np.any(act):
-            ua, nda, small = u[act], ndot[act], r_true[act] < 2e-3 * sigma
-            us2 = np.where(small, ua * ua, 0.0)
-            lim = (
-                nda
-                / (3.0 * _PI_32 * sigma**3)
-                * (1.0 - 0.6 * us2 + (3.0 / 14.0) * us2 * us2)
-            )
-            fac_l = special.erf(ua) - (2.0 / _SQRT_PI) * ua * np.exp(-(ua * ua))
-            out[act] = np.where(
-                small, lim, _INV_4PI * nda * fac_l / (r[act] * safe_r2[act])
-            )
-        return out
-
-    if spec.family == "yukawa":
-        kap, a_par = spec.param, 0.5 * spec.param * sigma
-        u_cut = 6.5 + a_par
-        if part == "short":
-            out = np.zeros_like(r)
-            act = nz & (u < u_cut)
-            if np.any(act):
-                ua, ra = u[act], r[act]
-                env, am, ap = _yukawa_erfc_terms(ua, a_par)
-                fac_s = (
-                    (am + ap) + (kap * ra) * (am - ap) + (4.0 / _SQRT_PI) * ua * env
-                )
-                out[act] = (0.5 * _INV_4PI) * ndot[act] * fac_s / (ra * safe_r2[act])
-            return out
-        kr_all = kap * r
-        out = np.where(
-            nz,
-            _INV_4PI * ndot * (1.0 + kr_all) * np.exp(-kr_all) / (r * safe_r2),
-            0.0,
-        )
-        act = u < u_cut
-        if np.any(act):
-            ua, sra, nda, small = (
-                u[act],
-                r[act],
-                ndot[act],
-                r_true[act] < 2e-3 * sigma,
-            )
-            env, am, ap = _yukawa_erfc_terms(ua, a_par)
-            fac_s = (am + ap) + (kap * sra) * (am - ap) + (4.0 / _SQRT_PI) * ua * env
-            k_s = np.where(
-                small, 0.0, (0.5 * _INV_4PI) * nda * fac_s / (sra * safe_r2[act])
-            )
-            lim0 = _yukawa_lim0(sigma, kap, a_par)
-            neg_2c2 = (
-                math.exp(-(a_par * a_par)) / (_PI_32 * sigma**3) - kap * kap * lim0
-            ) / 3.0
-            out[act] = np.where(small, nda * neg_2c2, out[act] - k_s)
-        return out
-
-    k_w = spec.param
-    if part == "short":
-        out = np.zeros_like(r)
-        act = nz & (u < 6.5)
+        elif not dl:
+            out = np.where(nz, _I4P * np.exp(-kr) / r, 0.0)
+        else:
+            assert nd is not None
+            out = np.where(nz, _I4P * nd * (1.0 + kr) * np.exp(-kr) * ir3, 0.0)
+        act = (nz & (u < uc)) if part == "short" else (u < uc)
         if np.any(act):
             ua, ra = u[act], r[act]
-            kra, erfc_u = k_w * ra, special.erfc(ua)
-            fac_s = (erfc_u + (2.0 / _SQRT_PI) * ua * np.exp(-(ua * ua))) * np.cos(
-                kra
-            ) + kra * erfc_u * np.sin(kra)
-            out[act] = _INV_4PI * ndot[act] * fac_s / (ra * safe_r2[act])
+            env, am, ap_ = _yuk_ewald(ua, ap)
+            eap = math.exp(-(ap * ap))
+            l0 = eap / (2.0 * _P32 * sig) - _I4P * par * float(special.erfc(ap))
+            d3 = eap / (_P32 * sig**3) - par * par * l0
+            if not dl:
+                gs = (0.5 * _I4P) * (am + ap_) / ra
+                out[act] = gs if part == "short" else np.where(
+                    rt[act] < 1e-3 * sig, l0 - (d3 / 6.0) * r2[act], out[act] - gs
+                )
+            else:
+                assert nd is not None
+                nda = nd[act]
+                fs = (am + ap_) + (par * ra) * (am - ap_) + (4.0 / _SPI) * ua * env
+                ks = (0.5 * _I4P) * nda * fs * ir3[act]
+                out[act] = ks if part == "short" else np.where(
+                    rt[act] < 2e-3 * sig, nda * (d3 / 3.0), out[act] - ks
+                )
         return out
-    kr = k_w * r_true
-    cos_kr, sin_kr = np.cos(kr), np.sin(kr)
-    re_val = np.where(
-        nz, _INV_4PI * ndot * (cos_kr + kr * sin_kr) / (r * safe_r2), 0.0
+    if part == "short":
+        out, act = np.zeros_like(r), nz & (u < 6.5)
+        if np.any(act):
+            ua, ra = u[act], r[act]
+            eu = special.erfc(ua)
+            if not dl:
+                v = _I4P * eu / ra
+                out[act] = v * np.cos(par * ra) if ih else v
+            else:
+                assert nd is not None
+                f0 = eu + (2.0 / _SPI) * ua * np.exp(-(ua * ua))
+                fac = (
+                    f0 * np.cos(par * ra) + (par * ra) * eu * np.sin(par * ra)
+                    if ih else f0
+                )
+                out[act] = _I4P * nd[act] * fac * ir3[act]
+        return out
+    if not dl:
+        rv = np.where(nz, _I4P * (np.cos(par * r) if ih else 1.0) / r, 0.0)
+        act = u < 6.5
+        if np.any(act):
+            ua, ra, sm = u[act], rt[act], rt[act] < 1e-3 * sig
+            u2 = np.where(sm, ua * ua, 0.0)
+            poly = 1.0 - u2 / 3.0 + 0.1 * u2 * u2 - (0.0 if ih else (u2**3) / 42.0)
+            lim, ev = poly / (2.0 * _P32 * sig), _I4P * special.erf(ua) / r[act]
+            if ih:
+                ck = np.cos(par * ra)
+                lim, ev = lim * ck, ev * ck
+            rv[act] = np.where(sm, lim, ev)
+        return rv + 1j * (_I4P * par) * np.sinc((par / math.pi) * rt) if ih else rv
+    assert nd is not None
+    kr = par * rt
+    ck, sk = (np.cos(kr), np.sin(kr)) if ih else (None, None)
+    rv = np.where(
+        nz,
+        _I4P * nd * ((ck + kr * sk) if ih else 1.0) * ir3,  # type: ignore[operator]
+        0.0,
     )
     act = u < 6.5
     if np.any(act):
-        ua, nda, small = u[act], ndot[act], r_true[act] < 2e-3 * sigma
-        erf_u = special.erf(ua)
-        fac_l = (erf_u - (2.0 / _SQRT_PI) * ua * np.exp(-(ua * ua))) * cos_kr[
-            act
-        ] + kr[act] * erf_u * sin_kr[act]
-        re_lim = (
-            nda
-            * _INV_4PI
-            * (
-                4.0 / (3.0 * _SQRT_PI * sigma**3)
-                + 2.0 * k_w * k_w / (_SQRT_PI * sigma)
+        ua, nda, sm = u[act], nd[act], rt[act] < 2e-3 * sig
+        eu = special.erf(ua)
+        f0 = eu - (2.0 / _SPI) * ua * np.exp(-(ua * ua))
+        if ih:
+            assert ck is not None and sk is not None
+            fl = f0 * ck[act] + kr[act] * eu * sk[act]
+            lim = nda * _I4P * (
+                4.0 / (3.0 * _SPI * sig**3) + 2.0 * par * par / (_SPI * sig)
             )
-        )
-        re_val[act] = np.where(
-            small, re_lim, _INV_4PI * nda * fac_l / (r[act] * safe_r2[act])
-        )
-    im_lim = ndot * _INV_4PI * (k_w**3 / 3.0) * (1.0 - 0.1 * kr * kr + kr**4 / 280.0)
-    im_val = np.where(
-        r_true < 2e-3 * sigma,
-        im_lim,
-        _INV_4PI * ndot * (sin_kr - kr * cos_kr) / (r * safe_r2),
-    )
-    return re_val + 1j * im_val
+        else:
+            u2 = np.where(sm, ua * ua, 0.0)
+            fl = f0
+            lim = (nda / (3.0 * _P32 * sig**3)) * (
+                1.0 - 0.6 * u2 + (3.0 / 14.0) * u2 * u2
+            )
+        rv[act] = np.where(sm, lim, _I4P * nda * fl * ir3[act])
+    if not ih:
+        return rv
+    assert ck is not None and sk is not None
+    iml = nd * _I4P * (par**3 / 3.0) * (1.0 - 0.1 * kr * kr + kr**4 / 280.0)
+    return rv + 1j * np.where(rt < 2e-3 * sig, iml, _I4P * nd * (sk - kr * ck) * ir3)
 
 
 def eval_windowed_kernel(
-    diff: np.ndarray,
-    normals: np.ndarray | None,
-    spec: BBQKernelSpec,
-    *,
-    part: Literal["full", "short", "long"] = "full",
-    sigma: float | None = None,
+    diff: np.ndarray, normals: np.ndarray | None, spec: BBQKernelSpec,
+    *, part: Literal["full", "short", "long"] = "full", sigma: float | None = None,
 ) -> np.ndarray:
     """Evaluate full, windowed short-range, or smooth long-range 3D kernel."""
     if part != "full" and (sigma is None or sigma <= 0.0):
         raise ValueError("sigma > 0 is required for part='short' or 'long'")
     dx, dy, dz = diff[..., 0], diff[..., 1], diff[..., 2]
     r2 = dx * dx + dy * dy + dz * dz
-    nz = r2 > 1e-28
-    r_true = np.sqrt(r2)
-    safe_r2 = np.where(nz, r2, 1.0)
-    r = np.where(nz, r_true, 1.0)
+    nz, rt = r2 > 1e-28, np.sqrt(r2)
+    sr2, r = np.where(nz, r2, 1.0), np.where(nz, rt, 1.0)
     if spec.is_stokeslet:
-        return _eval_stokeslet_window(
-            dx, dy, dz, r_true, r, safe_r2, nz, part, sigma
-        )
-    if not spec.is_double:
-        return _eval_scalar_sl_window(spec, r_true, r, r2, nz, part, sigma)
-    if normals is None:
-        raise ValueError("normals array is required for double-layer kernel")
-    ndot = dx * normals[..., 0] + dy * normals[..., 1] + dz * normals[..., 2]
-    return _eval_scalar_dl_window(spec, ndot, r_true, r, safe_r2, nz, part, sigma)
+        return _eval_stokeslet_window(dx, dy, dz, rt, r, sr2, nz, part, sigma)
+    nd: np.ndarray | None = None
+    if spec.is_double:
+        if normals is None:
+            raise ValueError("normals array is required for double-layer kernel")
+        nd = dx * normals[..., 0] + dy * normals[..., 1] + dz * normals[..., 2]
+    return _eval_scalar_window(spec, nd, rt, r, r2, sr2, nz, part, sigma)
 
 
 def greens_boundary_data_3d(
-    nodes: np.ndarray,
-    normals: np.ndarray,
-    spec: BBQKernelSpec,
-    source_pt: np.ndarray,
+    nodes: np.ndarray, normals: np.ndarray, spec: BBQKernelSpec, src: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return exact interior-regular PDE boundary data ``(u, du/dn)``."""
-    diff = nodes - source_pt[None, :]
-    r = np.linalg.norm(diff, axis=-1)
-    rdotn = np.sum(diff * normals, axis=-1)
+    df = nodes - src[None]
+    r, rn = np.linalg.norm(df, axis=-1), np.sum(df * normals, axis=-1)
     if spec.family == "laplace":
-        return _INV_4PI / r, -_INV_4PI * rdotn / (r**3)
-    if spec.family == "yukawa":
-        kr = spec.param * r
-        em = _INV_4PI * np.exp(-kr) / r
-        return em, -em * (1.0 + kr) * rdotn / (r * r)
-    if spec.family == "helmholtz":
-        kr = spec.param * r
-        ep = _INV_4PI * np.exp(1j * kr) / r
-        return ep, -ep * (1.0 - 1j * kr) * rdotn / (r * r)
+        return _I4P / r, -_I4P * rn / (r**3)
+    if spec.family in ("yukawa", "helmholtz"):
+        kr, sg = spec.param * r, (-1.0 if spec.family == "yukawa" else 1j)
+        v = _I4P * np.exp(sg * kr) / r
+        return v, -v * (1.0 - sg * kr) * rn / (r * r)
     raise ValueError("greens_boundary_data_3d is defined for scalar PDEs only")

@@ -7,9 +7,15 @@ import threading
 from typing import Any
 
 import numpy as np
-from loopty import Schedule, StageBundle
+from loopty import Schedule
 from loopty.runtime import set_num_threads
 
+from volumential.fmm._bie_common.dispatch import (
+    DUMMY_F64,
+    as_f64,
+    as_i32,
+    compile_stage_bundle,
+)
 from volumential.fmm._universal_ts_kernels._sb_nonpoly import (
     sb_auto_zonal_scalar_3d_knl,
     sb_biharmonic_3d_knl,
@@ -27,18 +33,11 @@ from volumential.fmm._universal_ts_kernels._ts_nonpoly import (
 )
 
 
-_DUMMY_F64_1D = np.zeros(1, dtype=np.float64)
 _DUMMY_F64_2D = np.zeros((1, 3), dtype=np.float64)
 _DUMMY_I32_1D = np.zeros(2, dtype=np.int32)
-for _a in (_DUMMY_F64_1D, _DUMMY_F64_2D, _DUMMY_I32_1D):
+for _a in (_DUMMY_F64_2D, _DUMMY_I32_1D):
     _a.setflags(write=False)
 
-_BUNDLE_EXTRA_CFLAGS = (
-    "-fno-wrapv",
-    "-ffp-contract=fast",
-    "-fno-math-errno",
-    "-fno-trapping-math",
-)
 _BUNDLE_LOCK = threading.Lock()
 _BUNDLE_STATE: dict[str, Any] = {"initialized": False, "handle": None}
 _STAGE_KNLS: dict[str, Any] = {
@@ -58,22 +57,22 @@ _STAGE_KNLS: dict[str, Any] = {
 
 def _f1(arr: np.ndarray) -> np.ndarray:
     """Return contiguous 1D ``float64`` view."""
-    return np.ascontiguousarray(arr, dtype=np.float64).ravel()
+    return as_f64(arr).ravel()
 
 
 def _f3(arr: np.ndarray) -> np.ndarray:
     """Return contiguous ``(N, 3)`` ``float64`` view."""
-    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1, 3)
+    return as_f64(arr).reshape(-1, 3)
 
 
 def _i1(arr: np.ndarray) -> np.ndarray:
     """Return contiguous 1D ``int32`` view."""
-    return np.ascontiguousarray(arr, dtype=np.int32).ravel()
+    return as_i32(arr).ravel()
 
 
 def _opt_f1(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
     """Return ``(present_flag, contiguous_1d_float64)`` for optional array."""
-    return (0, _DUMMY_F64_1D) if arr is None else (1, _f1(arr))
+    return (0, DUMMY_F64) if arr is None else (1, _f1(arr))
 
 
 def _opt_f3(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
@@ -87,103 +86,25 @@ def _opt_i1(arr: np.ndarray | None) -> tuple[int, np.ndarray]:
 
 
 def _build_uts_stage_bundle() -> Any:
-    """Compile all 12 checked Loopty non-polyhedral UTS kernels in 1 ``cc`` call."""
+    """Compile all checked Loopty non-polyhedral UTS kernels in 1 ``cc`` call."""
     waive = "balls b write disjoint [tgt_offsets[b], tgt_offsets[b+1]) slices"
     stages = {
         n: Schedule(k).parallelize_disjoint("b", waive_reason=waive)
         for n, k in _STAGE_KNLS.items()
     }
-    for omp, native in ((True, True), (False, True), (False, False)):
-        try:
-            return StageBundle(
-                stages,
-                name="volumential_uts_v021",
-                openmp=omp,
-                opt_level=3,
-                native=native,
-                extra_flags=_BUNDLE_EXTRA_CFLAGS,
-                cache=True,
-                compose_inner_contracts=True,
-            ).compile()
-        except Exception:
-            continue
-    return None
-
-
-def _pack_scalar_tail(
-    centers: np.ndarray,
-    sources: np.ndarray,
-    charges: np.ndarray | None,
-    normals: np.ndarray | None,
-    dipoles: np.ndarray | None,
-    src_offsets: np.ndarray | None,
-    targets: np.ndarray,
-    tgt_offsets: np.ndarray,
-    out: np.ndarray,
-) -> tuple[int, int, int, tuple[Any, ...]]:
-    """Pack shared scalar source/target/dipole arguments."""
-    hc, q_arr = _opt_f1(charges)
-    hn, n_arr = _opt_f3(normals)
-    hd_a, d_arr = _opt_f1(dipoles)
-    uso, soff = _opt_i1(src_offsets)
-    return (
-        hc,
-        (1 if (hn and hd_a) else 0),
-        uso,
-        (
-            _f3(centers),
-            _f3(sources),
-            q_arr,
-            n_arr,
-            d_arr,
-            soff,
-            _f3(targets),
-            _i1(tgt_offsets),
-            out,
-        ),
+    compiled, _ = compile_stage_bundle(
+        stages, name="volumential_uts_v021", compose_inner_contracts=True
     )
+    return compiled
 
 
-def _pack_vec_tail(
-    centers: np.ndarray,
-    sources: np.ndarray,
-    forces: np.ndarray,
-    src_offsets: np.ndarray | None,
-    targets: np.ndarray,
-    tgt_offsets: np.ndarray,
-    out: np.ndarray,
-) -> tuple[int, tuple[Any, ...]]:
-    """Pack shared vector source/target/force arguments."""
-    uso, soff = _opt_i1(src_offsets)
-    return uso, (
-        _f3(centers),
-        _f3(sources),
-        _f3(forces),
-        soff,
-        _f3(targets),
-        _i1(tgt_offsets),
-        out,
-    )
-
-
-def _pack_helmholtz_args(
-    order: int,
-    wavenumber: float,
-    centers: np.ndarray,
-    sources: np.ndarray,
-    charges_re: np.ndarray | None,
-    charges_im: np.ndarray | None,
-    normals: np.ndarray | None,
-    dipoles_re: np.ndarray | None,
-    dipoles_im: np.ndarray | None,
-    src_offsets: np.ndarray | None,
-    n_src_shared: int,
-    targets: np.ndarray,
-    tgt_offsets: np.ndarray,
-    out_re: np.ndarray,
-    out_im: np.ndarray,
-) -> tuple[Any, ...]:
+def _pack_helmholtz_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
     """Pack shared complex Helmholtz arguments for TS and SB stages."""
+    (
+        order, wavenumber, centers, sources, charges_re, charges_im,
+        normals, dipoles_re, dipoles_im, src_offsets, n_src_shared,
+        targets, tgt_offsets, out_re, out_im,
+    ) = args
     hqr, qr = _opt_f1(charges_re)
     hqi, qi = _opt_f1(charges_im)
     hn, n_arr = _opt_f3(normals)
@@ -192,31 +113,15 @@ def _pack_helmholtz_args(
     hd = 1 if (hn and hdr) else 0
     uso, soff = _opt_i1(src_offsets)
     return (
-        int(order),
-        float(wavenumber),
-        hqr,
-        1 if (hqr and hqi) else 0,
-        hd,
-        1 if (hd and hdi) else 0,
-        uso,
-        int(n_src_shared),
-        _f3(centers),
-        _f3(sources),
-        qr,
-        qi,
-        n_arr,
-        dr,
-        di,
-        soff,
-        _f3(targets),
-        _i1(tgt_offsets),
-        out_re,
-        out_im,
+        int(order), float(wavenumber), hqr, 1 if (hqr and hqi) else 0,
+        hd, 1 if (hd and hdi) else 0, uso, int(n_src_shared),
+        _f3(centers), _f3(sources), qr, qi, n_arr, dr, di, soff,
+        _f3(targets), _i1(tgt_offsets), out_re, out_im,
     )
 
 
 class _UniversalTSStageFacade:
-    """Compact facade routing universal-TS evaluators to one compiled StageBundle."""
+    """Compact facade routing universal-TS evaluators to one StageBundle."""
 
     def __init__(self, compiled_bundle: Any) -> None:
         self._bundle = compiled_bundle
@@ -234,48 +139,36 @@ class _UniversalTSStageFacade:
             self._bundle[stage](*args)
 
     def _call_scalar(
-        self,
-        stage: str,
-        n_balls: int,
-        prefix: tuple[Any, ...],
-        rest: tuple[Any, ...],
-        *,
-        extra_post_n: tuple[Any, ...] = (),
+        self, stage: str, n_balls: int, prefix: tuple[Any, ...],
+        rest: tuple[Any, ...], *, extra_post_n: tuple[Any, ...] = (),
         extra_arrs: tuple[Any, ...] = (),
     ) -> None:
         """Unpack standard scalar tail, pack flags, and invoke ``stage``."""
         c, s, q, n, d, so, n_src, t, to, nt, out = rest
-        hc, hd, uso, tail = _pack_scalar_tail(c, s, q, n, d, so, t, to, out)
+        hc, q_arr = _opt_f1(q)
+        hn, n_arr = _opt_f3(n)
+        hd_a, d_arr = _opt_f1(d)
+        uso, soff = _opt_i1(so)
         self._call(
-            stage,
-            nt,
-            n_balls,
-            *prefix,
-            hc,
-            hd,
-            uso,
-            int(n_src),
-            *extra_post_n,
-            *extra_arrs,
-            *tail,
+            stage, nt, n_balls, *prefix, hc, 1 if (hn and hd_a) else 0,
+            uso, int(n_src), *extra_post_n, *extra_arrs,
+            _f3(c), _f3(s), q_arr, n_arr, d_arr, soff, _f3(t), _i1(to), out,
         )
 
     def _call_vec(
-        self,
-        stage: str,
-        n_balls: int,
-        prefix: tuple[Any, ...],
-        rest: tuple[Any, ...],
-        *,
-        extra_arrs: tuple[Any, ...] = (),
+        self, stage: str, n_balls: int, prefix: tuple[Any, ...],
+        rest: tuple[Any, ...], *, extra_arrs: tuple[Any, ...] = (),
     ) -> None:
         """Unpack standard vector tail and invoke ``stage``."""
         c, s, f, so, n_src, t, to, nt, out = rest
-        uso, tail = _pack_vec_tail(c, s, f, so, t, to, out)
-        self._call(stage, nt, n_balls, *prefix, uso, int(n_src), *extra_arrs, *tail)
+        uso, soff = _opt_i1(so)
+        self._call(
+            stage, nt, n_balls, *prefix, uso, int(n_src), *extra_arrs,
+            _f3(c), _f3(s), _f3(f), soff, _f3(t), _i1(to), out,
+        )
 
     def _call_yukawa(
-        self, stage: str, n_balls: int, order: int, kappa: float, *rest: Any
+        self, stage: str, n_balls: int, order: int, kappa: float, *rest: Any,
     ) -> None:
         """Shared Yukawa / advection-diffusion dispatcher for TS and SB."""
         drift = rest[-3]
@@ -286,11 +179,8 @@ class _UniversalTSStageFacade:
             else (1, float(dr[0]), float(dr[1]), float(dr[2]))
         )
         self._call_scalar(
-            stage,
-            n_balls,
-            (int(order), float(kappa)),
-            (*rest[:-3], rest[-2], rest[-1]),
-            extra_post_n=post,
+            stage, n_balls, (int(order), float(kappa)),
+            (*rest[:-3], rest[-2], rest[-1]), extra_post_n=post,
         )
 
     def ts_yukawa_3d(self, *args: Any) -> None:
@@ -303,62 +193,34 @@ class _UniversalTSStageFacade:
 
     def ts_helmholtz_3d(self, n_balls: int, *args: Any) -> None:
         """Dispatch target-specific O(p) complex Helmholtz kernel."""
-        self._call(
-            "ts_helmholtz_3d",
-            args[-3],
-            n_balls,
-            *_pack_helmholtz_args(*args[:-3], args[-2], args[-1]),
-        )
+        packed = _pack_helmholtz_args((*args[:-3], args[-2], args[-1]))
+        self._call("ts_helmholtz_3d", args[-3], n_balls, *packed)
 
     def sb_helmholtz_3d(self, n_balls: int, *args: Any) -> None:
         """Dispatch shared-ball O(p^2) complex Helmholtz kernel."""
-        self._call(
-            "sb_helmholtz_3d",
-            args[-3],
-            n_balls,
-            *_pack_helmholtz_args(*args[:-3], args[-2], args[-1]),
-        )
+        packed = _pack_helmholtz_args((*args[:-3], args[-2], args[-1]))
+        self._call("sb_helmholtz_3d", args[-3], n_balls, *packed)
 
     def ts_auto_zonal_scalar_3d(
-        self,
-        n_balls: int,
-        order: int,
-        n_panels: int,
-        n_r: int,
-        n_rr: int,
-        r_max: float,
-        panel_edges: np.ndarray,
-        coeffs: np.ndarray,
-        dcoeffs_dr: np.ndarray | None,
-        *rest: Any,
+        self, n_balls: int, order: int, n_panels: int, n_r: int, n_rr: int,
+        r_max: float, panel_edges: np.ndarray, coeffs: np.ndarray,
+        dcoeffs_dr: np.ndarray | None, *rest: Any,
     ) -> None:
         """Dispatch automatic zonal scalar O(p) kernel."""
         self._call_scalar(
-            "ts_auto_zonal_scalar_3d",
-            n_balls,
-            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)),
-            rest,
+            "ts_auto_zonal_scalar_3d", n_balls,
+            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)), rest,
             extra_arrs=(_f1(panel_edges), _f1(coeffs), _opt_f1(dcoeffs_dr)[1]),
         )
 
     def ts_auto_zonal_vector_3d(
-        self,
-        n_balls: int,
-        order: int,
-        n_panels: int,
-        n_r: int,
-        n_rr: int,
-        r_max: float,
-        panel_edges: np.ndarray,
-        coeffs: np.ndarray,
-        *rest: Any,
+        self, n_balls: int, order: int, n_panels: int, n_r: int, n_rr: int,
+        r_max: float, panel_edges: np.ndarray, coeffs: np.ndarray, *rest: Any,
     ) -> None:
         """Dispatch automatic 5-invariant zonal vector O(p) kernel."""
         self._call_vec(
-            "ts_auto_zonal_vector_3d",
-            n_balls,
-            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)),
-            rest,
+            "ts_auto_zonal_vector_3d", n_balls,
+            (int(order), int(n_panels), int(n_r), int(n_rr), float(r_max)), rest,
             extra_arrs=(_f1(panel_edges), _f1(coeffs)),
         )
 
@@ -366,22 +228,13 @@ class _UniversalTSStageFacade:
         """Dispatch shared-ball O(p^2) Laplace / anisotropic diffusion kernel."""
         aniso_mat, pref = rest[-4], rest[-3]
         if aniso_mat is not None:
-            post: tuple[Any, ...] = (
-                1,
-                *(
-                    float(v)
-                    for v in np.asarray(aniso_mat, dtype=np.float64).reshape(9)
-                ),
-                float(pref),
-            )
+            a_arr = np.asarray(aniso_mat, dtype=np.float64).reshape(9)
+            post: tuple[Any, ...] = (1, *(float(v) for v in a_arr), float(pref))
         else:
             post = (0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, float(pref))
         self._call_scalar(
-            "sb_laplace_3d",
-            n_balls,
-            (int(order),),
-            (*rest[:-4], rest[-2], rest[-1]),
-            extra_post_n=post,
+            "sb_laplace_3d", n_balls, (int(order),),
+            (*rest[:-4], rest[-2], rest[-1]), extra_post_n=post,
         )
 
     def sb_biharmonic_3d(self, n_balls: int, order: int, *rest: Any) -> None:
@@ -389,72 +242,44 @@ class _UniversalTSStageFacade:
         self._call_scalar("sb_biharmonic_3d", n_balls, (int(order),), rest)
 
     def sb_elasticity_3d(
-        self, n_balls: int, order: int, c1: float, c2: float, *rest: Any
+        self, n_balls: int, order: int, c1: float, c2: float, *rest: Any,
     ) -> None:
         """Dispatch shared-ball O(p^2) Stokeslet / Kelvinlet kernel."""
         self._call_vec(
-            "sb_elasticity_3d", n_balls, (int(order), float(c1), float(c2)), rest
+            "sb_elasticity_3d", n_balls, (int(order), float(c1), float(c2)), rest,
         )
 
     def sb_fractional_laplacian_3d(
-        self,
-        n_balls: int,
-        order: int,
-        lam: float,
-        c_s: float,
-        gamma_mat: np.ndarray,
-        *rest: Any,
+        self, n_balls: int, order: int, lam: float, c_s: float,
+        gamma_mat: np.ndarray, *rest: Any,
     ) -> None:
         """Dispatch shared-ball O(p^2) fractional Laplacian kernel."""
         self._call_scalar(
-            "sb_fractional_laplacian_3d",
-            n_balls,
-            (int(order), float(lam), float(c_s)),
-            rest,
-            extra_arrs=(_f1(gamma_mat),),
+            "sb_fractional_laplacian_3d", n_balls,
+            (int(order), float(lam), float(c_s)), rest, extra_arrs=(_f1(gamma_mat),),
         )
 
     def sb_auto_zonal_scalar_3d(
-        self,
-        n_balls: int,
-        order: int,
-        n_panels: int,
-        n_r: int,
-        n_rr: int,
-        max_rank: int,
-        r_max: float,
-        panel_edges: np.ndarray,
-        svd_ranks: np.ndarray,
-        svd_u: np.ndarray,
-        svd_v: np.ndarray,
-        svd_dv: np.ndarray | None,
-        *rest: Any,
+        self, n_balls: int, order: int, n_panels: int, n_r: int, n_rr: int,
+        max_rank: int, r_max: float, panel_edges: np.ndarray, svd_ranks: np.ndarray,
+        svd_u: np.ndarray, svd_v: np.ndarray, svd_dv: np.ndarray | None, *rest: Any,
     ) -> None:
         """Dispatch shared-ball O(p^2) automatic zonal scalar kernel."""
+        pre = (
+            int(order), int(n_panels), int(n_r), int(n_rr), int(max_rank),
+            float(r_max),
+        )
+        arrs = (
+            _f1(panel_edges), _i1(svd_ranks), _f1(svd_u), _f1(svd_v),
+            _opt_f1(svd_dv)[1],
+        )
         self._call_scalar(
-            "sb_auto_zonal_scalar_3d",
-            n_balls,
-            (
-                int(order),
-                int(n_panels),
-                int(n_r),
-                int(n_rr),
-                int(max_rank),
-                float(r_max),
-            ),
-            rest,
-            extra_arrs=(
-                _f1(panel_edges),
-                _i1(svd_ranks),
-                _f1(svd_u),
-                _f1(svd_v),
-                _opt_f1(svd_dv)[1],
-            ),
+            "sb_auto_zonal_scalar_3d", n_balls, pre, rest, extra_arrs=arrs,
         )
 
 
 def _uts_ext_func_specs() -> tuple[Any, ...]:
-    """Return empty external-C spec tuple (100% Loopty StageBundle, 0 raw C99)."""
+    """Return empty external-C spec tuple (100% Loopty StageBundle)."""
     return ()
 
 
