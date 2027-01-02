@@ -1,864 +1,887 @@
 # SPDX-License-Identifier: MIT
-"""3D Dual-Space Multilevel Kernel-Splitting volume solver (Box-DMK)."""
+"""3D Dual-Space Multilevel Kernel-Splitting volume solver (FastNativeBoxDMK)."""
 
 from __future__ import annotations
 
 import math
 import time
-from typing import Any, Literal
+from functools import lru_cache
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
+from numpy.polynomial.legendre import leggauss
+from scipy.special import erf, erfc, erfcinv, erfcx
 
-from volumential.fmm.fast_volume_pareto._dmk_kernels import (
-    _run_dmk_downward_loopty_impl,
-    _run_dmk_upward_loopty_impl,
-    _run_pw_level_loopty_impl,
-    _run_pw_level_numpy_impl,
-)
-from volumential.fmm.fast_volume_pareto._dmk_tables import (
-    _build_dmk_1d_transfer_mats,
-    _build_dmk_sym_pw_mats,
-    _eval_pareto_diff_fourier_3d,
-    _eval_pareto_root_fourier_3d,
-    _pareto_select_dmk_plan,
-    _ParetoDMKPlanSpec,
-    _select_dmk_proxy_order,
-)
-from volumential.fmm.fast_volume_pareto._sog_tables import (
+from volumential.fmm.fast_volume_pareto.list1_engine import (
+    FastSOGList1Engine,
+    _apply_tree_cross_group_sog,
+    _apply_tree_same_level_sog,
     _build_dmk_local_sog_expansion,
 )
-from volumential.fmm.fast_volume_pareto.list1_engine import FastSOGList1Engine
 from volumential.fmm.fast_volume_pareto.octree import (
     CrossLevelPairGroup,
     VolumeOctree3D,
 )
-from volumential.fmm.fast_volume_pareto.topology import SparseSweepTopology
+from volumential.fmm.fast_volume_pareto.topology import (
+    SparseSweepTopology,
+    _get_split_topo,
+)
 from volumential.fmm.fast_volume_pareto.types import (
     ParetoBackend,
     ParetoKernelKind,
     ParetoVolumeTiming,
+    _f64,
+    _i32,
     _read_vmhwm_mb,
+    _reshape_leaf_input,
     pareto_native_c_available,
+)
+from volumential.mesh.lagrange import (
+    barycentric_lagrange_weights,
+    evaluate_lagrange_basis_1d_all,
 )
 
 
+_SQRT2, _INV_PI = math.sqrt(2.0), 1.0 / math.pi
+_GL32_X, _GL32_W = leggauss(32)
+
+
+class _ParetoDMKLevelSpec(NamedTuple):
+    """Per-level 3D plane-wave discretization spec for :class:`FastNativeBoxDMK`."""
+
+    level: int
+    box_extent: float
+    sigma_fine: float
+    sigma_coarse: float
+    n_pw: int
+    h_pw: float
+    k_max: float
+    k_1d: np.ndarray
+
+
+class _ParetoDMKPlanSpec(NamedTuple):
+    """Multilevel 3D DMK kernel-splitting and plane-wave plan."""
+
+    root_extent: float
+    nlevels: int
+    eps: float
+    sigma_root: float
+    root_level: _ParetoDMKLevelSpec
+    diff_levels: tuple[_ParetoDMKLevelSpec, ...]
+
+
+def _pareto_root_window_params(
+    sig: float, r_trunc: float
+) -> tuple[float, float, float]:
+    """Return ``(r_mid, s_win, r_support)`` for the smooth 3D root taper."""
+    bw = min(max(r_trunc / (math.sqrt(3.0) * sig) + 0.5, 6.0), 9.0)
+    r_mid = r_trunc + bw * sig
+    return r_mid, sig, r_mid + bw * sig
+
+
+def _make_trap_grid(
+    h_pw: float, k_target: float
+) -> tuple[int, float, float, np.ndarray]:
+    """Construct symmetric odd 1D trapezoidal Fourier grid."""
+    nh = max(1, math.ceil(k_target / h_pw))
+    return (
+        2 * nh + 1, h_pw, float(nh * h_pw),
+        np.arange(-nh, nh + 1, dtype=np.float64) * h_pw,
+    )
+
+
+def _pareto_select_dmk_plan(
+    root_extent: float, nlevels: int, eps: float
+) -> _ParetoDMKPlanSpec:
+    """Select 3D scalar DMK splitting scales and Fourier plane-wave grids."""
+    l_r, eps_f = float(root_extent), float(eps)
+    beta_x = _SQRT2 * float(erfcinv(0.2 * eps_f))
+    beta_k = max(beta_x, 2.0)
+    for _ in range(6):
+        arg = (2.0 / (3.0 * beta_k * beta_k)) / (0.1 * eps_f)
+        beta_k = math.sqrt(2.0 * math.log(max(arg, math.e)))
+    sig_r = l_r / beta_x
+    _, _, r_supp = _pareto_root_window_params(sig_r, math.sqrt(3.0) * l_r)
+    h_r = (2.0 * math.pi) / (l_r + r_supp)
+    root_s = _ParetoDMKLevelSpec(
+        -1, l_r, sig_r, math.inf, *_make_trap_grid(h_r, beta_k / sig_r)
+    )
+    diffs = tuple(
+        _ParetoDMKLevelSpec(
+            lv, bl := l_r * (0.5**lv), sf := 0.5 * (sc := sig_r * (0.5**lv)), sc,
+            *_make_trap_grid((2.0 * math.pi) / (3.0 * bl), beta_k / sf),
+        )
+        for lv in range(int(nlevels))
+    )
+    return _ParetoDMKPlanSpec(l_r, int(nlevels), eps_f, sig_r, root_s, diffs)
+
+
+def _eval_pareto_diff_fourier_3d(
+    kernel: ParetoKernelKind, kappa: float,
+    k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sigma_fine: float, sigma_coarse: float,
+) -> np.ndarray:
+    """Evaluate 3D Laplace/Yukawa DMK difference Fourier symbol."""
+    k2 = k_grid[0] ** 2 + k_grid[1] ** 2 + k_grid[2] ** 2
+    sf2, sc2 = 0.5 * sigma_fine * sigma_fine, 0.5 * sigma_coarse * sigma_coarse
+    if kernel == "laplace":
+        ef, ds = np.exp(-sf2 * k2), sc2 - sf2
+        arg = ds * k2
+        sm, out = arg < 1e-4, np.empty_like(k2)
+        if np.any(sm):
+            a = arg[sm]
+            out[sm] = ef[sm] * ds * (1.0 - 0.5 * a + a * a / 6.0 - a**3 / 24.0)
+        if np.any(~sm):
+            out[~sm] = (ef[~sm] - np.exp(-sc2 * k2[~sm])) / k2[~sm]
+        return out
+    l2 = float(kappa) ** 2
+    return (np.exp(-sf2 * (k2 + l2)) - np.exp(-sc2 * (k2 + l2))) / (k2 + l2)
+
+
+@lru_cache(maxsize=64)
+def _cached_root_radial_quad_3d(
+    kernel: str, kappa: float, sig: float, rt: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cached 3D smooth-windowed root radial nodes and weights."""
+    r_mid, s_w, r_sup = _pareto_root_window_params(sig, rt)
+    n_p = max(16, math.ceil(r_sup / max(0.35 * sig, 0.05 * rt)))
+    ed = np.linspace(0.0, r_sup, n_p + 1)
+    md, hl = 0.5 * (ed[:-1] + ed[1:]), 0.5 * (ed[1:] - ed[:-1])
+    r = (md[:, None] + hl[:, None] * _GL32_X[None]).ravel()
+    w = (hl[:, None] * _GL32_W[None]).ravel()
+    inv_sw = 1.0 / (_SQRT2 * s_w)
+    win = 0.5 * (erfc((r - r_mid) * inv_sw) - erfc((r + r_mid) * inv_sw))
+    w_s = np.empty_like(r)
+    c0 = 1.0 / (2.0 * math.pi * math.sqrt(2.0 * math.pi) * sig)
+    if kernel == "laplace":
+        x = r / (_SQRT2 * sig)
+        sm = x < 1e-4
+        if np.any(sm):
+            x2 = x[sm] ** 2
+            w_s[sm] = c0 * (1.0 - x2 / 3.0 + x2 * x2 / 10.0 - x2**3 / 42.0)
+        if np.any(~sm):
+            w_s[~sm] = erf(x[~sm]) / (4.0 * math.pi * r[~sm])
+    else:
+        lam = float(kappa)
+        ls, u, lr = lam * sig / _SQRT2, r / (_SQRT2 * sig), lam * r
+        e_ul = np.exp(-u * u - ls * ls)
+        tp = e_ul * erfcx(u + ls)
+        tm = (
+            np.exp(-lr) * erfc(ls - u) if np.all(ls - u >= -6.0)
+            else np.where(
+                ls - u >= 0.0, e_ul * erfcx(ls - u),
+                2.0 * np.exp(-lr) - e_ul * erfcx(u - ls),
+            )
+        )
+        sm = r < 1e-6 * sig
+        if np.any(sm):
+            w_s[sm] = math.exp(-ls * ls) * c0 - (lam / (4.0 * math.pi)) * float(
+                erfc(ls)
+            )
+        if np.any(~sm):
+            w_s[~sm] = (tm - tp) / (8.0 * math.pi * r[~sm])
+    return _f64(r), _f64(4.0 * math.pi * (r * r) * w_s * win * w)
+
+
+def _eval_pareto_root_fourier_3d(
+    kernel: ParetoKernelKind, kappa: float,
+    k_grid: tuple[np.ndarray, np.ndarray, np.ndarray],
+    sigma_root: float, r_trunc: float,
+) -> np.ndarray:
+    """Evaluate smoothly truncated 3D Laplace/Yukawa root Fourier symbol."""
+    kn = np.sqrt(k_grid[0] ** 2 + k_grid[1] ** 2 + k_grid[2] ** 2)
+    uk, inv = np.unique(kn.ravel(), return_inverse=True)
+    rn, wt = _cached_root_radial_quad_3d(
+        kernel, float(kappa), float(sigma_root), float(r_trunc)
+    )
+    vals = np.empty(uk.size, dtype=np.float64)
+    for i0 in range(0, uk.size, 512):
+        i1 = min(uk.size, i0 + 512)
+        vals[i0:i1] = np.sinc(np.outer(uk[i0:i1], rn) * _INV_PI) @ wt
+    return vals[inv].reshape(kn.shape)
+
+
+@lru_cache(maxsize=64)
+def _select_dmk_proxy_order(
+    k_max_times_b: float, sigma_fine_over_b: float, tol: float
+) -> int:
+    """Select smallest even GL proxy order ``P`` for kernel-weighted PWs."""
+    kbm, sfb, tgt = float(k_max_times_b), float(sigma_fine_over_b), 0.3 * float(tol)
+    ut, kbs = np.linspace(-1.0, 1.0, 65), np.linspace(0.0, kbm, 25)[1:]
+    damp = np.exp(-0.5 * (sfb * kbs) ** 2)
+    for pev in range(8, 74, 2):
+        xi = leggauss(pev)[0]
+        lm = evaluate_lagrange_basis_1d_all(
+            xi, ut, weights=barycentric_lagrange_weights(xi)
+        ).T
+        worst = 0.0
+        for kb, df in zip(kbs, damp, strict=True):
+            om = 0.5 * float(kb)
+            ec = float(np.max(np.abs(lm @ np.cos(om * xi) - np.cos(om * ut))))
+            es = float(np.max(np.abs(lm @ np.sin(om * xi) - np.sin(om * ut))))
+            worst = max(worst, float(df) * max(ec, es))
+            if worst > tgt:
+                break
+        if worst <= tgt:
+            return pev
+    return 72
+
+
+@lru_cache(maxsize=64)
+def _build_dmk_1d_transfer_mats(
+    q: int, p_proxy: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cached 1D GL proxy transfer matrices ``(den2pc, pc2pot, c2p0..p2c1)``."""
+    xq, (xip, wp) = 0.5 * leggauss(q)[0], leggauss(p_proxy)
+    xp, wp_u = 0.5 * xip, 0.5 * wp
+    bwq, bwp = barycentric_lagrange_weights(xq), barycentric_lagrange_weights(xp)
+    pc2p = _f64(evaluate_lagrange_basis_1d_all(xp, xq, weights=bwp).T)
+    d2pc = _f64(
+        wp_u[:, None] * evaluate_lagrange_basis_1d_all(xq, xp, weights=bwq).T
+    )
+    p2c0, p2c1 = (
+        _f64(evaluate_lagrange_basis_1d_all(xp, 0.5 * xp + s, weights=bwp).T)
+        for s in (-0.25, 0.25)
+    )
+    return d2pc, pc2p, _f64(p2c0.T), _f64(p2c1.T), p2c0, p2c1
+
+
+@lru_cache(maxsize=64)
+def _build_dmk_sym_pw_mats(
+    p_proxy: int, n_pw: int, h_pw_times_b: float
+) -> tuple[np.ndarray, ...]:
+    """Cached real parity-folded PW transforms and 1D colleague shift tables."""
+    xph, mh = 0.5 * leggauss(p_proxy)[0][: p_proxy // 2], n_pw // 2
+    kh = np.arange(mh + 1, dtype=np.float64) * float(h_pw_times_b)
+    kf = np.arange(-mh, mh + 1, dtype=np.float64) * float(h_pw_times_b)
+    ang = kh[:, None] * xph[None]
+    cf, sf = _f64(np.cos(ang)), _f64(np.sin(ang))
+    return (
+        cf, sf, _f64(cf.T), _f64(sf.T),
+        _f64(np.cos(kf)), _f64(np.sin(kf)), _f64(np.cos(kh)), _f64(np.sin(kh)),
+    )
+
+
+def _octant_einsum_3d(
+    m0: np.ndarray, m1: np.ndarray, oi: int, arr: np.ndarray
+) -> np.ndarray:
+    """Contract 3D tensor with per-axis octant matrices ``(m0, m1)``."""
+    return np.einsum(
+        "ai,bj,ck,ijk->abc", m1 if (oi & 4) else m0, m1 if (oi & 2) else m0,
+        m1 if (oi & 1) else m0, arr,
+    )
+
+
+def _apply_axis3_dmk(
+    self: Any, m0: np.ndarray, m1: np.ndarray, src: np.ndarray,
+    octs: np.ndarray | None, scale: float, ni: int, no: int, tag: str | None,
+) -> np.ndarray:
+    """Apply separable 3D uniform or octant-selected contractions via Loopty."""
+    from volumential.fmm._pareto_kernels import native_c_pareto_kernel
+
+    nb = int(src.shape[0])
+    knl = native_c_pareto_kernel("dmk_axis0_contract_rot", "<f8", parallel=(nb >= 4))
+    al = self._dmk_tmp if tag is not None else (lambda _s, sh: np.empty(sh))
+    t1, t2 = al(f"{tag}_1", (nb, ni * ni, no)), al(f"{tag}_2", (nb, ni * no, no))
+    t3, zs = al(f"{tag}_3", (nb, no * no, no)), np.zeros(nb, np.int32)
+    ss = (
+        (zs, zs, zs) if octs is None
+        else tuple(_i32((octs >> sh) & 1) for sh in (2, 1, 0))
+    )
+    knl(m0, m1, ss[0], float(scale), src.reshape(nb, ni, ni * ni), t1)
+    knl(m0, m1, ss[1], 1.0, t1.reshape(nb, ni, ni * no), t2)
+    knl(m0, m1, ss[2], 1.0, t2.reshape(nb, ni, no * no), t3)
+    return t3.reshape(nb, no**3)
+
+
 class FastNativeBoxDMK:
-    """Compiled C99+OpenMP+AVX2+FMA 3D Box-DMK with cached ``< 50 ms`` setup.
-
-    Implements true Dual-Space Multilevel Kernel-Splitting (DMK) on uniform
-    and 2:1-graded adaptive 3D Gauss--Legendre octrees (``q = 4..16``, Laplace
-    and Yukawa) with:
-
-    - Zero List-3 and zero List-4 interactions (exact telescoping across all
-      adaptive leaf levels).
-    - Streaming leaf-proxy memory management (only internal boxes allocate
-      ``P^3`` proxy arrays, keeping peak RSS well below ``500 MB`` even at
-      ``tol = 1e-10``).
-    - Real even/odd parity-folded half-spectrum 3D plane-wave transforms
-      (``8x`` fewer FLOPs than naive complex 3D DFTs).
-    - 3-stage separable 1D colleague plane-wave shifts.
-    - :class:`FastSOGList1Engine` for all same-level and touching cross-level
-      local residual Gaussians.
-    """
+    """Compiled Loopty Native-C 3D Box-DMK with cached ``< 50 ms`` setup."""
 
     def __init__(
-        self,
-        tree: VolumeOctree3D,
-        *,
-        quad_order: int,
-        kernel: ParetoKernelKind = "laplace",
-        kappa: float = 0.0,
-        tol: float = 1.0e-9,
-        backend: ParetoBackend = "auto",
+        self, tree: VolumeOctree3D, *, quad_order: int,
+        kernel: ParetoKernelKind = "laplace", kappa: float = 0.0,
+        tol: float = 1.0e-9, backend: ParetoBackend = "auto",
     ) -> None:
         t0 = time.perf_counter()
-        self.tree: VolumeOctree3D = tree
-        self.quad_order: int = int(quad_order)
-        self.n_q: int = self.quad_order**3
-        self.kernel: ParetoKernelKind = kernel
-        self.kappa: float = float(kappa)
-        self.tol: float = float(tol)
+        self.tree, self.quad_order = tree, int(quad_order)
+        self.n_q = self.quad_order**3
+        self.kernel, self.kappa, self.tol = kernel, float(kappa), float(tol)
         self.backend: ParetoBackend = backend
-        self.n_leaves: int = tree.n_leaves
-        self.n_dof: int = self.n_leaves * self.n_q
-
-        # Build DMK multilevel splitting schedule
-        # Difference levels run 0 .. tree.max_level - 1 (n_diff = tree.max_level).
-        # _pareto_select_dmk_plan applies a ~10x conservative safety margin;
-        # calibrating eps_split = min(0.05, 10.0 * tol) keeps >= 5x margin
-        # while trimming proxy_order and n_pw to the true Pareto frontier.
+        self.n_leaves, self.n_dof = tree.n_leaves, tree.n_leaves * self.n_q
         if self.kernel == "yukawa" and (
             not math.isfinite(self.kappa) or self.kappa <= 0.0
         ):
-            raise ValueError(
-                f"Yukawa kernel requires finite kappa > 0, got {kappa!r}"
-            )
-        n_diff = max(0, tree.max_level)
-        eps_split = min(0.05, 10.0 * self.tol)
+            raise ValueError(f"Yukawa requires finite kappa > 0, got {kappa!r}")
+
         self.plan: _ParetoDMKPlanSpec = _pareto_select_dmk_plan(
-            tree.root_extent, n_diff, eps=eps_split
+            tree.root_extent, max(0, tree.max_level), eps=min(0.05, 10.0 * self.tol)
         )
-
-        # Select minimal even kernel-weighted proxy order P (14..50 for 1e-3..1e-10)
-        p_root = _select_dmk_proxy_order(
-            self.plan.root_level.k_max * self.plan.root_level.box_extent,
-            self.plan.root_level.sigma_fine / self.plan.root_level.box_extent,
-            self.tol,
-        )
-        if self.plan.diff_levels:
-            d0 = self.plan.diff_levels[0]
-            p_diff = _select_dmk_proxy_order(
-                d0.k_max * d0.box_extent,
-                d0.sigma_fine / d0.box_extent,
-                self.tol,
+        rl = self.plan.root_level
+        d0 = self.plan.diff_levels[0] if self.plan.diff_levels else rl
+        self.proxy_order = max(
+            _select_dmk_proxy_order(
+                sp.k_max * sp.box_extent, sp.sigma_fine / sp.box_extent, self.tol
             )
-            self.proxy_order: int = max(p_root, p_diff)
-        else:
-            self.proxy_order = p_root
-        self.n_p: int = self.proxy_order**3
-
-        # Cached 1D proxy transfer matrices (shared across all levels!)
+            for sp in (rl, d0)
+        )
+        self.n_p = self.proxy_order**3
         (
-            self._den2pc,
-            self._pc2pot,
-            self._c2p_0,
-            self._c2p_1,
-            self._p2c_0,
-            self._p2c_1,
+            self._den2pc, self._pc2pot, self._c2p_0, self._c2p_1,
+            self._p2c_0, self._p2c_1,
         ) = _build_dmk_1d_transfer_mats(self.quad_order, self.proxy_order)
-        # Fused leaf<->parent 1D operators (5x faster upward/downward leaf passes!)
-        self._leaf2p_0 = np.ascontiguousarray(
-            self._c2p_0 @ self._den2pc, dtype=np.float64
-        )
-        self._leaf2p_1 = np.ascontiguousarray(
-            self._c2p_1 @ self._den2pc, dtype=np.float64
-        )
-        self._p2leaf_0 = np.ascontiguousarray(
-            self._pc2pot @ self._p2c_0, dtype=np.float64
-        )
-        self._p2leaf_1 = np.ascontiguousarray(
-            self._pc2pot @ self._p2c_1, dtype=np.float64
+        self._leaf2p_0, self._leaf2p_1, self._p2leaf_0, self._p2leaf_1 = (
+            _f64(a @ b) for a, b in (
+                (self._c2p_0, self._den2pc), (self._c2p_1, self._den2pc),
+                (self._pc2pot, self._p2c_0), (self._pc2pot, self._p2c_1),
+            )
         )
 
-        def _make_fused_leaf_pw(
-            pw_mats: tuple[np.ndarray, ...],
-        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-            if (self.quad_order & 1) != 0:
+        def _fused(pm: tuple[np.ndarray, ...]) -> tuple[np.ndarray, ...] | None:
+            if self.quad_order & 1:
                 return None
-            c_f, s_f, c_i, s_i = pw_mats[0], pw_mats[1], pw_mats[2], pw_mats[3]
-            ph = self.proxy_order // 2
-            qh = self.quad_order // 2
-            d_ev = self._den2pc[:ph, :qh] + self._den2pc[ph:, :qh][::-1, :]
-            d_od = self._den2pc[:ph, :qh] - self._den2pc[ph:, :qh][::-1, :]
-            m_ev = self._pc2pot[:qh, :ph] + self._pc2pot[:qh, ph:][:, ::-1]
-            m_od = self._pc2pot[:qh, :ph] - self._pc2pot[:qh, ph:][:, ::-1]
-            return (
-                np.ascontiguousarray(c_f @ d_ev, dtype=np.float64),
-                np.ascontiguousarray(s_f @ d_od, dtype=np.float64),
-                np.ascontiguousarray(m_ev @ c_i, dtype=np.float64),
-                np.ascontiguousarray(m_od @ s_i, dtype=np.float64),
+            cf, sf, ci, si = pm[:4]
+            ph, qh = self.proxy_order // 2, self.quad_order // 2
+            dh, mh = self._den2pc[ph:, :qh][::-1], self._pc2pot[:qh, ph:][:, ::-1]
+            return tuple(_f64(m) for m in (
+                cf @ (self._den2pc[:ph, :qh] + dh),
+                sf @ (self._den2pc[:ph, :qh] - dh),
+                (self._pc2pot[:qh, :ph] + mh) @ ci,
+                (self._pc2pot[:qh, :ph] - mh) @ si,
+            ))
+
+        def _eval_kft(sp: _ParetoDMKLevelSpec, is_r: bool) -> np.ndarray:
+            return self._build_half_kft(
+                sp.k_1d, sp.h_pw, is_root=is_r,
+                sigma_fine=sp.sigma_fine, sigma_coarse=sp.sigma_coarse,
             )
 
-        # Cached PW transforms and real half-spectrum kernel FT tables
         self._root_pw_mats = _build_dmk_sym_pw_mats(
-            self.proxy_order,
-            self.plan.root_level.n_pw,
-            self.plan.root_level.h_pw * self.plan.root_level.box_extent,
+            self.proxy_order, rl.n_pw, rl.h_pw * rl.box_extent
         )
-        self._root_leaf_pw = _make_fused_leaf_pw(self._root_pw_mats)
-        self._root_kft = self._build_half_kft(
-            self.plan.root_level.k_1d,
-            self.plan.root_level.h_pw,
-            is_root=True,
-            sigma_fine=self.plan.root_level.sigma_fine,
-            sigma_coarse=math.inf,
-        )
+        self._root_leaf_pw = _fused(self._root_pw_mats)
+        self._root_kft = _eval_kft(rl, True)
+        self._diff_pw_mats = [
+            _build_dmk_sym_pw_mats(self.proxy_order, s.n_pw, s.h_pw * s.box_extent)
+            for s in self.plan.diff_levels
+        ]
+        self._diff_leaf_pw = [_fused(pm) for pm in self._diff_pw_mats]
+        self._diff_kft = [_eval_kft(s, False) for s in self.plan.diff_levels]
 
-        self._diff_pw_mats: list[Any] = []
-        self._diff_leaf_pw: list[Any] = []
-        self._diff_kft: list[np.ndarray] = []
-        for dspec in self.plan.diff_levels:
-            pm = _build_dmk_sym_pw_mats(
-                self.proxy_order,
-                dspec.n_pw,
-                dspec.h_pw * dspec.box_extent,
-            )
-            self._diff_pw_mats.append(pm)
-            self._diff_leaf_pw.append(_make_fused_leaf_pw(pm))
-            self._diff_kft.append(
-                self._build_half_kft(
-                    dspec.k_1d,
-                    dspec.h_pw,
-                    is_root=False,
-                    sigma_fine=dspec.sigma_fine,
-                    sigma_coarse=dspec.sigma_coarse,
-                )
-            )
-
-        # Prebuild level metadata for streaming upward/downward and PW passes
         self._level_box_is_leaf: list[np.ndarray] = []
         self._level_box_slot: list[np.ndarray] = []
         self._level_int_ranges: list[tuple[int, int]] = []
         self._parent_level_meta: dict[
             int, tuple[np.ndarray, np.ndarray, np.ndarray]
         ] = {}
-        for lev in range(tree.n_levels):
-            b0, b1 = int(tree.level_starts[lev]), int(tree.level_starts[lev + 1])
-            isl = np.ascontiguousarray(tree.box_is_leaf[b0:b1], dtype=np.int32)
-            slot = np.where(
-                isl == 1,
-                tree.box_to_leaf[b0:b1],
-                tree.box_to_internal[b0:b1],
-            ).astype(np.int32)
+        for lv in range(tree.n_levels):
+            b0, b1 = int(tree.level_starts[lv]), int(tree.level_starts[lv + 1])
+            isl = _i32(tree.box_is_leaf[b0:b1])
             self._level_box_is_leaf.append(isl)
-            self._level_box_slot.append(np.ascontiguousarray(slot, dtype=np.int32))
-            int_mask = isl == 0
-            if np.any(int_mask):
-                i_ids = tree.box_to_internal[b0:b1][int_mask]
-                self._level_int_ranges.append((int(i_ids[0]), int(i_ids[-1]) + 1))
+            self._level_box_slot.append(_i32(np.where(
+                isl == 1, tree.box_to_leaf[b0:b1], tree.box_to_internal[b0:b1]
+            )))
+            im = isl == 0
+            if np.any(im):
+                iids = tree.box_to_internal[b0:b1][im]
+                self._level_int_ranges.append((int(iids[0]), int(iids[-1]) + 1))
+                if lv < tree.max_level:
+                    pb = np.arange(b0, b1, dtype=np.int32)[im]
+                    ch = tree.box_children[pb]
+                    v, cs = ch >= 0, np.where(ch >= 0, ch, 0)
+                    ci = _i32(np.where(v, tree.box_is_leaf[cs], -1))
+                    csl = _i32(np.where(
+                        ci == 1, tree.box_to_leaf[cs],
+                        np.where(v, tree.box_to_internal[cs], -1),
+                    ))
+                    self._parent_level_meta[lv] = (
+                        _i32(tree.box_to_internal[pb]), ci, csl
+                    )
             else:
                 self._level_int_ranges.append((0, 0))
 
-            if lev < tree.max_level:
-                # Internal boxes at this level
-                int_mask = isl == 0
-                if np.any(int_mask):
-                    p_boxes = np.arange(b0, b1, dtype=np.int32)[int_mask]
-                    p_int_ids = np.ascontiguousarray(
-                        tree.box_to_internal[p_boxes], dtype=np.int32
-                    )
-                    n_p_lev = int(p_boxes.size)
-                    ch_isl = np.full((n_p_lev, 8), -1, dtype=np.int32)
-                    ch_slot = np.full((n_p_lev, 8), -1, dtype=np.int32)
-                    for ip, pb in enumerate(p_boxes):
-                        for oct_i in range(8):
-                            cb = int(tree.box_children[pb, oct_i])
-                            if cb >= 0:
-                                if tree.box_is_leaf[cb] == 1:
-                                    ch_isl[ip, oct_i] = 1
-                                    ch_slot[ip, oct_i] = int(tree.box_to_leaf[cb])
-                                else:
-                                    ch_isl[ip, oct_i] = 0
-                                    ch_slot[ip, oct_i] = int(
-                                        tree.box_to_internal[cb]
-                                    )
-                    self._parent_level_meta[lev] = (p_int_ids, ch_isl, ch_slot)
-
         self._all_topos = tree.all_box_level_topologies()
         self._same_topos = tree.same_level_leaf_topologies()
-
-        # Build local SOG engines for exact telescoping residual G_loc(sigma_loc):
-        # - For leaves at level ell == max_level: residual sigma = sigma_{max_level}
-        #   => sigma / b_ell = sigma_root / root_extent = 1 / beta_x.
-        # - For leaves at level ell < max_level: they participated in diff level ell,
-        #   so their residual sigma = sigma_{ell+1} = 0.5 * (b_ell / beta_x)!
-        # - For cross-level touching pair (coarse ell, fine ell+1): both participated
-        #   up to diff level ell, so residual sigma = 0.5 * (b_ell / beta_x)!
-        self._sigma_ratio_finest: float = self.plan.sigma_root / tree.root_extent
+        sr_f, need_c = self.plan.sigma_root / tree.root_extent, not tree.is_uniform
         self._local_sog_finest: dict[int, FastSOGList1Engine] = {}
         self._local_sog_coarse: dict[int, FastSOGList1Engine] = {}
-        need_cross = not tree.is_uniform
+
+        def _mk(hb: float, sr: float, *, cross: bool) -> FastSOGList1Engine:
+            kb = 0.0 if self.kernel == "laplace" else self.kappa * hb
+            return FastSOGList1Engine(
+                self.quad_order, kernel=self.kernel, kappa=self.kappa,
+                box_extent=hb, tol=self.tol, cross_level=cross,
+                custom_expansion=_build_dmk_local_sog_expansion(
+                    self.quad_order, sr, kb, self.tol, cross_level_margin=cross
+                ),
+            )
 
         if self.kernel == "laplace":
-            exp_fin = _build_dmk_local_sog_expansion(
-                self.quad_order, self._sigma_ratio_finest, 0.0, self.tol
-            )
-            self._unit_local_finest = FastSOGList1Engine(
-                self.quad_order,
-                kernel="laplace",
-                kappa=0.0,
-                box_extent=1.0,
-                tol=self.tol,
-                cross_level=False,
-                custom_expansion=exp_fin,
+            self._unit_local_finest: FastSOGList1Engine | None = _mk(
+                1.0, sr_f, cross=False
             )
             self._local_sog_finest[tree.max_level] = self._unit_local_finest
-
-            if need_cross:
-                exp_crs = _build_dmk_local_sog_expansion(
-                    self.quad_order,
-                    0.5 * self._sigma_ratio_finest,
-                    0.0,
-                    self.tol,
-                    cross_level_margin=True,
-                )
-                self._unit_local_coarse: FastSOGList1Engine | None = (
-                    FastSOGList1Engine(
-                        self.quad_order,
-                        kernel="laplace",
-                        kappa=0.0,
-                        box_extent=1.0,
-                        tol=self.tol,
-                        cross_level=True,
-                        custom_expansion=exp_crs,
-                    )
-                )
-                for lev in self._same_topos:
-                    if lev < tree.max_level:
-                        self._local_sog_coarse[lev] = self._unit_local_coarse
-            else:
-                self._unit_local_coarse = None
+            self._unit_local_coarse: FastSOGList1Engine | None = (
+                _mk(1.0, 0.5 * sr_f, cross=True) if need_c else None
+            )
+            if self._unit_local_coarse is not None:
+                self._local_sog_coarse = {
+                    lv: self._unit_local_coarse
+                    for lv in self._same_topos if lv < tree.max_level
+                }
         else:
-            self._unit_local_finest = None
-            self._unit_local_coarse = None
-            # Finest leaf level
+            self._unit_local_finest = self._unit_local_coarse = None
             if tree.max_level in self._same_topos:
-                h_max = tree.root_extent * (0.5**tree.max_level)
-                exp_fin = _build_dmk_local_sog_expansion(
-                    self.quad_order,
-                    self._sigma_ratio_finest,
-                    self.kappa * h_max,
-                    self.tol,
-                )
-                self._local_sog_finest[tree.max_level] = FastSOGList1Engine(
-                    self.quad_order,
-                    kernel="yukawa",
-                    kappa=self.kappa,
-                    box_extent=h_max,
-                    tol=self.tol,
-                    cross_level=False,
-                    custom_expansion=exp_fin,
-                )
-            # Coarser leaf levels and cross-level coarse levels
-            coarse_levels = {lev for lev in self._same_topos if lev < tree.max_level}
-            if need_cross:
+                hm = tree.root_extent * (0.5**tree.max_level)
+                self._local_sog_finest[tree.max_level] = _mk(hm, sr_f, cross=False)
+            clvs = {lv for lv in self._same_topos if lv < tree.max_level}
+            if need_c:
                 for grp in (tree.cross_list1_c2f, tree.cross_list1_f2c):
                     if grp.n_pairs > 0:
-                        coarse_levels.update(
-                            int(x) for x in np.unique(grp.pair_coarse_level)
-                        )
-            for lev in sorted(coarse_levels):
-                h_l = tree.root_extent * (0.5**lev)
-                exp_crs = _build_dmk_local_sog_expansion(
-                    self.quad_order,
-                    0.5 * self._sigma_ratio_finest,
-                    self.kappa * h_l,
-                    self.tol,
-                    cross_level_margin=True,
-                )
-                self._local_sog_coarse[lev] = FastSOGList1Engine(
-                    self.quad_order,
-                    kernel="yukawa",
-                    kappa=self.kappa,
-                    box_extent=h_l,
-                    tol=self.tol,
-                    cross_level=True,
-                    custom_expansion=exp_crs,
-                )
-
-        self._dmk_buf_pool: dict[
-            tuple[str, tuple[int, ...]], np.ndarray
-        ] = {}
-        self.setup_time_s: float = time.perf_counter() - t0
+                        clvs.update(int(x) for x in np.unique(grp.pair_coarse_level))
+            self._local_sog_coarse = {
+                lv: _mk(tree.root_extent * (0.5**lv), 0.5 * sr_f, cross=True)
+                for lv in sorted(clvs)
+            }
+        self._dmk_buf_pool: dict[tuple[str, tuple[int, ...]], np.ndarray] = {}
+        self.setup_time_s = time.perf_counter() - t0
         self.last_timing: ParetoVolumeTiming | None = None
 
     def _dmk_tmp(self, slot: str, shape: tuple[int, ...]) -> np.ndarray:
         """Return a reusable scratch buffer for small DMK tensors (<= 1 MiB)."""
-        nbytes = 8
-        for d in shape:
-            nbytes *= d
-        if nbytes <= 1_000_000:
+        if 8 * math.prod(shape) <= 1_000_000:
             key = (slot, shape)
             arr = self._dmk_buf_pool.get(key)
-            if arr is not None:
-                return arr
-            arr = np.empty(shape, dtype=np.float64)
-            if len(self._dmk_buf_pool) < 12:
-                self._dmk_buf_pool[key] = arr
+            if arr is None:
+                arr = np.empty(shape, float)
+                if len(self._dmk_buf_pool) < 12:
+                    self._dmk_buf_pool[key] = arr
             return arr
-        return np.empty(shape, dtype=np.float64)
+        return np.empty(shape, float)
 
     def _build_half_kft(
-        self,
-        k_1d: np.ndarray,
-        h_pw: float,
-        *,
-        is_root: bool,
-        sigma_fine: float,
-        sigma_coarse: float,
+        self, k_1d: np.ndarray, h_pw: float, *, is_root: bool,
+        sigma_fine: float, sigma_coarse: float,
     ) -> np.ndarray:
         """Build real half-spectrum ``(npw, npw, nh)`` kernel FT table."""
-        n_pw = int(k_1d.size)
-        m_half = n_pw // 2
-        k_half = k_1d[m_half:]  # k_z >= 0, length nh
-        kx, ky, kz = np.meshgrid(k_1d, k_1d, k_half, indexing="ij")
-        if is_root:
-            r_trunc = math.sqrt(3.0) * self.tree.root_extent
-            hat = np.asarray(
-                _eval_pareto_root_fourier_3d(
-                    self.kernel, self.kappa, (kx, ky, kz), sigma_fine, r_trunc
-                ),
-                dtype=np.float64,
+        kx, ky, kz = np.meshgrid(
+            k_1d, k_1d, k_1d[int(k_1d.size) // 2 :], indexing="ij"
+        )
+        hat = (
+            _eval_pareto_root_fourier_3d(
+                self.kernel, self.kappa, (kx, ky, kz), sigma_fine,
+                math.sqrt(3.0) * self.tree.root_extent,
+            ) if is_root else _eval_pareto_diff_fourier_3d(
+                self.kernel, self.kappa, (kx, ky, kz), sigma_fine, sigma_coarse
             )
-        else:
-            hat = np.asarray(
-                _eval_pareto_diff_fourier_3d(
-                    self.kernel, self.kappa, (kx, ky, kz), sigma_fine, sigma_coarse
-                ),
-                dtype=np.float64,
-            )
-        # Fold (h_pw / (2*pi))^3 weight and half-spectrum factor (1 at kz=0, 2 else)
-        q_scale = (float(h_pw) / (2.0 * math.pi)) ** 3
-        kft = hat * q_scale
+        )
+        kft = np.asarray(hat, float) * ((float(h_pw) / (2.0 * math.pi)) ** 3)
         kft[:, :, 1:] *= 2.0
-        return np.ascontiguousarray(kft, dtype=np.float64)
+        return _f64(kft)
+
+    def _run_tree_pass_loopty(
+        self, p_ids: np.ndarray, ch_isl: np.ndarray, ch_slot: np.ndarray,
+        leaf_vol: float, f_2d: np.ndarray, int_buf: np.ndarray, out: np.ndarray,
+        *, upward: bool,
+    ) -> None:
+        """Execute DMK upward or downward octant proxy pass via Loopty."""
+        q, p, np_ = self.quad_order, self.proxy_order, int(p_ids.size)
+        if np_ == 0:
+            return
+        p2d = np.broadcast_to(p_ids[:, None], (np_, 8))
+        o2d = np.broadcast_to(np.arange(8, dtype=np.int32)[None], (np_, 8))
+        bchk = max(8, 4_000_000 // max(1, max(q, p) ** 3 * 8))
+        specs = (
+            (
+                (1, self._leaf2p_0, self._leaf2p_1, f_2d, leaf_vol, q, p),
+                (0, self._c2p_0, self._c2p_1, int_buf, 1.0, p, p),
+            ) if upward else (
+                (1, self._p2leaf_0, self._p2leaf_1, out, 1.0, p, q),
+                (0, self._p2c_0, self._p2c_1, int_buf, 1.0, p, p),
+            )
+        )
+        for is_l, m0, m1, ab, sc, ni, no in specs:
+            mask = ch_isl == is_l
+            if not np.any(mask):
+                continue
+            slots, octs, pars = ch_slot[mask], o2d[mask], p2d[mask]
+            nc = int(slots.size)
+            for c0 in range(0, nc, bchk):
+                c1 = min(nc, c0 + bchk)
+                srcc = _f64(ab[slots[c0:c1]] if upward else int_buf[pars[c0:c1]])
+                res = _apply_axis3_dmk(
+                    self, m0, m1, srcc, octs[c0:c1], sc, ni, no,
+                    "u" if upward else "d",
+                )
+                if upward:
+                    if nc == np_ * 8 and c0 == 0 and c1 == nc:
+                        int_buf[p_ids] += res.reshape(np_, 8, self.n_p).sum(axis=1)
+                    else:
+                        np.add.at(int_buf, pars[c0:c1], res)
+                else:
+                    ab[slots[c0:c1]] += res
 
     def _run_pw_level_numpy(
-        self,
-        lev: int,
-        topo: SparseSweepTopology,
-        pw_mats: tuple[np.ndarray, ...],
-        kft: np.ndarray,
-        f_2d: np.ndarray,
-        int_pc: np.ndarray,
-        int_pp: np.ndarray,
+        self, lev: int, topo: SparseSweepTopology, pw_mats: tuple[np.ndarray, ...],
+        kft: np.ndarray, f_2d: np.ndarray, int_pc: np.ndarray, int_pp: np.ndarray,
         out: np.ndarray,
     ) -> None:
         """Pure-NumPy exact reference for one DMK plane-wave level."""
-        return _run_pw_level_numpy_impl(
-            self,
-            lev,
-            topo,
-            pw_mats,
-            kft,
-            f_2d,
-            int_pc,
-            int_pp,
-            out,
-        )
+        _, _, _, _, sfr, sfi, shr, shi = pw_mats
+        npw, nh, p = int(sfr.size), int(shr.size), self.proxy_order
+        xp = 0.5 * leggauss(p)[0]
+        spec = self.plan.root_level if lev == -1 else self.plan.diff_levels[lev]
+        k1b = spec.k_1d * spec.box_extent
+        bl = self.tree.root_extent * (1.0 if lev == -1 else 0.5**lev)
+        idx = 0 if lev == -1 else lev
+        isl, slot = self._level_box_is_leaf[idx], self._level_box_slot[idx]
+        ef = np.exp(-1j * np.outer(k1b, xp))
+        eh = np.exp(-1j * np.outer(k1b[npw // 2 :], xp))
+        efi, ehi = np.conj(ef.T), np.conj(eh.T)
+        sh_f, sh_h = sfr + 1j * sfi, shr + 1j * shi
+        n0, n1, n2 = topo.n_s0, topo.n_s1, topo.n_s2
+        pw0 = np.empty((n0, npw, npw, nh), np.complex128)
+        for b in range(n0):
+            si = int(slot[b])
+            pc = (
+                (bl**3) * _octant_einsum_3d(
+                    self._den2pc, self._den2pc, 0,
+                    f_2d[si].reshape((self.quad_order,) * 3),
+                ) if isl[b] == 1 else int_pc[si].reshape(p, p, p)
+            )
+            pw0[b] = np.einsum("ai,bj,ck,ijk->abc", ef, ef, eh, pc)
 
-    def _run_dmk_upward_loopty(
-        self,
-        p_int_ids: np.ndarray,
-        ch_isl: np.ndarray,
-        ch_slot: np.ndarray,
-        leaf_vol: float,
-        f_2d: np.ndarray,
-        int_buf: np.ndarray,
-    ) -> None:
-        """Execute DMK upward child->parent proxy pass via Loopty Native-C."""
-        return _run_dmk_upward_loopty_impl(
-            self,
-            p_int_ids,
-            ch_isl,
-            ch_slot,
-            leaf_vol,
-            f_2d,
-            int_buf,
-        )
+        def _sh(
+            src: np.ndarray, nbr: np.ndarray, sh: np.ndarray, ax: int, no: int
+        ) -> np.ndarray:
+            dst = np.zeros((no, npw, npw, nh), np.complex128)
+            sh_b = sh[(None,) * ax + (slice(None),) + (None,) * (2 - ax)]
+            for col, fac in ((1, 1.0), (0, sh_b), (2, np.conj(sh_b))):
+                msk = nbr[:, col] >= 0
+                if np.any(msk):
+                    dst[msk] += fac * src[nbr[msk, col]]
+            return dst
 
-    def _run_dmk_downward_loopty(
-        self,
-        p_int_ids: np.ndarray,
-        ch_isl: np.ndarray,
-        ch_slot: np.ndarray,
-        int_buf: np.ndarray,
-        out: np.ndarray,
-    ) -> None:
-        """Execute DMK downward parent->child proxy pass via Loopty Native-C."""
-        return _run_dmk_downward_loopty_impl(
-            self,
-            p_int_ids,
-            ch_isl,
-            ch_slot,
-            int_buf,
-            out,
-        )
+        loc = _sh(_sh(_sh(pw0, topo.x_nbr, sh_f, 0, n1), topo.y_nbr, sh_f, 1, n2),
+                  topo.z_nbr, sh_h, 2, n0) * kft[None]
+        for b in range(n0):
+            pp = np.real(np.einsum("ia,jb,kc,abc->ijk", efi, efi, ehi, loc[b]))
+            if isl[b] == 1:
+                out[int(slot[b])] += _octant_einsum_3d(
+                    self._pc2pot, self._pc2pot, 0, pp
+                ).ravel()
+            else:
+                int_pp[int(slot[b])] += pp.ravel()
 
     def _run_pw_level_loopty(
-        self,
-        topo: SparseSweepTopology,
-        isl: np.ndarray,
-        slot: np.ndarray,
-        i0_l: int,
-        leaf_vol: float,
-        pw_mats: tuple[np.ndarray, ...],
-        lf_mats: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
-        kft: np.ndarray,
-        f_2d: np.ndarray,
-        pc_lev: np.ndarray,
-        int_buf: np.ndarray,
-        out: np.ndarray,
+        self, topo: SparseSweepTopology, isl: np.ndarray, slot: np.ndarray,
+        i0_l: int, leaf_vol: float, pw_mats: tuple[np.ndarray, ...],
+        lf_mats: tuple[np.ndarray, ...] | None, kft: np.ndarray, f_2d: np.ndarray,
+        pc_lev: np.ndarray, int_buf: np.ndarray, out: np.ndarray,
     ) -> None:
         """Execute one DMK plane-wave level pass via Loopty Native-C kernels."""
-        return _run_pw_level_loopty_impl(
-            self,
-            topo,
-            isl,
-            slot,
-            i0_l,
-            leaf_vol,
-            pw_mats,
-            lf_mats,
-            kft,
-            f_2d,
-            pc_lev,
-            int_buf,
-            out,
-        )
+        from volumential.fmm._pareto_kernels import native_c_pareto_kernel
 
-    def solve(self, f_leaves: np.ndarray) -> np.ndarray:
-        """Evaluate the 3D volume potential on leaf densities *f_leaves*.
+        cf, sf, ci, si, sfr, sfi, shr, shi = pw_mats
+        q, p = self.quad_order, self.proxy_order
+        npw, nh = int(sfr.size), int(shr.size)
+        n0, n1, n2 = topo.n_s0, topo.n_s1, topo.n_s2
+        if n0 == 0:
+            return
 
-        :arg f_leaves: Nodal source values of shape ``(n_leaves, q^3)`` or
-            flat ``(n_dof,)``.
-        :returns: Volume potential matching the shape of *f_leaves*.
-        """
-        arr = np.asarray(f_leaves, dtype=np.float64)
-        orig_shape = arr.shape
-        if arr.ndim == 1 and arr.size == self.n_dof:
-            f_2d = np.ascontiguousarray(
-                arr.reshape(self.n_leaves, self.n_q), dtype=np.float64
-            )
-        elif arr.shape == (self.n_leaves, self.n_q):
-            f_2d = np.ascontiguousarray(arr, dtype=np.float64)
-        else:
-            raise ValueError(
-                f"Expected f_leaves shape {(self.n_leaves, self.n_q)} or "
-                f"({self.n_dof},), got {arr.shape}"
-            )
+        def _pr(tag: str, sh: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
+            return self._dmk_tmp(f"{tag}r", sh), self._dmk_tmp(f"{tag}i", sh)
 
-        t_tot0 = time.perf_counter()
-        out = np.zeros((self.n_leaves, self.n_q), dtype=np.float64)
-        use_native = (
-            self.backend in ("auto", "c") and pareto_native_c_available()
-        )
-        if self.backend == "c" and not use_native:
-            raise RuntimeError(
-                "Compiled Loopty Pareto backend requested but unavailable"
-            )
-
-        counted_flops = 0
-        p_ord = self.proxy_order
-        q = self.quad_order
-
-        # 1. Far-field DMK: upward c2p -> root & diff PW passes -> downward p2c
-        # Uses ONE shared internal proxy buffer (halving internal memory!)
-        t_far0 = time.perf_counter()
-        n_int = self.tree.n_internal
-        int_buf = np.zeros((max(n_int, 1), self.n_p), dtype=np.float64)
-
-        # 1a. Upward pass (streaming leaf den2pc + c2p into internal boxes)
-        for plev in range(self.tree.max_level - 1, -1, -1):
-            meta = self._parent_level_meta.get(plev)
-            if meta is None:
-                continue
-            p_int_ids, ch_isl, ch_slot = meta
-            leaf_vol = (self.tree.root_extent * (0.5 ** (plev + 1))) ** 3
-            if use_native:
-                self._run_dmk_upward_loopty(
-                    p_int_ids, ch_isl, ch_slot, leaf_vol, f_2d, int_buf
+        def _run_pw(
+            kn_z: str, kn_a: str, a_in: tuple[np.ndarray, ...], na: int,
+            cz: np.ndarray, sz: np.ndarray, ca: np.ndarray, sa: np.ndarray,
+            nhs: int, sc: float, *, fwd: bool,
+        ) -> Any:
+            nb = int(a_in[0].shape[0])
+            kz = native_c_pareto_kernel(kn_z, "<f8", parallel=(nb >= 4))
+            ka1 = native_c_pareto_kernel(kn_a, "<f8", parallel=(nb >= 4))
+            ka2 = native_c_pareto_kernel(kn_a, "<f8", parallel=(nb * na >= 8))
+            if fwd:
+                t1r, t1i = _pr("f1", (nb, na * na, nhs))
+                kz(cz, sz, float(sc), a_in[0].reshape(nb, na * na, na), t1r, t1i)
+                t2r, t2i = _pr("f2", (nb * na, npw, nhs))
+                ka2(
+                    ca, sa, t1r.reshape(nb * na, na, nhs),
+                    t1i.reshape(nb * na, na, nhs), t2r, t2i,
                 )
-            else:
-                for ip in range(int(p_int_ids.size)):
-                    p_out = int_buf[int(p_int_ids[ip])].reshape(p_ord, p_ord, p_ord)
-                    for oct_i in range(8):
-                        kind = int(ch_isl[ip, oct_i])
-                        if kind < 0:
-                            continue
-                        slot = int(ch_slot[ip, oct_i])
-                        if kind == 1:
-                            fb = f_2d[slot].reshape(q, q, q)
-                            src_pc = leaf_vol * np.einsum(
-                                "ai,bj,ck,ijk->abc",
-                                self._den2pc,
-                                self._den2pc,
-                                self._den2pc,
-                                fb,
-                            )
-                        else:
-                            src_pc = int_buf[slot].reshape(p_ord, p_ord, p_ord)
-                        mx = self._c2p_1 if (oct_i & 4) else self._c2p_0
-                        my = self._c2p_1 if (oct_i & 2) else self._c2p_0
-                        mz = self._c2p_1 if (oct_i & 1) else self._c2p_0
-                        p_out += np.einsum("ai,bj,ck,ijk->abc", mx, my, mz, src_pc)
-            n_ch_leaf = int(np.sum(ch_isl == 1))
-            n_ch_int = int(np.sum(ch_isl == 0))
-            counted_flops += (
-                n_ch_leaf * 2 * (q**2 * p_ord * q + q * p_ord**2 * q + p_ord**3 * q)
+                pr, pi = _pr("fp", (nb, npw, npw * nhs))
+                ka1(
+                    ca, sa, t2r.reshape(nb, na, npw * nhs),
+                    t2i.reshape(nb, na, npw * nhs), pr, pi,
+                )
+                return pr.reshape(nb, npw, npw, nhs), pi.reshape(nb, npw, npw, nhs)
+            cit, sit = _f64(ca.T), _f64(sa.T)
+            b1r, b1i = _pr("b1", (nb, na, npw * nhs))
+            ka1(
+                cit, sit, b1r, b1i,
+                a_in[0].reshape(nb, npw, npw * nhs),
+                a_in[1].reshape(nb, npw, npw * nhs),
             )
-            counted_flops += n_ch_int * 6 * (p_ord**4)
+            b2r, b2i = _pr("b2", (nb * na, na, nhs))
+            ka2(
+                cit, sit, b2r, b2i,
+                b1r.reshape(nb * na, npw, nhs), b1i.reshape(nb * na, npw, nhs),
+            )
+            o3 = np.empty((nb, na * na, na))
+            kz(
+                _f64(cz.T), _f64(sz.T), 1.0, o3,
+                b2r.reshape(nb, na * na, nhs), b2i.reshape(nb, na * na, nhs),
+            )
+            return o3.reshape(nb, na**3)
 
-        # 1b. Root-level PW pass (G_root(sigma_root) on root box 0)
-        root_topo = self._all_topos[0]
-        i0_0, i1_0 = self._level_int_ranges[0]
-        pc_lev0 = (
-            np.ascontiguousarray(int_buf[i0_0:i1_0].copy())
-            if i1_0 > i0_0
-            else np.zeros((1, self.n_p), dtype=np.float64)
-        )
-        if i1_0 > i0_0:
-            int_buf[i0_0:i1_0] = 0.0
-        if use_native:
-            self._run_pw_level_loopty(
-                root_topo,
-                self._level_box_is_leaf[0],
-                self._level_box_slot[0],
-                i0_0,
-                self.tree.root_extent**3,
-                self._root_pw_mats,
-                self._root_leaf_pw,
-                self._root_kft,
-                f_2d,
-                pc_lev0,
-                int_buf,
-                out,
+        l_idx, i_idx = np.flatnonzero(isl == 1), np.flatnonzero(isl == 0)
+        src_i = _f64(pc_lev[slot[i_idx] - i0_l]) if i_idx.size else None
+        src_l: np.ndarray | None = None
+        if l_idx.size:
+            rlf = _f64(f_2d[slot[l_idx]])
+            src_l = rlf if lf_mats is not None else _apply_axis3_dmk(
+                self, self._den2pc, self._den2pc, rlf, None, leaf_vol, q, p, None
             )
-        else:
-            self._run_pw_level_numpy(
-                -1,
-                root_topo,
-                self._root_pw_mats,
-                self._root_kft,
-                f_2d,
-                pc_lev0,
-                int_buf,
-                out,
-            )
-        npw_r = self.plan.root_level.n_pw
-        counted_flops += 2 * (
-            p_ord**3 * npw_r + p_ord**2 * npw_r**2 + p_ord * npw_r**3
-        )
+        xt, yt, zt = _get_split_topo(topo)
+        ksx = native_c_pareto_kernel("dmk_pw_shift_x", "<f8", parallel=(n1 >= 4))
+        ksy = native_c_pareto_kernel("dmk_pw_shift_y", "<f8", parallel=(n2 >= 4))
+        ksz = native_c_pareto_kernel("dmk_pw_shift_z_mul", "<f8", parallel=(n0 >= 4))
+        mnb = max(n0, n1, n2, 1)
+        hchk = max(1, min(nh, 4_000_000 // max(32 * mnb * npw * npw, 1)))
+        ichk = max(4, 2_000_000 // max(1, p**3 * 8))
+        lchk = max(8, 1_000_000 // max(1, 16 * npw * npw))
 
-        # 1c. Difference-level PW passes (levels 0 .. max_level - 1)
-        for lev, dspec in enumerate(self.plan.diff_levels):
-            topo = self._all_topos[lev]
-            leaf_vol = (self.tree.root_extent * (0.5**lev)) ** 3
-            i0_l, i1_l = self._level_int_ranges[lev]
-            if lev == 0:
-                pc_lev = pc_lev0
-            else:
-                pc_lev = (
-                    np.ascontiguousarray(int_buf[i0_l:i1_l].copy())
-                    if i1_l > i0_l
-                    else np.zeros((1, self.n_p), dtype=np.float64)
-                )
-                if i1_l > i0_l:
-                    int_buf[i0_l:i1_l] = 0.0
-            if use_native:
-                self._run_pw_level_loopty(
-                    topo,
-                    self._level_box_is_leaf[lev],
-                    self._level_box_slot[lev],
-                    i0_l,
-                    leaf_vol,
-                    self._diff_pw_mats[lev],
-                    self._diff_leaf_pw[lev],
-                    self._diff_kft[lev],
-                    f_2d,
-                    pc_lev,
-                    int_buf,
-                    out,
-                )
-            else:
-                # Reconstruct full-index view for NumPy reference
-                pc_full = np.zeros_like(int_buf)
-                if i1_l > i0_l:
-                    pc_full[i0_l:i1_l] = pc_lev
-                self._run_pw_level_numpy(
-                    lev,
-                    topo,
-                    self._diff_pw_mats[lev],
-                    self._diff_kft[lev],
-                    f_2d,
-                    pc_full,
-                    int_buf,
-                    out,
-                )
-            if lev != 0:
-                del pc_lev
-            self._dmk_buf_pool.clear()
-            npw_d = dspec.n_pw
-            n_l_lev = int(np.sum(self._level_box_is_leaf[lev] == 1))
-            n_i_lev = topo.n_s0 - n_l_lev
-            counted_flops += (
-                n_i_lev
-                * 2
-                * (p_ord**3 * npw_d + p_ord**2 * npw_d**2 + p_ord * npw_d**3)
+        for kz0 in range(0, nh, hchk):
+            kz1 = min(nh, kz0 + hchk)
+            nhs = kz1 - kz0
+            czf, szf, czi, szi = (
+                _f64(cf[kz0:kz1]), _f64(sf[kz0:kz1]),
+                _f64(ci[:, kz0:kz1]), _f64(si[:, kz0:kz1]),
             )
-            counted_flops += (
-                n_l_lev * 2 * (q**3 * npw_d + q**2 * npw_d**2 + q * npw_d**3)
+            lczf, lszf, lczi, lszi = (
+                (_f64(lf_mats[0][kz0:kz1]), _f64(lf_mats[1][kz0:kz1]),
+                 _f64(lf_mats[2][:, kz0:kz1]), _f64(lf_mats[3][:, kz0:kz1]))
+                if lf_mats is not None else (czf, szf, czi, szi)
             )
-            counted_flops += topo.n_s0 * 18 * (npw_d * npw_d * ((npw_d + 1) // 2))
-
-        # 1d. Downward pass (p2c + streaming leaf pc2pot)
-        for plev in range(self.tree.max_level):
-            meta = self._parent_level_meta.get(plev)
-            if meta is None:
-                continue
-            p_int_ids, ch_isl, ch_slot = meta
-            if use_native:
-                self._run_dmk_downward_loopty(
-                    p_int_ids, ch_isl, ch_slot, int_buf, out
+            p0r, p0i = np.empty((n0, npw, npw, nhs)), np.empty((n0, npw, npw, nhs))
+            for ia, buf, na, cz_, sz_, cf_, sf_, sc_, chk in (
+                (i_idx, src_i, p, czf, szf, cf, sf, 1.0, ichk),
+                (
+                    l_idx, src_l, q if lf_mats else p, lczf, lszf,
+                    lf_mats[0] if lf_mats else cf, lf_mats[1] if lf_mats else sf,
+                    leaf_vol if lf_mats else 1.0, lchk if lf_mats else ichk,
+                ),
+            ):
+                if buf is not None and ia.size:
+                    for c0 in range(0, int(ia.size), chk):
+                        c1 = min(int(ia.size), c0 + chk)
+                        p0r[ia[c0:c1]], p0i[ia[c0:c1]] = _run_pw(
+                            "dmk_p2pw_z", "dmk_p2pw_axis", (buf[c0:c1],), na,
+                            cz_, sz_, cf_, sf_, nhs, sc_, fwd=True,
+                        )
+            shrs, shis = _f64(shr[kz0:kz1]), _f64(shi[kz0:kz1])
+            kxc = max(1, min(npw, 4_000_000 // max(1, 32 * mnb * npw * nhs)))
+            for kx0 in range(0, npw, kxc):
+                kx1 = min(npw, kx0 + kxc)
+                nkx = kx1 - kx0
+                p1r, p1i = (np.empty((n1, nkx, npw * nhs)) for _ in range(2))
+                p2r, p2i = (np.empty((n2, nkx, npw, nhs)) for _ in range(2))
+                lr, li = (np.empty((n0, nkx * npw, nhs)) for _ in range(2))
+                ksx(
+                    _f64(p0r[:, kx0:kx1]).reshape(n0, 1, nkx, npw * nhs),
+                    _f64(p0i[:, kx0:kx1]).reshape(n0, 1, nkx, npw * nhs),
+                    *xt, _f64(sfr[kx0:kx1]), _f64(sfi[kx0:kx1]),
+                    p1r.reshape(n1, 1, nkx, npw * nhs),
+                    p1i.reshape(n1, 1, nkx, npw * nhs),
                 )
-            else:
-                for ip in range(int(p_int_ids.size)):
-                    p_in = int_buf[int(p_int_ids[ip])].reshape(p_ord, p_ord, p_ord)
-                    for oct_i in range(8):
-                        kind = int(ch_isl[ip, oct_i])
-                        if kind < 0:
-                            continue
-                        slot = int(ch_slot[ip, oct_i])
-                        mx = self._p2c_1 if (oct_i & 4) else self._p2c_0
-                        my = self._p2c_1 if (oct_i & 2) else self._p2c_0
-                        mz = self._p2c_1 if (oct_i & 1) else self._p2c_0
-                        ch_pp = np.einsum("ai,bj,ck,ijk->abc", mx, my, mz, p_in)
-                        if kind == 1:
-                            u_l = np.einsum(
-                                "ai,bj,ck,ijk->abc",
-                                self._pc2pot,
-                                self._pc2pot,
-                                self._pc2pot,
-                                ch_pp,
-                            )
-                            out[slot] += u_l.ravel()
-                        else:
-                            int_buf[slot] += ch_pp.ravel()
-            n_ch_leaf = int(np.sum(ch_isl == 1))
-            n_ch_int = int(np.sum(ch_isl == 0))
-            counted_flops += (
-                n_ch_leaf
-                * 2
-                * (p_ord**2 * q * p_ord + p_ord * q**2 * p_ord + q**3 * p_ord)
-            )
-            counted_flops += n_ch_int * 6 * (p_ord**4)
-        t_far = time.perf_counter() - t_far0
-        # Release internal proxy buffers before local SOG residual allocation
-        del int_buf, pc_lev0
+                ksy(
+                    p1r.reshape(n1, nkx, npw, nhs), p1i.reshape(n1, nkx, npw, nhs),
+                    *yt, sfr, sfi, p2r, p2i,
+                )
+                ksz(
+                    p2r.reshape(n2, nkx * npw, 1, nhs),
+                    p2i.reshape(n2, nkx * npw, 1, nhs), *zt, shrs, shis,
+                    lr.reshape(n0, nkx * npw, 1, nhs),
+                    li.reshape(n0, nkx * npw, 1, nhs),
+                    _f64(kft[kx0:kx1, :, kz0:kz1]).reshape(nkx * npw, nhs),
+                )
+                p0r[:, kx0:kx1] = lr.reshape(n0, nkx, npw, nhs)
+                p0i[:, kx0:kx1] = li.reshape(n0, nkx, npw, nhs)
+                del p1r, p1i, p2r, p2i, lr, li
+            loc_r = p0r.reshape(n0, npw * npw, nhs)
+            loc_i = p0i.reshape(n0, npw * npw, nhs)
+            for ia, dst_a, is_lf, chk in (
+                (i_idx, int_buf, False, ichk), (l_idx, out, True, lchk)
+            ):
+                for c0 in range(0, int(ia.size), chk):
+                    sub = ia[c0 : min(int(ia.size), c0 + chk)]
+                    lrs, lis = _f64(loc_r[sub]), _f64(loc_i[sub])
+                    if is_lf and lf_mats is not None:
+                        val = _run_pw(
+                            "dmk_pw2p_z", "dmk_pw2p_axis", (lrs, lis), q,
+                            lczi, lszi, lf_mats[2], lf_mats[3], nhs, 1.0, fwd=False,
+                        )
+                    else:
+                        pp = _run_pw(
+                            "dmk_pw2p_z", "dmk_pw2p_axis", (lrs, lis), p,
+                            czi, szi, ci, si, nhs, 1.0, fwd=False,
+                        )
+                        val = (
+                            _apply_axis3_dmk(
+                                self, self._pc2pot, self._pc2pot, pp, None, 1.0,
+                                p, q, None,
+                            ) if is_lf else pp
+                        )
+                    dst_a[slot[sub]] += val
+            del p0r, p0i, loc_r, loc_i
         self._dmk_buf_pool.clear()
 
-        # 2. Local List-1 residual (same-level via FastSOGList1Engine)
-        t_near0 = time.perf_counter()
-        for lev, (lids, topo) in self._same_topos.items():
-            eng = (
-                self._local_sog_finest[lev]
-                if lev == self.tree.max_level
-                else self._local_sog_coarse[lev]
-            )
-            h_l = self.tree.root_extent * (0.5**lev)
-            out_scale = (h_l * h_l) if self.kernel == "laplace" else 1.0
-            if lids.size == self.n_leaves:
-                eng.apply_sparse_level(
-                    topo, f_2d, out_s0=out, out_scale=out_scale, backend=self.backend
-                )
-            else:
-                f_sub = np.ascontiguousarray(f_2d[lids], dtype=np.float64)
-                u_sub = eng.apply_sparse_level(
-                    topo, f_sub, out_scale=out_scale, backend=self.backend
-                )
-                out[lids] += u_sub
-                del f_sub, u_sub
-            eng._sog_ws_cache.clear()
-            counted_flops += eng.flop_report().total_flops_per_box * int(lids.size)
-        t_near = time.perf_counter() - t_near0
+    def solve(self, f_leaves: np.ndarray) -> np.ndarray:
+        """Evaluate the 3D volume potential on leaf densities *f_leaves*."""
+        f_2d, _, osh = _reshape_leaf_input(
+            f_leaves, self.n_leaves, self.n_q, np.float64
+        )
+        tt0, tr = time.perf_counter(), self.tree
+        out = np.zeros((self.n_leaves, self.n_q), float)
+        use_c = self.backend in ("auto", "c") and pareto_native_c_available()
+        if self.backend == "c" and not use_c:
+            raise RuntimeError("Compiled Loopty Pareto backend unavailable")
+        flops, p, q = 0, self.proxy_order, self.quad_order
 
-        # 3. Touching cross-level List-1 residual (ZERO List-3, ZERO List-4!)
-        t_cross0 = time.perf_counter()
-        if not self.tree.is_uniform:
-            cross_groups: tuple[
-                tuple[Literal["c2f", "f2c"], CrossLevelPairGroup], ...
-            ] = (
-                ("c2f", self.tree.cross_list1_c2f),
-                ("f2c", self.tree.cross_list1_f2c),
-            )
-            for direction, grp in cross_groups:
-                if grp.n_pairs == 0:
+        tf0 = time.perf_counter()
+        ibuf = np.zeros((max(tr.n_internal, 1), self.n_p), float)
+
+        def _tree_pass(upward: bool) -> int:
+            fl = 0
+            lvs = range(tr.max_level - 1, -1, -1) if upward else range(tr.max_level)
+            for pl in lvs:
+                meta = self._parent_level_meta.get(pl)
+                if meta is None:
                     continue
-                if self.kernel == "laplace":
-                    assert self._unit_local_coarse is not None
-                    h_c = self.tree.root_extent * (
-                        0.5 ** grp.pair_coarse_level.astype(np.float64)
-                    )
-                    scales = np.ascontiguousarray(h_c * h_c, dtype=np.float64)
-                    self._unit_local_coarse.apply_cross_level(
-                        direction,
-                        grp.tgt_leaf_ids,
-                        grp.group_starts,
-                        grp.pair_src_leaf,
-                        grp.pair_sx,
-                        grp.pair_sy,
-                        grp.pair_sz,
-                        scales,
-                        f_2d,
-                        out,
-                        backend=self.backend,
-                    )
-                    counted_flops += (
-                        grp.n_pairs
-                        * 6
-                        * (q**4)
-                        * max(1, self._unit_local_coarse.n_terms // 2)
+                pids, cisl, csl = meta
+                lvol = (tr.root_extent * (0.5 ** (pl + 1))) ** 3 if upward else 1.0
+                if use_c:
+                    self._run_tree_pass_loopty(
+                        pids, cisl, csl, lvol, f_2d, ibuf, out, upward=upward
                     )
                 else:
-                    for c_lev in np.unique(grp.pair_coarse_level):
-                        cl = int(c_lev)
-                        eng = self._local_sog_coarse[cl]
-                        h_c = self.tree.root_extent * (0.5**cl)
-                        rows: list[tuple[int, int, int, int, int]] = []
-                        for g in range(int(grp.tgt_leaf_ids.size)):
-                            tl = int(grp.tgt_leaf_ids[g])
-                            for ip in range(
-                                int(grp.group_starts[g]),
-                                int(grp.group_starts[g + 1]),
-                            ):
-                                if int(grp.pair_coarse_level[ip]) == cl:
-                                    rows.append(
-                                        (
-                                            tl,
-                                            int(grp.pair_src_leaf[ip]),
-                                            int(grp.pair_sx[ip]),
-                                            int(grp.pair_sy[ip]),
-                                            int(grp.pair_sz[ip]),
-                                        )
-                                    )
-                        if not rows:
-                            continue
-                        tgts: list[int] = []
-                        starts: list[int] = [0]
-                        srcs, sxs, sys_, szs = [], [], [], []
-                        prev_t = -1
-                        for t, s, sx, sy, sz in rows:
-                            if t != prev_t:
-                                if prev_t >= 0:
-                                    starts.append(len(srcs))
-                                tgts.append(t)
-                                prev_t = t
-                            srcs.append(s)
-                            sxs.append(sx)
-                            sys_.append(sy)
-                            szs.append(sz)
-                        starts.append(len(srcs))
-                        scales = np.full(len(srcs), h_c * h_c, dtype=np.float64)
-                        eng.apply_cross_level(
-                            direction,
-                            np.ascontiguousarray(tgts, dtype=np.int32),
-                            np.ascontiguousarray(starts, dtype=np.int32),
-                            np.ascontiguousarray(srcs, dtype=np.int32),
-                            np.ascontiguousarray(sxs, dtype=np.int32),
-                            np.ascontiguousarray(sys_, dtype=np.int32),
-                            np.ascontiguousarray(szs, dtype=np.int32),
-                            scales,
-                            f_2d,
-                            out,
-                            backend=self.backend,
-                        )
-                        counted_flops += (
-                            len(srcs) * 6 * (q**4) * max(1, eng.n_terms // 2)
-                        )
-        t_cross = time.perf_counter() - t_cross0
+                    for ip in range(int(pids.size)):
+                        pv = ibuf[int(pids[ip])].reshape(p, p, p)
+                        for oi in range(8):
+                            kd = int(cisl[ip, oi])
+                            if kd < 0:
+                                continue
+                            s = int(csl[ip, oi])
+                            if upward:
+                                spc = (
+                                    lvol * _octant_einsum_3d(
+                                        self._den2pc, self._den2pc, 0,
+                                        f_2d[s].reshape(q, q, q),
+                                    ) if kd == 1 else ibuf[s].reshape(p, p, p)
+                                )
+                                pv += _octant_einsum_3d(
+                                    self._c2p_0, self._c2p_1, oi, spc
+                                )
+                            else:
+                                cpp = _octant_einsum_3d(
+                                    self._p2c_0, self._p2c_1, oi, pv
+                                )
+                                if kd == 1:
+                                    out[s] += _octant_einsum_3d(
+                                        self._pc2pot, self._pc2pot, 0, cpp
+                                    ).ravel()
+                                else:
+                                    ibuf[s] += cpp.ravel()
+                fl += (
+                    int(np.sum(cisl == 1)) * 2 * (q**3 * p + q**2 * p**2 + q * p**3)
+                    + int(np.sum(cisl == 0)) * 6 * (p**4)
+                )
+            return fl
 
-        t_tot = time.perf_counter() - t_tot0
-        self.last_timing = ParetoVolumeTiming(
-            setup_s=self.setup_time_s,
-            near_s=t_near,
-            far_s=t_far,
-            cross_level_s=t_cross,
-            total_s=t_tot,
-            counted_flops=counted_flops,
-            attained_gflops=(counted_flops / max(t_tot, 1.0e-12)) * 1.0e-9,
-            peak_rss_mb=_read_vmhwm_mb(),
-            n_boxes=self.tree.n_boxes,
-            n_leaves=self.n_leaves,
-            n_dof=self.n_dof,
+        def _pw_stage(
+            ltag: int, idx: int, pwm: tuple[np.ndarray, ...],
+            lfm: tuple[np.ndarray, ...] | None, kft: np.ndarray, pc_src: np.ndarray,
+        ) -> None:
+            i0, i1 = self._level_int_ranges[idx]
+            topo, lvol = self._all_topos[idx], (tr.root_extent * (0.5**idx)) ** 3
+            if use_c:
+                self._run_pw_level_loopty(
+                    topo, self._level_box_is_leaf[idx], self._level_box_slot[idx],
+                    i0, lvol, pwm, lfm, kft, f_2d, pc_src, ibuf, out,
+                )
+            else:
+                pcf = pc_src
+                if ltag >= 0:
+                    pcf = np.zeros_like(ibuf)
+                    if i1 > i0:
+                        pcf[i0:i1] = pc_src
+                self._run_pw_level_numpy(
+                    ltag, topo, pwm, kft, f_2d, pcf, ibuf, out
+                )
+
+        def _pop_pc(idx: int) -> np.ndarray:
+            i0, i1 = self._level_int_ranges[idx]
+            if i1 <= i0:
+                return np.zeros((1, self.n_p), float)
+            pc = _f64(ibuf[i0:i1].copy())
+            ibuf[i0:i1] = 0.0
+            return pc
+
+        flops += _tree_pass(upward=True)
+        pc0 = _pop_pc(0)
+        _pw_stage(-1, 0, self._root_pw_mats, self._root_leaf_pw, self._root_kft, pc0)
+        nr = self.plan.root_level.n_pw
+        flops += 2 * (p**3 * nr + p**2 * nr**2 + p * nr**3)
+
+        for lv, ds in enumerate(self.plan.diff_levels):
+            _pw_stage(
+                lv, lv, self._diff_pw_mats[lv], self._diff_leaf_pw[lv],
+                self._diff_kft[lv], pc0 if lv == 0 else _pop_pc(lv),
+            )
+            self._dmk_buf_pool.clear()
+            nd, nlf = ds.n_pw, int(np.sum(self._level_box_is_leaf[lv] == 1))
+            ns0 = self._all_topos[lv].n_s0
+            flops += (
+                (ns0 - nlf) * 2 * (p**3 * nd + p**2 * nd**2 + p * nd**3)
+                + nlf * 2 * (q**3 * nd + q**2 * nd**2 + q * nd**3)
+                + ns0 * 18 * (nd * nd * ((nd + 1) // 2))
+            )
+
+        flops += _tree_pass(upward=False)
+        t_far = time.perf_counter() - tf0
+        ibuf = pc0 = np.empty((0, 0), float)
+        self._dmk_buf_pool.clear()
+
+        tn0 = time.perf_counter()
+        flops += _apply_tree_same_level_sog(
+            self._same_topos,
+            lambda lv: (
+                self._local_sog_finest[lv]
+                if lv == tr.max_level else self._local_sog_coarse[lv]
+            ),
+            lambda lv: (
+                (tr.root_extent * (0.5**lv)) ** 2
+                if self.kernel == "laplace" else 1.0
+            ),
+            f_2d, out, self.n_leaves, self.backend,
         )
-        return out.reshape(orig_shape)
+        t_near = time.perf_counter() - tn0
+
+        tc0 = time.perf_counter()
+        if not tr.is_uniform:
+            c_grps: tuple[tuple[Literal["c2f", "f2c"], CrossLevelPairGroup], ...] = (
+                ("c2f", tr.cross_list1_c2f), ("f2c", tr.cross_list1_f2c),
+            )
+            for dn, grp in c_grps:
+                flops += _apply_tree_cross_group_sog(
+                    dn, grp, tr.root_extent,
+                    self._unit_local_coarse if self.kernel == "laplace" else None,
+                    self._local_sog_coarse, f_2d, out, self.backend,
+                )
+        t_cross = time.perf_counter() - tc0
+        ttot = time.perf_counter() - tt0
+        self.last_timing = ParetoVolumeTiming(
+            self.setup_time_s, t_near, t_far, t_cross, ttot, flops,
+            (flops / max(ttot, 1e-12)) * 1e-9, _read_vmhwm_mb(),
+            tr.n_boxes, self.n_leaves, self.n_dof,
+        )
+        return out.reshape(osh)

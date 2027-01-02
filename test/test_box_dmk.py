@@ -11,8 +11,8 @@ import pytest
 from volumential.dmk import (
     BoxDMKLocalEvaluator,
     DMKBoxTreeSolver,
-    HelmholtzDMKKernel,
     LaplaceDMKKernel,
+    StokesDMKKernel,
     YukawaDMKKernel,
     box_dmk_apply_laplacian_tail,
     box_dmk_csr_sog,
@@ -423,8 +423,11 @@ def test_box_dmk_validation_and_helpers(cl_ctx_queue):
 
     mesh = MeshGen2D(4, 2, a=-0.5, b=0.5, queue=queue)
     _, _, tree, _ = build_geometry_info(ctx, queue, 2, 4, mesh, a=-0.5, b=0.5)
-    with pytest.raises(TypeError, match="LaplaceDMKKernel and YukawaDMKKernel"):
-        make_box_dmk_solver(queue, tree, HelmholtzDMKKernel(2, k=1.5), eps=1e-6)
+    with pytest.raises(
+        TypeError,
+        match="LaplaceDMKKernel, YukawaDMKKernel, and HelmholtzDMKKernel",
+    ):
+        make_box_dmk_solver(queue, tree, StokesDMKKernel(2), eps=1e-6)
 
     # volume_projection=True without local_evaluator must reject include_local=True
     plan = select_dmk_parameters(2, LaplaceDMKKernel(2), eps=1e-6, root_extent=1.0, nlevels=2)

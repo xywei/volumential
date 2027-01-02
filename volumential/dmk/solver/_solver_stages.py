@@ -1,23 +1,18 @@
 # SPDX-License-Identifier: MIT
-"""Stages 1-7 execution methods for DMKBoxTreeSolver."""
+"""Unified backend-agnostic Stages 1-7 execution for DMKBoxTreeSolver."""
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import Any
+
+import numpy as np
 
 from volumential._runtime.device import attach_event
-from volumential._runtime.precision import per_box_rescale_device
-from volumential._runtime.tensor_ops import (
-    gather_leaf_particles,
-    scatter_add_leaf_particles,
-    tensor_contract_nd,
-)
-from volumential.dmk.fast_ops import (
-    dmk_gather_octant_leaves_3d,
-    dmk_gather_octants_3d,
-    dmk_scatter_octant_leaves_3d,
-    dmk_scatter_octants_3d,
+from volumential.dmk._native_c._kernels import _alloc_buf
+from volumential.dmk._native_c._ops import (
+    pw_colleague_translate_native_c,
+    pw_directional_colleague_translate_native_c,
 )
 from volumential.dmk.ops import (
     pw_colleague_translate,
@@ -25,237 +20,151 @@ from volumential.dmk.ops import (
     pw_directional_colleague_translate,
     pw_directional_colleague_translate_batch,
 )
-from volumential.dmk.solver._device_cache import (
-    _require_pyopencl,
-)
-from volumential.dmk.solver._plans import _PWSlabPlan
+from volumential.dmk.solver._device_cache import _require_pyopencl, _upload_host
+from volumential.dmk.solver._plans import _LevelPWPlan, _PWSlabPlan
 from volumential.dmk.solver._solver_pw_plans import _DMKSolverPWPlansBase
 
 
-if TYPE_CHECKING:
-    import pyopencl as cl
-    import pyopencl.array
-
-
 class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
-    """Stages 1-7 tree-pass execution methods for DMKBoxTreeSolver."""
+    """Backend-agnostic Stages 1-7 execution for OpenCL and ``loopty-c``."""
+
+    def _maybe_free_pool(self, alloc: Any, evt: Any, *, min_blocks: int = 1) -> None:
+        """Free held OpenCL memory pool blocks when above *min_blocks*."""
+        if alloc is not None and getattr(alloc, "held_blocks", 0) >= min_blocks:
+            if evt is not None:
+                evt.wait()
+            alloc.free_held()
 
     def _run_stage1_p2proxy(
-        self,
-        charges_tree_dev: pyopencl.array.Array,
-        weights_tree_dev: pyopencl.array.Array | None,
-        leaf_chunk: int,
-        *,
-        tf: str,
-        alloc: Any,
-        n_rhs: int = 1,
-    ) -> tuple[
-        cl.Event, tuple[pyopencl.array.Array, pyopencl.array.Array] | None, bool
-    ]:
+        self, charges_d: Any, weights_d: Any | None, leaf_chunk: int, *,
+        tf: str, alloc: Any, n_rhs: int = 1,
+    ) -> tuple[Any, tuple[Any, Any] | None, bool]:
         """Stage 1: Stored leaf P2Proxy + fused streamed Leaf2Parent."""
-        queue = self.queue
-        n_ch_in = n_rhs * self.n_in
-        q_shape = (self.q_order,) * self.dim
+        nci, qsh = n_rhs * self.n_in, (self.q_order,) * self.dim
         evt = self._fill_shards_zero(self._proxy_q_shards, self._proxy_q_scales, [])
-
-        leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None = None
+        leaf_f16: tuple[Any, Any] | None = None
         if self._use_fp16_storage and self.n_leaves > 0:
-            raw_leaf_flat, evt = gather_leaf_particles(
-                queue,
-                charges_tree_dev,
-                self.leaf_gather_idx_dev,
-                weights_dev=None,
-                transform=tf,
-                wait_for=[evt],
-                allocator=alloc,
+            raw_l, evt = self._gather_leaf_particles(
+                charges_d, self.leaf_gather_idx_dev, weights=None,
+                tf=tf, alloc=alloc, evt=evt,
             )
-            bits_2d, sc_1d, evt = per_box_rescale_device(
-                queue,
-                raw_leaf_flat.reshape(self.n_leaves * n_ch_in, self.n_q),
-                transform=tf,
-                wait_for=[evt],
-                allocator=alloc,
+            b2, s1, evt = self._per_box_rescale(
+                raw_l.reshape(self.n_leaves * nci, self.n_q),
+                tf=tf, alloc=alloc, evt=evt,
             )
-            del raw_leaf_flat
             leaf_f16 = (
-                bits_2d.reshape(self.n_leaves, n_ch_in, self.n_q),
-                sc_1d.reshape(self.n_leaves, n_ch_in),
+                b2.reshape(self.n_leaves, nci, self.n_q),
+                s1.reshape(self.n_leaves, nci),
             )
 
-        if (
-            self._stored_leaf_gather_idx_dev is not None
-            and self._stored_leaf_proxy_slots_dev is not None
-        ):
+        st_g = self._stored_leaf_gather_idx_dev
+        st_p = self._stored_leaf_proxy_slots_dev
+        if st_g is not None and st_p is not None:
             for c0 in range(0, self._n_stored_leaves, leaf_chunk):
                 c1 = min(self._n_stored_leaves, c0 + leaf_chunk)
-                leaf_q, evt = self._load_leaf_chunk(
-                    charges_tree_dev,
-                    weights_tree_dev,
-                    self._stored_leaf_gather_idx_dev[c0:c1],
-                    None
-                    if self._stored_leaf_pos_dev is None
-                    else self._stored_leaf_pos_dev[c0:c1],
-                    leaf_f16,
-                    tf=tf,
-                    alloc=alloc,
-                    evt=evt,
+                lp = (
+                    None if self._stored_leaf_pos_dev is None
+                    else self._stored_leaf_pos_dev[c0:c1]
                 )
-                leaf_proxy_q, evt = tensor_contract_nd(
-                    queue,
-                    leaf_q.reshape(c1 - c0, n_ch_in, *q_shape),
-                    self.p2proxy_mats_dev,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
+                lq, evt = self._load_leaf_chunk(
+                    charges_d, weights_d, st_g[c0:c1], lp, leaf_f16,
+                    tf=tf, alloc=alloc, evt=evt,
                 )
-                del leaf_q
+                pq, evt = self._tensor_contract_nd(
+                    lq.reshape(c1 - c0, nci, *qsh), self.p2proxy_mats_dev,
+                    tf=tf, alloc=alloc, evt=evt,
+                )
                 evt = self._scatter_proxy(
-                    leaf_proxy_q,
-                    self._stored_leaf_proxy_slots_dev[c0:c1],
-                    self._proxy_q_shards,
-                    accumulate=False,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
+                    pq, st_p[c0:c1], self._proxy_q_shards, accumulate=False,
+                    transform=tf, wait_for=[evt], allocator=alloc,
                 )
-                del leaf_proxy_q
 
-        did_chunk_work = False
-        if self._streamed_shared_parent_slots_dev is not None:
-            shared_pa = self._streamed_shared_parent_slots_dev
-            n_sl = int(shared_pa.size)
-            use_oct_factored = (
-                self.dim == 3
-                and not self.is_complex
+        did_chk = False
+        sh_pa = self._streamed_shared_parent_slots_dev
+        if sh_pa is not None:
+            n_sl = int(sh_pa.size)
+            oct_ok = (
+                self.dim == 3 and not self.is_complex
                 and len(self._proxy_q_shards) == 1
                 and self._streamed_oct_gidx_dev is not None
             )
-            if use_oct_factored:
+            if oct_ok:
                 assert self._streamed_oct_gidx_dev is not None
-                bytes_per_pa = (
+                q_o, n_p = self.q_order, self.n_proxy
+                b_pa = (
                     max(
-                        8 * self.n_q,
-                        4 * self.q_order * self.q_order * self.n_proxy,
-                        2 * self.q_order * self.n_proxy * self.n_proxy,
-                        self.n_proxy**3,
+                        8 * self.n_q, 4 * q_o * q_o * n_p,
+                        2 * q_o * n_p * n_p, n_p**3,
                     )
-                    * 2
-                    * n_ch_in
-                    * self.proxy_dtype.itemsize
+                    * 2 * nci * self.proxy_dtype.itemsize
                 )
-                oct_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_pa))
-                did_chunk_work = n_sl > oct_chunk
-                direct_slice = (
-                    self._streamed_shared_parent_slice
-                    if not self._use_fp16_storage
-                    else None
+                o_chk = max(1, self.max_workspace_bytes // max(1, b_pa))
+                did_chk = n_sl > o_chk
+                d_sl = (
+                    None if self._use_fp16_storage
+                    else self._streamed_shared_parent_slice
                 )
-                for c0 in range(0, n_sl, oct_chunk):
-                    c1 = min(n_sl, c0 + oct_chunk)
-                    sub_gidx = self._streamed_oct_gidx_dev[c0:c1]
-                    sub_lpos = (
-                        None
-                        if self._streamed_oct_lpos_dev is None
+                for c0 in range(0, n_sl, o_chk):
+                    c1 = min(n_sl, c0 + o_chk)
+                    slp = (
+                        None if self._streamed_oct_lpos_dev is None
                         else self._streamed_oct_lpos_dev[c0:c1]
                     )
-                    in_oct, evt = dmk_gather_octant_leaves_3d(
-                        queue,
-                        charges_tree_dev,
-                        weights_tree_dev,
-                        sub_gidx,
-                        q_order=self.q_order,
-                        leaf_f16=leaf_f16,
-                        oct_lpos_dev=sub_lpos,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                    in_o, evt = self._gather_octant_leaves_3d(
+                        charges_d, weights_d, self._streamed_oct_gidx_dev[c0:c1],
+                        leaf_f16=leaf_f16, sub_lpos=slp, n_ch=nci,
+                        tf=tf, alloc=alloc, evt=evt,
                     )
-                    if direct_slice is not None:
-                        s0 = direct_slice[0] + c0
-                        s1 = direct_slice[0] + c1
-                        _, evt = self._octant_coarsen_3d(
-                            in_oct,
-                            self._m_l2p_stack_dev,
-                            self.q_order,
-                            self.n_proxy,
-                            out_dev=self._proxy_q_shards[0][s0:s1],
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
-                        )
-                        del in_oct
-                    else:
-                        coarsened_pa, evt = self._octant_coarsen_3d(
-                            in_oct,
-                            self._m_l2p_stack_dev,
-                            self.q_order,
-                            self.n_proxy,
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
-                        )
-                        del in_oct
+                    od = (
+                        self._proxy_q_shards[0][d_sl[0] + c0 : d_sl[0] + c1]
+                        if d_sl is not None else None
+                    )
+                    coa, evt = self._octant_coarsen_3d(
+                        in_o, self._m_l2p_stack_dev, q_o, n_p,
+                        mat_t=self._m_l2p_stack_t, out_dev=od,
+                        tf=tf, alloc=alloc, evt=evt,
+                    )
+                    if d_sl is None:
                         evt = self._scatter_proxy(
-                            coarsened_pa,
-                            shared_pa[c0:c1],
-                            self._proxy_q_shards,
-                            accumulate=False,
-                            transform=tf,
-                            wait_for=[evt],
+                            coa, sh_pa[c0:c1], self._proxy_q_shards,
+                            accumulate=False, transform=tf, wait_for=[evt],
                             allocator=alloc,
                         )
-                        del coarsened_pa
             else:
-                did_chunk_work = n_sl > leaf_chunk
-                active_slots = [
-                    (slot, gidx, lpos)
-                    for slot, (gidx, lpos) in enumerate(
+                did_chk = n_sl > leaf_chunk
+                act = [
+                    (s, g, lp)
+                    for s, (g, lp) in enumerate(
                         zip(
                             self._streamed_slot_gather_idx_dev,
                             self._streamed_slot_leaf_pos_dev,
                             strict=True,
                         )
                     )
-                    if gidx is not None
+                    if g is not None
                 ]
                 for c0 in range(0, n_sl, leaf_chunk):
-                    c1 = min(n_sl, c0 + leaf_chunk)
-                    coarsened_accum: pyopencl.array.Array | None = None
-                    for slot, gidx, lpos in active_slots:
-                        leaf_q, evt = self._load_leaf_chunk(
-                            charges_tree_dev,
-                            weights_tree_dev,
-                            gidx[c0:c1],
-                            None if lpos is None else lpos[c0:c1],
-                            leaf_f16,
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
+                    c1, acc = min(n_sl, c0 + leaf_chunk), None
+                    for sl, gx, lp in act:
+                        lq, evt = self._load_leaf_chunk(
+                            charges_d, weights_d, gx[c0:c1],
+                            None if lp is None else lp[c0:c1],
+                            leaf_f16, tf=tf, alloc=alloc, evt=evt,
                         )
-                        coarsened_accum, evt = tensor_contract_nd(
-                            queue,
-                            leaf_q.reshape(c1 - c0, n_ch_in, *q_shape),
-                            self.leaf2parent_mats_dev[slot],
-                            out_dev=coarsened_accum,
-                            accumulate=(coarsened_accum is not None),
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
+                        acc, evt = self._tensor_contract_nd(
+                            lq.reshape(c1 - c0, nci, *qsh),
+                            self.leaf2parent_mats_dev[sl], out_dev=acc,
+                            accumulate=(acc is not None), tf=tf,
+                            alloc=alloc, evt=evt,
                         )
-                        del leaf_q
-                    assert coarsened_accum is not None
+                    assert acc is not None
                     evt = self._scatter_proxy(
-                        coarsened_accum,
-                        shared_pa[c0:c1],
-                        self._proxy_q_shards,
-                        accumulate=False,
-                        transform=tf,
-                        wait_for=[evt],
+                        acc, sh_pa[c0:c1], self._proxy_q_shards,
+                        accumulate=False, transform=tf, wait_for=[evt],
                         allocator=alloc,
                     )
-                    del coarsened_accum
         else:
-            for slot, (gidx, pa_slots, lpos) in enumerate(
+            for sl, (gx, pa_s, lp) in enumerate(
                 zip(
                     self._streamed_slot_gather_idx_dev,
                     self._streamed_slot_parent_slots_dev,
@@ -263,1066 +172,699 @@ class _DMKSolverStagesBase(_DMKSolverPWPlansBase):
                     strict=True,
                 )
             ):
-                if gidx is None or pa_slots is None:
+                if gx is None or pa_s is None:
                     continue
-                n_sl = int(pa_slots.size)
-                did_chunk_work = did_chunk_work or (n_sl > leaf_chunk)
+                n_sl = int(pa_s.size)
+                did_chk = did_chk or (n_sl > leaf_chunk)
                 for c0 in range(0, n_sl, leaf_chunk):
                     c1 = min(n_sl, c0 + leaf_chunk)
-                    leaf_q, evt = self._load_leaf_chunk(
-                        charges_tree_dev,
-                        weights_tree_dev,
-                        gidx[c0:c1],
-                        None if lpos is None else lpos[c0:c1],
-                        leaf_f16,
-                        tf=tf,
-                        alloc=alloc,
-                        evt=evt,
+                    lq, evt = self._load_leaf_chunk(
+                        charges_d, weights_d, gx[c0:c1],
+                        None if lp is None else lp[c0:c1],
+                        leaf_f16, tf=tf, alloc=alloc, evt=evt,
                     )
-                    coarsened_q, evt = tensor_contract_nd(
-                        queue,
-                        leaf_q.reshape(c1 - c0, n_ch_in, *q_shape),
-                        self.leaf2parent_mats_dev[slot],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                    cq, evt = self._tensor_contract_nd(
+                        lq.reshape(c1 - c0, nci, *qsh),
+                        self.leaf2parent_mats_dev[sl],
+                        tf=tf, alloc=alloc, evt=evt,
                     )
-                    del leaf_q
                     evt = self._scatter_proxy(
-                        coarsened_q,
-                        pa_slots[c0:c1],
-                        self._proxy_q_shards,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                        cq, pa_s[c0:c1], self._proxy_q_shards, accumulate=True,
+                        transform=tf, wait_for=[evt], allocator=alloc,
                     )
-                    del coarsened_q
-
-        if did_chunk_work and alloc.held_blocks >= 24:
-            evt.wait()
-            alloc.free_held()
-        return evt, leaf_f16, did_chunk_work
+        if did_chk:
+            self._maybe_free_pool(alloc, evt, min_blocks=24)
+        return evt, leaf_f16, did_chk
 
     def _run_stage2_upward(
-        self, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
-    ) -> cl.Event:
+        self, *, tf: str, alloc: Any, evt: Any, n_rhs: int = 1
+    ) -> Any:
         """Stage 2: Upward pass Proxy2Parent on stored proxy boxes."""
-        n_ch_in = n_rhs * self.n_in
-        for oct_map in reversed(self.octant_levels):
-            if (
-                self.dim == 3
-                and not self.is_complex
+        nci = n_rhs * self.n_in
+        for om in reversed(self.octant_levels):
+            oct_ok = (
+                self.dim == 3 and not self.is_complex
                 and len(self._proxy_q_shards) == 1
-                and oct_map.shared_parents_dev is not None
-                and oct_map.oct_children_dev is not None
-            ):
-                shared_pa = oct_map.shared_parents_dev
-                n_pa = int(shared_pa.size)
-                bytes_per_pa = (
-                    12 * n_ch_in * (self.n_proxy**3) * self.proxy_dtype.itemsize
-                )
-                oct_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_pa))
-                direct_slice = (
-                    oct_map.shared_parents_slice
-                    if not self._use_fp16_storage
-                    else None
-                )
-                src_scales = (
+                and om.shared_parents_dev is not None
+                and om.oct_children_dev is not None
+            )
+            if oct_ok:
+                sh_pa = om.shared_parents_dev
+                n_pa = int(sh_pa.size)
+                b_o = 12 * nci * (self.n_proxy**3) * self.proxy_dtype.itemsize
+                o_chk = max(1, self.max_workspace_bytes // max(1, b_o))
+                d_sl = None if self._use_fp16_storage else om.shared_parents_slice
+                src_sc = (
                     self._proxy_q_scales[0]
-                    if self._proxy_q_scales is not None
-                    else None
+                    if self._proxy_q_scales is not None else None
                 )
-                for c0 in range(0, n_pa, oct_chunk):
-                    c1 = min(n_pa, c0 + oct_chunk)
-                    in_oct, evt = dmk_gather_octants_3d(
-                        self.queue,
-                        self._proxy_q_shards[0],
-                        oct_map.oct_children_dev[c0:c1],
-                        src_scales_dev=src_scales,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                for c0 in range(0, n_pa, o_chk):
+                    c1 = min(n_pa, c0 + o_chk)
+                    in_o, evt = self._gather_octants_3d(
+                        self._proxy_q_shards[0], om.oct_children_dev[c0:c1],
+                        src_scales=src_sc, n_ch=nci, tf=tf, alloc=alloc, evt=evt,
                     )
-                    if direct_slice is not None:
-                        s0 = direct_slice[0] + c0
-                        s1 = direct_slice[0] + c1
-                        _, evt = self._octant_coarsen_3d(
-                            in_oct,
-                            self._m_coa_stack_dev,
-                            self.n_proxy,
-                            self.n_proxy,
-                            out_dev=self._proxy_q_shards[0][s0:s1],
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
-                        )
-                        del in_oct
-                    else:
-                        coarsened_pa, evt = self._octant_coarsen_3d(
-                            in_oct,
-                            self._m_coa_stack_dev,
-                            self.n_proxy,
-                            self.n_proxy,
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
-                        )
-                        del in_oct
+                    od = (
+                        self._proxy_q_shards[0][d_sl[0] + c0 : d_sl[0] + c1]
+                        if d_sl is not None else None
+                    )
+                    coa, evt = self._octant_coarsen_3d(
+                        in_o, self._m_coa_stack_dev, self.n_proxy, self.n_proxy,
+                        mat_t=self._m_coa_stack_t, out_dev=od,
+                        tf=tf, alloc=alloc, evt=evt,
+                    )
+                    if d_sl is None:
                         evt = self._scatter_proxy(
-                            coarsened_pa,
-                            shared_pa[c0:c1],
-                            self._proxy_q_shards,
-                            accumulate=False,
-                            transform=tf,
-                            wait_for=[evt],
+                            coa, sh_pa[c0:c1], self._proxy_q_shards,
+                            accumulate=False, transform=tf, wait_for=[evt],
                             allocator=alloc,
                         )
-                        del coarsened_pa
-            elif oct_map.shared_parents_dev is not None:
-                accum: pyopencl.array.Array | None = None
-                for slot, ch_dev in enumerate(oct_map.slot_children_dev):
-                    if ch_dev is None:
-                        continue
-                    child_q, evt = self._gather_proxy(
-                        self._proxy_q_shards,
-                        ch_dev,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    accum, evt = tensor_contract_nd(
-                        self.queue,
-                        child_q,
-                        self.proxy2parent_mats_dev[slot],
-                        out_dev=accum,
-                        accumulate=(accum is not None),
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    del child_q
-                if accum is not None:
+            elif om.shared_parents_dev is not None:
+                acc: Any | None = None
+                for sl, ch_d in enumerate(om.slot_children_dev):
+                    if ch_d is not None:
+                        cq, evt = self._gather_proxy(
+                            self._proxy_q_shards, ch_d, transform=tf,
+                            wait_for=[evt], allocator=alloc,
+                        )
+                        acc, evt = self._tensor_contract_nd(
+                            cq, self.proxy2parent_mats_dev[sl], out_dev=acc,
+                            accumulate=(acc is not None), tf=tf,
+                            alloc=alloc, evt=evt,
+                        )
+                if acc is not None:
                     evt = self._scatter_proxy(
-                        accum,
-                        oct_map.shared_parents_dev,
-                        self._proxy_q_shards,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
+                        acc, om.shared_parents_dev, self._proxy_q_shards,
+                        accumulate=True, transform=tf, wait_for=[evt],
                         allocator=alloc,
                     )
-                    del accum
             else:
-                for slot, (ch_dev, pa_dev) in enumerate(
-                    zip(
-                        oct_map.slot_children_dev,
-                        oct_map.slot_parents_dev,
-                        strict=True,
-                    )
+                for sl, (ch_d, pa_d) in enumerate(
+                    zip(om.slot_children_dev, om.slot_parents_dev, strict=True)
                 ):
-                    if ch_dev is None or pa_dev is None:
-                        continue
-                    child_q, evt = self._gather_proxy(
-                        self._proxy_q_shards,
-                        ch_dev,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    coarsened_q, evt = tensor_contract_nd(
-                        self.queue,
-                        child_q,
-                        self.proxy2parent_mats_dev[slot],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    evt = self._scatter_proxy(
-                        coarsened_q,
-                        pa_dev,
-                        self._proxy_q_shards,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
+                    if ch_d is not None and pa_d is not None:
+                        cq, evt = self._gather_proxy(
+                            self._proxy_q_shards, ch_d, transform=tf,
+                            wait_for=[evt], allocator=alloc,
+                        )
+                        coa, evt = self._tensor_contract_nd(
+                            cq, self.proxy2parent_mats_dev[sl],
+                            tf=tf, alloc=alloc, evt=evt,
+                        )
+                        evt = self._scatter_proxy(
+                            coa, pa_d, self._proxy_q_shards, accumulate=True,
+                            transform=tf, wait_for=[evt], allocator=alloc,
+                        )
         return evt
 
+    def _level_symbol_for_axis(self, lp: _LevelPWPlan, grad_axis: int | None) -> Any:
+        """Return *lp*'s symbol (or ``1j * k_axis * symbol`` for gradient)."""
+        if grad_axis is None:
+            return lp.symbol_dev
+        assert lp.k_axes_host is not None and lp.symbol_host is not None
+        k_ax = lp.k_axes_host[grad_axis]
+        sh = [1] * (2 + self.dim)
+        sh[2 + grad_axis] = int(k_ax.size)
+        sym = np.ascontiguousarray(
+            lp.symbol_host * (1j * k_ax.reshape(sh)), dtype=self.complex_dtype
+        )
+        return _upload_host(self._exec_queue, sym)
+
     def _run_stage3_and_4_pw(
-        self, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
-    ) -> tuple[cl.Event, bool]:
-        """Stage 3 (Root G_root) and Stage 4 (Multilevel difference D_ell) PW passes.
-        """
-        cl, cla = _require_pyopencl()
-        queue = self.queue
-        n_ch_in = n_rhs * self.n_in
-        n_ch_out = n_rhs * self.n_out
+        self, *, tf: str, alloc: Any, evt: Any, n_rhs: int = 1,
+        grad_axis: int | None = None,
+    ) -> tuple[Any, bool]:
+        """Stage 3 (Root) and Stage 4 (Difference) PW passes."""
+        nci, nco, q = n_rhs * self.n_in, n_rhs * self.n_out, self._exec_queue
         evt = self._fill_shards_zero(
             self._proxy_u_shards, self._proxy_u_scales, [evt]
         )
 
         def _csr_tr(
-            spw: pyopencl.array.Array,
-            symbol_dev: pyopencl.array.Array,
-            shifts_1d_dev: tuple[pyopencl.array.Array, ...],
-            csr_starts_dev: pyopencl.array.Array,
-            pair_sbox_dev: pyopencl.array.Array,
-            pair_sids_1d_dev: tuple[pyopencl.array.Array, ...],
-            ev: cl.Event,
-        ) -> tuple[pyopencl.array.Array, cl.Event]:
+            spw: Any, sym: Any, sh1: tuple[Any, ...], st: Any, sb: Any,
+            sids: tuple[Any, ...], ev: Any,
+        ) -> tuple[Any, Any]:
+            if self._is_native_c:
+                res = pw_colleague_translate_native_c(spw, sym, sh1, st, sb, sids)
+                return res, None
             if n_rhs == 1:
                 return pw_colleague_translate(
-                    queue,
-                    spw,
-                    symbol_dev,
-                    shifts_1d_dev,
-                    csr_starts_dev,
-                    pair_sbox_dev,
-                    pair_sids_1d_dev,
-                    transform=tf,
-                    wait_for=[ev],
-                    allocator=alloc,
+                    q, spw, sym, sh1, st, sb, sids,
+                    transform=tf, wait_for=[ev], allocator=alloc,
                 )
             pw_sh = tuple(int(s) for s in spw.shape[2:])
-            n_src_b = int(spw.shape[0])
             loc, ev_o = pw_colleague_translate_batch(
-                queue,
-                spw.reshape(n_src_b, n_rhs, self.n_in, *pw_sh),
-                symbol_dev,
-                shifts_1d_dev,
-                csr_starts_dev,
-                pair_sbox_dev,
-                pair_sids_1d_dev,
-                transform=tf,
-                wait_for=[ev],
-                allocator=alloc,
+                q, spw.reshape(int(spw.shape[0]), n_rhs, self.n_in, *pw_sh),
+                sym, sh1, st, sb, sids, transform=tf, wait_for=[ev], allocator=alloc,
             )
-            n_tgt_b = int(loc.shape[0])
-            return loc.reshape(n_tgt_b, n_ch_out, *pw_sh), ev_o
+            return loc.reshape(int(loc.shape[0]), nco, *pw_sh), ev_o
 
         def _dir_tr(
-            spw: pyopencl.array.Array,
-            symbol_dev: pyopencl.array.Array,
-            shifts_minus_dev: tuple[pyopencl.array.Array, ...],
-            shifts_plus_dev: tuple[pyopencl.array.Array, ...],
-            nbr_minus_dev: tuple[pyopencl.array.Array, ...],
-            nbr_plus_dev: tuple[pyopencl.array.Array, ...],
-            has_minus_dev: tuple[pyopencl.array.Array, ...],
-            has_plus_dev: tuple[pyopencl.array.Array, ...],
-            ev: cl.Event,
-            *,
+            spw: Any, sym: Any, shm: tuple[Any, ...], shp: tuple[Any, ...],
+            nbm: tuple[Any, ...], nbp: tuple[Any, ...], hm: tuple[Any, ...],
+            hp: tuple[Any, ...], ev: Any, *,
             inner_slice: tuple[int, int] | None = None,
-            nbr_self_0_dev: pyopencl.array.Array | None = None,
-        ) -> tuple[pyopencl.array.Array, cl.Event]:
+            nbr_self_0: Any | None = None,
+        ) -> tuple[Any, Any]:
+            if self._is_native_c:
+                return pw_directional_colleague_translate_native_c(
+                    spw, sym, shm, shp, nbm, nbp, has_minus=hm, has_plus=hp,
+                    inner_slice=inner_slice, nbr_self_0=nbr_self_0,
+                    pool=self._host_scratch,
+                ), None
             if n_rhs == 1:
                 return pw_directional_colleague_translate(
-                    queue,
-                    spw,
-                    symbol_dev,
-                    shifts_minus_dev,
-                    shifts_plus_dev,
-                    nbr_minus_dev,
-                    nbr_plus_dev,
-                    has_minus_dev=has_minus_dev,
-                    has_plus_dev=has_plus_dev,
-                    inner_slice=inner_slice,
-                    nbr_self_0_dev=nbr_self_0_dev,
-                    transform=tf,
-                    wait_for=[ev],
-                    allocator=alloc,
+                    q, spw, sym, shm, shp, nbm, nbp, has_minus_dev=hm,
+                    has_plus_dev=hp, inner_slice=inner_slice,
+                    nbr_self_0_dev=nbr_self_0, transform=tf,
+                    wait_for=[ev], allocator=alloc,
                 )
             pw_sh = tuple(int(s) for s in spw.shape[2:])
-            n_src_b = int(spw.shape[0])
             loc, ev_o = pw_directional_colleague_translate_batch(
-                queue,
-                spw.reshape(n_src_b, n_rhs, self.n_in, *pw_sh),
-                symbol_dev,
-                shifts_minus_dev,
-                shifts_plus_dev,
-                nbr_minus_dev,
-                nbr_plus_dev,
-                has_minus_dev=has_minus_dev,
-                has_plus_dev=has_plus_dev,
-                inner_slice=inner_slice,
-                nbr_self_0_dev=nbr_self_0_dev,
-                transform=tf,
-                wait_for=[ev],
-                allocator=alloc,
+                q, spw.reshape(int(spw.shape[0]), n_rhs, self.n_in, *pw_sh),
+                sym, shm, shp, nbm, nbp, has_minus_dev=hm, has_plus_dev=hp,
+                inner_slice=inner_slice, nbr_self_0_dev=nbr_self_0,
+                transform=tf, wait_for=[ev], allocator=alloc,
             )
-            n_tgt_b = int(loc.shape[0])
-            return loc.reshape(n_tgt_b, n_ch_out, *pw_sh), ev_o
+            return loc.reshape(int(loc.shape[0]), nco, *pw_sh), ev_o
 
         rp = self.root_pw_plan
-        if self._use_fp16_storage:
-            evt = self._run_pw_pass(
-                self._root_slot_dev,
-                self._root_slot_dev,
-                rp,
-                lambda src_pw, ev: _csr_tr(
-                    src_pw,
-                    rp.symbol_dev,
-                    rp.shifts_1d_dev,
-                    rp.csr_starts_dev,
-                    rp.pair_sbox_dev,
-                    rp.pair_sids_1d_dev,
-                    ev,
-                ),
-                accumulate_tgt=False,
-                tf=tf,
-                alloc=alloc,
-                evt=evt,
-            )
-        else:
-            root_pw_src, evt = self._eval_proxy2pw(
-                self._proxy_q_shards[0][0:1], rp, tf=tf, alloc=alloc, evt=evt
-            )
-            root_pw_loc, evt = _csr_tr(
-                root_pw_src,
-                rp.symbol_dev,
-                rp.shifts_1d_dev,
-                rp.csr_starts_dev,
-                rp.pair_sbox_dev,
-                rp.pair_sids_1d_dev,
-                evt,
-            )
-            _, evt = self._eval_pw2proxy(
-                root_pw_loc,
-                rp,
-                out_dev=self._proxy_u_shards[0][0:1],
-                accumulate=False,
-                tf=tf,
-                alloc=alloc,
-                evt=evt,
-            )
+        rp_sym = self._level_symbol_for_axis(rp, grad_axis)
+        sl0 = None if self._use_fp16_storage else (0, 1)
+        evt = self._run_pw_pass(
+            self._root_slot_dev, self._root_slot_dev, rp,
+            lambda spw, ev: _csr_tr(
+                spw, rp_sym, rp.shifts_1d_dev, rp.csr_starts_dev,
+                rp.pair_sbox_dev, rp.pair_sids_1d_dev, ev,
+            ),
+            src_slice=sl0, tgt_slice=sl0, accumulate_tgt=False,
+            tf=tf, alloc=alloc, evt=evt,
+        )
 
-        heavy_workspace = False
+        heavy = False
         direct_raw = len(self._proxy_q_shards) == 1 and not self._use_fp16_storage
         for lp in self.diff_pw_plans:
             if lp.n_active == 0 or lp.n_pairs == 0:
                 continue
-            acc_lvl = lp.level == 0
+            acc_l = lp.level == 0
+            lp_sym = self._level_symbol_for_axis(lp, grad_axis)
             eff_slabs = lp.slabs if n_rhs == 1 else self._get_batch_slabs(lp, n_rhs)
             if (
                 eff_slabs is not None
                 and lp.shifts_minus_dev is not None
                 and lp.shifts_plus_dev is not None
             ):
-                heavy_workspace = True
-                if alloc.held_blocks > 0:
-                    evt.wait()
-                    alloc.free_held()
-                pw_shape = tuple(int(s) for s in lp.symbol_dev.shape[2:])
-                box_pw_bytes = (
-                    n_ch_in * int(math.prod(pw_shape)) * self.complex_dtype.itemsize
-                )
-                carry_pw: pyopencl.array.Array | None = None
-                prev_slab: _PWSlabPlan | None = None
-                for s_idx, slab in enumerate(eff_slabs):
-                    n_halo = int(slab.halo_proxy_slots_dev.size)
-                    overlap_planes = (
-                        max(0, prev_slab.halo_stop - slab.halo_start)
-                        if (prev_slab is not None and slab.plane_size > 0)
+                heavy = True
+                self._maybe_free_pool(alloc, evt)
+                pw_sh = tuple(int(s) for s in lp.symbol_dev.shape[2:])
+                box_b = nci * int(math.prod(pw_sh)) * self.complex_dtype.itemsize
+                carry: Any | None = None
+                prev: _PWSlabPlan | None = None
+                for si, slb in enumerate(eff_slabs):
+                    nh = int(slb.halo_proxy_slots_dev.size)
+                    ov_p = (
+                        max(0, prev.halo_stop - slb.halo_start)
+                        if (prev is not None and slb.plane_size > 0
+                            and slb.halo_start >= 0 and prev.halo_stop >= 0)
                         else 0
                     )
-                    n_ov = overlap_planes * slab.plane_size
-                    if carry_pw is not None and 0 < n_ov < n_halo:
-                        src_pw = cla.empty(
-                            queue,
-                            (n_halo, n_ch_in, *pw_shape),
-                            dtype=self.complex_dtype,
-                            allocator=alloc,
-                        )
-                        cp_evt = cl.enqueue_copy(
-                            queue,
-                            src_pw.data,
-                            carry_pw.data,
-                            byte_count=n_ov * box_pw_bytes,
-                            wait_for=[evt],
-                        )
-                        del carry_pw
-                        carry_pw = None
-                        new_slots = slab.halo_proxy_slots_dev[n_ov:]
-                        src_new, evt_new = self._gather_proxy(
-                            self._proxy_q_shards,
-                            new_slots,
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
-                        )
-                        _, evt_p2 = self._eval_proxy2pw(
-                            src_new,
-                            lp,
-                            out_pw_dev=src_pw[n_ov:],
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt_new,
-                        )
-                        del src_new
-                        evt = cl.enqueue_marker(queue, wait_for=[cp_evt, evt_p2])
-                    else:
-                        if carry_pw is not None:
-                            del carry_pw
-                            carry_pw = None
-                        src_proxy, evt = self._gather_proxy(
-                            self._proxy_q_shards,
-                            slab.halo_proxy_slots_dev,
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
-                        )
-                        src_pw, evt = self._eval_proxy2pw(
-                            src_proxy, lp, tf=tf, alloc=alloc, evt=evt
-                        )
-                        del src_proxy
-
-                    # Save overlapping tail planes for the next slab before
-                    # translating & freeing src_pw
-                    if s_idx + 1 < len(eff_slabs) and slab.plane_size > 0:
-                        nxt_slab = eff_slabs[s_idx + 1]
-                        nxt_ov_planes = max(0, slab.halo_stop - nxt_slab.halo_start)
-                        nxt_ov = nxt_ov_planes * slab.plane_size
-                        if (
-                            0 < nxt_ov < n_halo
-                            and nxt_ov * box_pw_bytes
-                            <= self.max_workspace_bytes // 2
-                        ):
-                            carry_pw = cla.empty(
-                                queue,
-                                (nxt_ov, n_ch_in, *pw_shape),
-                                dtype=self.complex_dtype,
+                    n_ov = ov_p * slb.plane_size
+                    if carry is not None and 0 < n_ov < nh:
+                        if self._is_native_c:
+                            spw = _alloc_buf(
+                                self._host_scratch, "slab_src_pw",
+                                (nh, nci, *pw_sh), self.complex_dtype,
+                            )
+                            spw[:n_ov] = carry
+                            carry = None
+                            sn, _ = self._gather_proxy(
+                                self._proxy_q_shards,
+                                slb.halo_proxy_slots_dev[n_ov:],
+                                transform=tf, wait_for=[], allocator=alloc,
+                            )
+                            self._eval_proxy2pw(
+                                sn, lp, out_pw_dev=spw[n_ov:],
+                                tf=tf, alloc=alloc, evt=None,
+                            )
+                        else:
+                            cl, cla = _require_pyopencl()
+                            spw = cla.empty(
+                                q, (nh, nci, *pw_sh), self.complex_dtype,
                                 allocator=alloc,
                             )
-                            cp_save = cl.enqueue_copy(
-                                queue,
-                                carry_pw.data,
-                                src_pw.data,
-                                src_offset=(n_halo - nxt_ov) * box_pw_bytes,
-                                byte_count=nxt_ov * box_pw_bytes,
-                                wait_for=[evt],
+                            cp_e = cl.enqueue_copy(
+                                q, spw.data, carry.data,
+                                byte_count=n_ov * box_b, wait_for=[evt],
                             )
-                            evt = cp_save
-
-                    loc_pw, evt = _dir_tr(
-                        src_pw,
-                        lp.symbol_dev,
-                        lp.shifts_minus_dev,
-                        lp.shifts_plus_dev,
-                        slab.nbr_minus_dev,
-                        slab.nbr_plus_dev,
-                        slab.has_minus_dev,
-                        slab.has_plus_dev,
-                        evt,
-                        inner_slice=(slab.inner_offset, slab.inner_count),
-                        nbr_self_0_dev=slab.nbr_self_0_dev,
-                    )
-                    del src_pw
-                    if direct_raw and slab.tgt_slice is not None:
-                        _, evt = self._eval_pw2proxy(
-                            loc_pw,
-                            lp,
-                            out_dev=self._proxy_u_shards[0][
-                                slab.tgt_slice[0] : slab.tgt_slice[1]
-                            ],
-                            accumulate=acc_lvl,
-                            tf=tf,
-                            alloc=alloc,
-                            evt=evt,
-                        )
-                        del loc_pw
+                            carry = None
+                            sn, ev_n = self._gather_proxy(
+                                self._proxy_q_shards,
+                                slb.halo_proxy_slots_dev[n_ov:],
+                                transform=tf, wait_for=[evt], allocator=alloc,
+                            )
+                            _, ev_p2 = self._eval_proxy2pw(
+                                sn, lp, out_pw_dev=spw[n_ov:],
+                                tf=tf, alloc=alloc, evt=ev_n,
+                            )
+                            evt = cl.enqueue_marker(q, wait_for=[cp_e, ev_p2])
                     else:
-                        loc_proxy, evt = self._eval_pw2proxy(
-                            loc_pw, lp, tf=tf, alloc=alloc, evt=evt
+                        carry = None
+                        sp, evt = self._gather_proxy(
+                            self._proxy_q_shards, slb.halo_proxy_slots_dev,
+                            transform=tf, wait_for=[evt], allocator=alloc,
                         )
-                        del loc_pw
+                        spw, evt = self._eval_proxy2pw(
+                            sp, lp, tf=tf, alloc=alloc, evt=evt
+                        )
+                    if (
+                        si + 1 < len(eff_slabs)
+                        and slb.plane_size > 0 and slb.halo_stop >= 0
+                    ):
+                        nxt_h = eff_slabs[si + 1].halo_start
+                        n_nx = (
+                            max(0, slb.halo_stop - nxt_h) * slb.plane_size
+                            if nxt_h >= 0 else 0
+                        )
+                        if (
+                            0 < n_nx < nh
+                            and n_nx * box_b <= self.max_workspace_bytes // 2
+                        ):
+                            if self._is_native_c:
+                                carry = _alloc_buf(
+                                    self._host_scratch, "slab_carry_pw",
+                                    (n_nx, nci, *pw_sh), self.complex_dtype,
+                                )
+                                np.copyto(carry, spw[nh - n_nx :])
+                            else:
+                                cl, cla = _require_pyopencl()
+                                carry = cla.empty(
+                                    q, (n_nx, nci, *pw_sh),
+                                    self.complex_dtype, allocator=alloc,
+                                )
+                                evt = cl.enqueue_copy(
+                                    q, carry.data, spw.data,
+                                    src_offset=(nh - n_nx) * box_b,
+                                    byte_count=n_nx * box_b, wait_for=[evt],
+                                )
+                    lpw, evt = _dir_tr(
+                        spw, lp_sym, lp.shifts_minus_dev, lp.shifts_plus_dev,
+                        slb.nbr_minus_dev, slb.nbr_plus_dev,
+                        slb.has_minus_dev, slb.has_plus_dev, evt,
+                        inner_slice=(slb.inner_offset, slb.inner_count),
+                        nbr_self_0=slb.nbr_self_0_dev,
+                    )
+                    del spw
+                    if direct_raw and slb.tgt_slice is not None:
+                        s0, s1 = slb.tgt_slice
+                        _, evt = self._eval_pw2proxy(
+                            lpw, lp, out_dev=self._proxy_u_shards[0][s0:s1],
+                            accumulate=acc_l, tf=tf, alloc=alloc, evt=evt,
+                        )
+                    else:
+                        lp_out, evt = self._eval_pw2proxy(
+                            lpw, lp, tf=tf, alloc=alloc, evt=evt
+                        )
                         evt = self._scatter_proxy(
-                            loc_proxy,
-                            slab.tgt_proxy_slots_dev,
-                            self._proxy_u_shards,
-                            accumulate=acc_lvl,
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
+                            lp_out, slb.tgt_proxy_slots_dev, self._proxy_u_shards,
+                            accumulate=acc_l, transform=tf,
+                            wait_for=[evt], allocator=alloc,
                         )
-                        del loc_proxy
-                    prev_slab = slab
-                if carry_pw is not None:
-                    del carry_pw
-                if alloc.held_blocks > 0:
-                    evt.wait()
-                    alloc.free_held()
+                    prev = slb
+                self._maybe_free_pool(alloc, evt)
             elif lp.csr_chunks is not None:
-                heavy_workspace = True
-                if alloc.held_blocks > 0:
-                    evt.wait()
-                    alloc.free_held()
-                prev_shape: tuple[int, int] | None = None
+                heavy = True
+                self._maybe_free_pool(alloc, evt)
+                prev_sh: tuple[int, int] | None = None
                 for ch in lp.csr_chunks:
-                    cur_shape = (
+                    csh = (
                         int(ch.src_proxy_slots_dev.size),
                         int(ch.tgt_proxy_slots_dev.size),
                     )
-                    if (
-                        prev_shape is not None
-                        and cur_shape != prev_shape
-                        and alloc.held_blocks > 0
-                    ):
-                        evt.wait()
-                        alloc.free_held()
-                    prev_shape = cur_shape
+                    if prev_sh is not None and csh != prev_sh:
+                        self._maybe_free_pool(alloc, evt)
+                    prev_sh = csh
                     evt = self._run_pw_pass(
-                        ch.src_proxy_slots_dev,
-                        ch.tgt_proxy_slots_dev,
-                        lp,
-                        lambda spw, ev, _lp=lp, _ch=ch: _csr_tr(
-                            spw,
-                            _lp.symbol_dev,
-                            _lp.shifts_1d_dev,
-                            _ch.csr_starts_dev,
-                            _ch.pair_sbox_dev,
-                            _ch.pair_sids_1d_dev,
-                            ev,
+                        ch.src_proxy_slots_dev, ch.tgt_proxy_slots_dev, lp,
+                        lambda spw, ev, _lp=lp, _ch=ch, _s=lp_sym: _csr_tr(
+                            spw, _s, _lp.shifts_1d_dev, _ch.csr_starts_dev,
+                            _ch.pair_sbox_dev, _ch.pair_sids_1d_dev, ev,
                         ),
-                        accumulate_tgt=acc_lvl,
-                        tf=tf,
-                        alloc=alloc,
-                        evt=evt,
+                        accumulate_tgt=acc_l, tf=tf, alloc=alloc, evt=evt,
                     )
-                if alloc.held_blocks > 0:
-                    evt.wait()
-                    alloc.free_held()
+                self._maybe_free_pool(alloc, evt)
             else:
-                use_dir = (
-                    lp.nbr_minus_dev is not None
-                    and lp.has_minus_dev is not None
-                    and lp.nbr_plus_dev is not None
-                    and lp.has_plus_dev is not None
-                    and lp.shifts_minus_dev is not None
-                    and lp.shifts_plus_dev is not None
+                use_dir = all(
+                    x is not None
+                    for x in (
+                        lp.nbr_minus_dev, lp.has_minus_dev, lp.nbr_plus_dev,
+                        lp.has_plus_dev, lp.shifts_minus_dev, lp.shifts_plus_dev,
+                    )
                 )
-                if use_dir:
-                    assert (
-                        lp.shifts_minus_dev is not None
-                        and lp.shifts_plus_dev is not None
-                        and lp.nbr_minus_dev is not None
-                        and lp.nbr_plus_dev is not None
-                        and lp.has_minus_dev is not None
-                        and lp.has_plus_dev is not None
+                tr_fn = (
+                    (
+                        lambda spw, ev, _lp=lp, _s=lp_sym: _dir_tr(
+                            spw, _s, _lp.shifts_minus_dev, _lp.shifts_plus_dev,  # type: ignore[arg-type]
+                            _lp.nbr_minus_dev, _lp.nbr_plus_dev,  # type: ignore[arg-type]
+                            _lp.has_minus_dev, _lp.has_plus_dev, ev,  # type: ignore[arg-type]
+                        )
                     )
-                    tr_fn = lambda spw, ev, _lp=lp: _dir_tr(  # noqa: E731
-                        spw,
-                        _lp.symbol_dev,
-                        _lp.shifts_minus_dev,
-                        _lp.shifts_plus_dev,
-                        _lp.nbr_minus_dev,
-                        _lp.nbr_plus_dev,
-                        _lp.has_minus_dev,
-                        _lp.has_plus_dev,
-                        ev,
+                    if use_dir
+                    else (
+                        lambda spw, ev, _lp=lp, _s=lp_sym: _csr_tr(
+                            spw, _s, _lp.shifts_1d_dev, _lp.csr_starts_dev,
+                            _lp.pair_sbox_dev, _lp.pair_sids_1d_dev, ev,
+                        )
                     )
-                else:
-                    tr_fn = lambda spw, ev, _lp=lp: _csr_tr(  # noqa: E731
-                        spw,
-                        _lp.symbol_dev,
-                        _lp.shifts_1d_dev,
-                        _lp.csr_starts_dev,
-                        _lp.pair_sbox_dev,
-                        _lp.pair_sids_1d_dev,
-                        ev,
-                    )
+                )
                 evt = self._run_pw_pass(
-                    lp.active_boxes_dev,
-                    lp.active_boxes_dev,
-                    lp,
-                    tr_fn,
-                    src_slice=lp.active_slice,
-                    tgt_slice=lp.active_slice,
-                    accumulate_tgt=acc_lvl,
-                    tf=tf,
-                    alloc=alloc,
-                    evt=evt,
+                    lp.active_boxes_dev, lp.active_boxes_dev, lp, tr_fn,
+                    src_slice=lp.active_slice, tgt_slice=lp.active_slice,
+                    accumulate_tgt=acc_l, tf=tf, alloc=alloc, evt=evt,
                 )
-        return evt, heavy_workspace
+        return evt, heavy
 
     def _run_stage5_downward(
-        self, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
-    ) -> cl.Event:
+        self, *, tf: str, alloc: Any, evt: Any, n_rhs: int = 1
+    ) -> Any:
         """Stage 5: Downward pass Parent2Child on stored proxy boxes."""
-        n_ch_out = n_rhs * self.n_out
-        for oct_map in self.octant_levels:
-            if (
-                self.dim == 3
-                and not self.is_complex
+        nco = n_rhs * self.n_out
+        for om in self.octant_levels:
+            oct_ok = (
+                self.dim == 3 and not self.is_complex
                 and len(self._proxy_u_shards) == 1
-                and oct_map.shared_parents_dev is not None
-                and oct_map.oct_children_dev is not None
-            ):
-                shared_pa = oct_map.shared_parents_dev
-                n_pa = int(shared_pa.size)
-                bytes_per_pa = (
-                    12 * n_ch_out * (self.n_proxy**3) * self.proxy_dtype.itemsize
-                )
-                oct_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_pa))
-                direct_slice = (
-                    oct_map.shared_parents_slice
-                    if not self._use_fp16_storage
-                    else None
-                )
-                out_scales = (
+                and om.shared_parents_dev is not None
+                and om.oct_children_dev is not None
+            )
+            if oct_ok:
+                sh_pa = om.shared_parents_dev
+                n_pa = int(sh_pa.size)
+                b_o = 12 * nco * (self.n_proxy**3) * self.proxy_dtype.itemsize
+                o_chk = max(1, self.max_workspace_bytes // max(1, b_o))
+                d_sl = None if self._use_fp16_storage else om.shared_parents_slice
+                o_sc = (
                     self._proxy_u_scales[0]
-                    if self._proxy_u_scales is not None
-                    else None
+                    if self._proxy_u_scales is not None else None
                 )
-                for c0 in range(0, n_pa, oct_chunk):
-                    c1 = min(n_pa, c0 + oct_chunk)
-                    if direct_slice is not None:
-                        parent_u = self._proxy_u_shards[0][
-                            direct_slice[0] + c0 : direct_slice[0] + c1
-                        ]
-                        owned_pa = False
+                for c0 in range(0, n_pa, o_chk):
+                    c1 = min(n_pa, c0 + o_chk)
+                    if d_sl is not None:
+                        pu = self._proxy_u_shards[0][d_sl[0] + c0 : d_sl[0] + c1]
                     else:
-                        parent_u, evt = self._gather_proxy(
-                            self._proxy_u_shards,
-                            shared_pa[c0:c1],
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
+                        pu, evt = self._gather_proxy(
+                            self._proxy_u_shards, sh_pa[c0:c1], transform=tf,
+                            wait_for=[evt], allocator=alloc,
                         )
-                        owned_pa = True
-                    out_oct, evt = self._octant_refine_3d(
-                        parent_u,
-                        self._m_ref_stack_dev,
-                        self.n_proxy,
-                        self.n_proxy,
-                        tf=tf,
-                        alloc=alloc,
-                        evt=evt,
+                    oo, evt = self._octant_refine_3d(
+                        pu, self._m_ref_stack_dev, self.n_proxy, self.n_proxy,
+                        mat_t=self._m_ref_stack_t, tf=tf, alloc=alloc, evt=evt,
                     )
-                    if owned_pa:
-                        del parent_u
-                    evt = dmk_scatter_octants_3d(
-                        self.queue,
-                        out_oct,
-                        oct_map.oct_children_dev[c0:c1],
-                        self._proxy_u_shards[0],
-                        out_scales_dev=out_scales,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
+                    evt = self._scatter_octants_3d(
+                        oo, om.oct_children_dev[c0:c1], self._proxy_u_shards[0],
+                        out_scales=o_sc, n_ch=nco, tf=tf, evt=evt,
                     )
-                    del out_oct
-            elif oct_map.shared_parents_dev is not None:
-                parent_u, evt = self._gather_proxy(
-                    self._proxy_u_shards,
-                    oct_map.shared_parents_dev,
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
+            elif om.shared_parents_dev is not None:
+                pu, evt = self._gather_proxy(
+                    self._proxy_u_shards, om.shared_parents_dev, transform=tf,
+                    wait_for=[evt], allocator=alloc,
                 )
-                for slot, ch_dev in enumerate(oct_map.slot_children_dev):
-                    if ch_dev is None:
-                        continue
-                    child_u, evt = tensor_contract_nd(
-                        self.queue,
-                        parent_u,
-                        self.parent2child_mats_dev[slot],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    evt = self._scatter_proxy(
-                        child_u,
-                        ch_dev,
-                        self._proxy_u_shards,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    del child_u
-                del parent_u
+                for sl, ch_d in enumerate(om.slot_children_dev):
+                    if ch_d is not None:
+                        cu, evt = self._tensor_contract_nd(
+                            pu, self.parent2child_mats_dev[sl],
+                            tf=tf, alloc=alloc, evt=evt,
+                        )
+                        evt = self._scatter_proxy(
+                            cu, ch_d, self._proxy_u_shards, accumulate=True,
+                            transform=tf, wait_for=[evt], allocator=alloc,
+                        )
             else:
-                for slot, (ch_dev, pa_dev) in enumerate(
-                    zip(
-                        oct_map.slot_children_dev,
-                        oct_map.slot_parents_dev,
-                        strict=True,
-                    )
+                for sl, (ch_d, pa_d) in enumerate(
+                    zip(om.slot_children_dev, om.slot_parents_dev, strict=True)
                 ):
-                    if ch_dev is None or pa_dev is None:
-                        continue
-                    parent_u, evt = self._gather_proxy(
-                        self._proxy_u_shards,
-                        pa_dev,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    child_u, evt = tensor_contract_nd(
-                        self.queue,
-                        parent_u,
-                        self.parent2child_mats_dev[slot],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
-                    evt = self._scatter_proxy(
-                        child_u,
-                        ch_dev,
-                        self._proxy_u_shards,
-                        accumulate=True,
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
-                    )
+                    if ch_d is not None and pa_d is not None:
+                        pu, evt = self._gather_proxy(
+                            self._proxy_u_shards, pa_d, transform=tf,
+                            wait_for=[evt], allocator=alloc,
+                        )
+                        cu, evt = self._tensor_contract_nd(
+                            pu, self.parent2child_mats_dev[sl],
+                            tf=tf, alloc=alloc, evt=evt,
+                        )
+                        evt = self._scatter_proxy(
+                            cu, ch_d, self._proxy_u_shards, accumulate=True,
+                            transform=tf, wait_for=[evt], allocator=alloc,
+                        )
         return evt
 
     def _run_stage6_proxy2p(
-        self, leaf_chunk: int, *, tf: str, alloc: Any, evt: cl.Event, n_rhs: int = 1
-    ) -> tuple[pyopencl.array.Array, cl.Event]:
+        self, leaf_chunk: int, *, tf: str, alloc: Any, evt: Any, n_rhs: int = 1
+    ) -> tuple[Any, Any]:
         """Stage 6: Stored leaf Proxy2P + fused streamed Parent2Leaf."""
-        cl, cla = _require_pyopencl()
-        queue = self.queue
-        n_ch_out = n_rhs * self.n_out
-        out_pot_tree_dev = cla.zeros(
-            queue, (n_ch_out, self.n_pts), dtype=self.proxy_dtype
-        )
-        evt = cl.enqueue_marker(
-            queue, wait_for=[evt, *getattr(out_pot_tree_dev, "events", ())]
-        )
-
-        def _eval_and_scatter(
-            parent_u: pyopencl.array.Array,
-            mats: tuple[pyopencl.array.Array, ...],
-            gidx_slice: pyopencl.array.Array,
-            nc: int,
-            ev: cl.Event,
-        ) -> cl.Event:
-            leaf_u, ev = tensor_contract_nd(
-                queue, parent_u, mats, transform=tf, wait_for=[ev], allocator=alloc
+        nco = n_rhs * self.n_out
+        if self._is_native_c:
+            out_pot: Any = np.zeros((nco, self.n_pts), dtype=self.proxy_dtype)
+        else:
+            cl, cla = _require_pyopencl()
+            out_pot = cla.zeros(
+                self._exec_queue, (nco, self.n_pts), self.proxy_dtype
             )
-            _, ev = scatter_add_leaf_particles(
-                queue,
-                leaf_u.reshape(nc, n_ch_out, self.n_q),
-                gidx_slice,
-                out_pot_tree_dev,
-                accumulate=False,
-                transform=tf,
-                wait_for=[ev],
+            evt = cl.enqueue_marker(
+                self._exec_queue, wait_for=[evt, *getattr(out_pot, "events", ())]
             )
-            del leaf_u
-            return ev
 
-        if (
-            self._stored_leaf_gather_idx_dev is not None
-            and self._stored_leaf_proxy_slots_dev is not None
-        ):
+        def _eval_sc(
+            pu: Any, mats: tuple[Any, ...], gx: Any, nc: int, ev: Any
+        ) -> Any:
+            lu, ev = self._tensor_contract_nd(pu, mats, tf=tf, alloc=alloc, evt=ev)
+            return self._scatter_add_leaf_particles(
+                lu.reshape(nc, nco, self.n_q), gx, out_pot,
+                accumulate=False, tf=tf, evt=ev,
+            )
+
+        st_g = self._stored_leaf_gather_idx_dev
+        st_p = self._stored_leaf_proxy_slots_dev
+        if st_g is not None and st_p is not None:
             for c0 in range(0, self._n_stored_leaves, leaf_chunk):
                 c1 = min(self._n_stored_leaves, c0 + leaf_chunk)
-                leaf_proxy_u, evt = self._gather_proxy(
-                    self._proxy_u_shards,
-                    self._stored_leaf_proxy_slots_dev[c0:c1],
-                    transform=tf,
-                    wait_for=[evt],
-                    allocator=alloc,
+                lpu, evt = self._gather_proxy(
+                    self._proxy_u_shards, st_p[c0:c1], transform=tf,
+                    wait_for=[evt], allocator=alloc,
                 )
-                evt = _eval_and_scatter(
-                    leaf_proxy_u,
-                    self.proxy2p_mats_dev,
-                    self._stored_leaf_gather_idx_dev[c0:c1],
-                    c1 - c0,
-                    evt,
-                )
-                del leaf_proxy_u
+                evt = _eval_sc(lpu, self.proxy2p_mats_dev, st_g[c0:c1], c1 - c0, evt)
 
-        if self._streamed_shared_parent_slots_dev is not None:
-            shared_pa = self._streamed_shared_parent_slots_dev
-            n_sl = int(shared_pa.size)
-            use_oct_factored = (
-                self.dim == 3
-                and not self.is_complex
+        sh_pa = self._streamed_shared_parent_slots_dev
+        if sh_pa is not None:
+            n_sl = int(sh_pa.size)
+            oct_ok = (
+                self.dim == 3 and not self.is_complex
                 and len(self._proxy_u_shards) == 1
                 and self._streamed_oct_gidx_dev is not None
             )
-            if use_oct_factored:
+            if oct_ok:
                 assert self._streamed_oct_gidx_dev is not None
-                bytes_per_pa = (
+                q_o, n_p = self.q_order, self.n_proxy
+                b_pa = (
                     max(
-                        8 * self.n_q,
-                        4 * self.q_order * self.q_order * self.n_proxy,
-                        2 * self.q_order * self.n_proxy * self.n_proxy,
-                        self.n_proxy**3,
+                        8 * self.n_q, 4 * q_o * q_o * n_p,
+                        2 * q_o * n_p * n_p, n_p**3,
                     )
-                    * 2
-                    * n_ch_out
-                    * self.proxy_dtype.itemsize
+                    * 2 * nco * self.proxy_dtype.itemsize
                 )
-                oct_chunk = max(1, self.max_workspace_bytes // max(1, bytes_per_pa))
-                direct_slice = (
-                    self._streamed_shared_parent_slice
-                    if not self._use_fp16_storage
-                    else None
+                o_chk = max(1, self.max_workspace_bytes // max(1, b_pa))
+                d_sl = (
+                    None if self._use_fp16_storage
+                    else self._streamed_shared_parent_slice
                 )
-                for c0 in range(0, n_sl, oct_chunk):
-                    c1 = min(n_sl, c0 + oct_chunk)
-                    if direct_slice is not None:
-                        parent_u = self._proxy_u_shards[0][
-                            direct_slice[0] + c0 : direct_slice[0] + c1
-                        ]
-                        owned_pa = False
+                for c0 in range(0, n_sl, o_chk):
+                    c1 = min(n_sl, c0 + o_chk)
+                    if d_sl is not None:
+                        pu = self._proxy_u_shards[0][d_sl[0] + c0 : d_sl[0] + c1]
                     else:
-                        parent_u, evt = self._gather_proxy(
-                            self._proxy_u_shards,
-                            shared_pa[c0:c1],
-                            transform=tf,
-                            wait_for=[evt],
-                            allocator=alloc,
+                        pu, evt = self._gather_proxy(
+                            self._proxy_u_shards, sh_pa[c0:c1], transform=tf,
+                            wait_for=[evt], allocator=alloc,
                         )
-                        owned_pa = True
-                    out_oct, evt = self._octant_refine_3d(
-                        parent_u,
-                        self._m_p2l_stack_dev,
-                        self.n_proxy,
-                        self.q_order,
-                        tf=tf,
-                        alloc=alloc,
-                        evt=evt,
+                    oo, evt = self._octant_refine_3d(
+                        pu, self._m_p2l_stack_dev, n_p, q_o,
+                        mat_t=self._m_p2l_stack_t, tf=tf, alloc=alloc, evt=evt,
                     )
-                    if owned_pa:
-                        del parent_u
-                    evt = dmk_scatter_octant_leaves_3d(
-                        queue,
-                        out_oct,
-                        self._streamed_oct_gidx_dev[c0:c1],
-                        out_pot_tree_dev,
-                        q_order=self.q_order,
-                        transform=tf,
-                        wait_for=[evt],
+                    evt = self._scatter_octant_leaves_3d(
+                        oo, self._streamed_oct_gidx_dev[c0:c1], out_pot,
+                        n_ch=nco, tf=tf, evt=evt,
                     )
-                    del out_oct
             else:
-                active_slots = [
+                act = [
                     (s, g)
                     for s, g in enumerate(self._streamed_slot_gather_idx_dev)
                     if g is not None
                 ]
                 for c0 in range(0, n_sl, leaf_chunk):
                     c1 = min(n_sl, c0 + leaf_chunk)
-                    parent_u, evt = self._gather_proxy(
-                        self._proxy_u_shards,
-                        shared_pa[c0:c1],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                    pu, evt = self._gather_proxy(
+                        self._proxy_u_shards, sh_pa[c0:c1], transform=tf,
+                        wait_for=[evt], allocator=alloc,
                     )
-                    for slot, gidx in active_slots:
-                        evt = _eval_and_scatter(
-                            parent_u,
-                            self.parent2leaf_mats_dev[slot],
-                            gidx[c0:c1],
-                            c1 - c0,
-                            evt,
+                    for sl, gx in act:
+                        evt = _eval_sc(
+                            pu, self.parent2leaf_mats_dev[sl], gx[c0:c1],
+                            c1 - c0, evt,
                         )
-                    del parent_u
         else:
-            for slot, (gidx, pa_slots) in enumerate(
+            for sl, (gx, pa_s) in enumerate(
                 zip(
                     self._streamed_slot_gather_idx_dev,
                     self._streamed_slot_parent_slots_dev,
                     strict=True,
                 )
             ):
-                if gidx is None or pa_slots is None:
+                if gx is None or pa_s is None:
                     continue
-                n_sl = int(pa_slots.size)
-                for c0 in range(0, n_sl, leaf_chunk):
-                    c1 = min(n_sl, c0 + leaf_chunk)
-                    parent_u, evt = self._gather_proxy(
-                        self._proxy_u_shards,
-                        pa_slots[c0:c1],
-                        transform=tf,
-                        wait_for=[evt],
-                        allocator=alloc,
+                for c0 in range(0, int(pa_s.size), leaf_chunk):
+                    c1 = min(int(pa_s.size), c0 + leaf_chunk)
+                    pu, evt = self._gather_proxy(
+                        self._proxy_u_shards, pa_s[c0:c1], transform=tf,
+                        wait_for=[evt], allocator=alloc,
                     )
-                    evt = _eval_and_scatter(
-                        parent_u,
-                        self.parent2leaf_mats_dev[slot],
-                        gidx[c0:c1],
-                        c1 - c0,
-                        evt,
+                    evt = _eval_sc(
+                        pu, self.parent2leaf_mats_dev[sl], gx[c0:c1], c1 - c0, evt
                     )
-                    del parent_u
-        return out_pot_tree_dev, evt
+        return out_pot, evt
 
     def _run_stage7_external_local(
-        self,
-        out_pot_tree_dev: pyopencl.array.Array,
-        charges_tree_dev: pyopencl.array.Array,
-        charges_local_tree_dev: pyopencl.array.Array | None,
-        weights_tree_dev: pyopencl.array.Array | None,
-        weights_local_tree_dev: pyopencl.array.Array | None,
-        leaf_f16: tuple[pyopencl.array.Array, pyopencl.array.Array] | None,
-        *,
-        heavy_workspace: bool,
-        tf: str,
-        alloc: Any,
-        evt: cl.Event,
-        n_rhs: int = 1,
-    ) -> cl.Event:
-        """Stage 7 (external ``local_evaluator`` callback)."""
-        cl, cla = _require_pyopencl()
-        assert self.local_evaluator is not None
-        queue = self.queue
-        n_ch_in = n_rhs * self.n_in
-        local_charges_dev = (
-            charges_local_tree_dev
-            if charges_local_tree_dev is not None
-            else charges_tree_dev
-        )
-        local_weights_dev = (
-            weights_local_tree_dev
-            if (
-                self.precision_mode == "mixed" and weights_local_tree_dev is not None
-            )
-            else weights_tree_dev
+        self, out_pot_d: Any, charges_d: Any, charges_loc_d: Any | None,
+        weights_d: Any | None, weights_loc_d: Any | None,
+        leaf_f16: tuple[Any, Any] | None, *, heavy_workspace: bool, tf: str,
+        alloc: Any, evt: Any, n_rhs: int = 1, out_grad_tree: list[Any] | None = None,
+    ) -> Any:
+        """Stage 7 external ``local_evaluator`` callback (OpenCL + ``loopty-c``)."""
+        loc_eval = self.local_evaluator
+        assert loc_eval is not None
+        q, nci = self._exec_queue, n_rhs * self.n_in
+        loc_c = charges_loc_d if charges_loc_d is not None else charges_d
+        loc_w = (
+            weights_loc_d
+            if (self.precision_mode == "mixed" and weights_loc_d is not None)
+            else weights_d
         )
         use_bare = (
-            bool(getattr(self.local_evaluator, "_accepts_bare_density", False))
+            bool(getattr(loc_eval, "_accepts_bare_density", False))
             and self._default_gl_weights_tree_dev is not None
-            and weights_tree_dev is self._default_gl_weights_tree_dev
+            and weights_d is self._default_gl_weights_tree_dev
         )
-        use_fp16 = leaf_f16 is not None and bool(
-            getattr(self.local_evaluator, "_accepts_fp16_leaves", False)
+        use_f16 = leaf_f16 is not None and bool(
+            getattr(loc_eval, "_accepts_fp16_leaves", False)
         )
-        if heavy_workspace or alloc.held_blocks >= 24:
-            evt.wait()
-            alloc.free_held()
-        elif not use_bare and not use_fp16:
-            attach_event(out_pot_tree_dev, evt)
+        cl, cla = _require_pyopencl() if not self._is_native_c else (None, None)
+        if not self._is_native_c:
+            if heavy_workspace or getattr(alloc, "held_blocks", 0) >= 24:
+                self._maybe_free_pool(alloc, evt, min_blocks=1)
+            elif not use_bare and not use_f16:
+                attach_event(out_pot_d, evt)
 
-        weighted_dev: pyopencl.array.Array | None = None
-        if not use_bare and not use_fp16:
-            if local_weights_dev is None:
-                weighted_dev = local_charges_dev
+        weighted_d: Any = None
+        if not use_bare and not use_f16:
+            if loc_w is None:
+                weighted_d = loc_c
+            elif self._is_native_c:
+                weighted_d = np.ascontiguousarray(loc_c * loc_w[None, :])
             else:
-                weighted_dev = cla.empty(
-                    queue,
-                    (n_ch_in, self.n_pts),
-                    dtype=local_charges_dev.dtype,
-                    allocator=alloc,
+                assert cla is not None
+                weighted_d = cla.empty(
+                    q, (nci, self.n_pts), dtype=loc_c.dtype, allocator=alloc
                 )
-                w_1d, c_q = (
-                    local_weights_dev.with_queue(queue),
-                    local_charges_dev.with_queue(queue),
-                )
-                for ch in range(n_ch_in):
-                    weighted_dev[ch] = c_q[ch]
-                    weighted_dev[ch] *= w_1d
+                w1, cq = loc_w.with_queue(q), loc_c.with_queue(q)
+                for ch in range(nci):
+                    weighted_d[ch] = cq[ch]
+                    weighted_d[ch] *= w1
 
         _missing = object()
         prev_tf = getattr(self, "_active_transform", _missing)
         self._active_transform = tf
         try:
-            if n_rhs > 1 and bool(
-                getattr(self.local_evaluator, "_supports_batch", False)
+            wkw: dict[str, Any] = {} if self._is_native_c else {"wait_for": [evt]}
+            if self._is_native_c and not bool(
+                getattr(loc_eval, "_supports_native_c", False)
             ):
-                if use_fp16:
-                    res_ev = self.local_evaluator.evaluate_batch(
-                        self,
-                        local_charges_dev,
-                        out_pot_tree_dev,
-                        queue,
+                _, cla_m = _require_pyopencl()
+                if self.queue is None:
+                    raise ValueError(
+                        "Custom OpenCL local_evaluator requires a queue."
+                    )
+                o_d = cla_m.to_device(self.queue, np.ascontiguousarray(out_pot_d))
+                c_src = weighted_d if weighted_d is not None else loc_c
+                c_d = cla_m.to_device(self.queue, np.ascontiguousarray(c_src))
+                loc_eval(self, c_d, o_d, self.queue)
+                np.copyto(out_pot_d, o_d.get(queue=self.queue))
+                if out_grad_tree is not None:
+                    g_fn = getattr(loc_eval, "eval_local_grad", None)
+                    if g_fn is None:
+                        raise NotImplementedError(
+                            f"{type(loc_eval).__name__} lacks eval_local_grad"
+                        )
+                    g_d = cla_m.to_device(
+                        self.queue, np.ascontiguousarray(out_grad_tree)
+                    )
+                    g_fn(
+                        self, c_d, g_d, self.queue,
                         is_bare_density=use_bare,
-                        f_leaf_fp16=leaf_f16,
-                        weights_tree_dev=weights_tree_dev,
-                        wait_for=[evt],
                     )
-                elif use_bare:
-                    res_ev = self.local_evaluator.evaluate_batch(
-                        self,
-                        local_charges_dev,
-                        out_pot_tree_dev,
-                        queue,
-                        is_bare_density=True,
-                        wait_for=[evt],
+                    np.copyto(out_grad_tree, g_d.get(queue=self.queue))
+                return None
+
+            c_arg = loc_c if (use_bare or use_f16) else weighted_d
+
+            def _call_one(c_in: Any, o_in: Any, *, batch: bool) -> Any:
+                fn: Any = loc_eval.evaluate_batch if batch else loc_eval
+                if use_f16:
+                    return fn(
+                        self, c_in, o_in, q, is_bare_density=use_bare,
+                        f_leaf_fp16=leaf_f16, weights_tree_dev=weights_d, **wkw,
                     )
-                else:
-                    assert weighted_dev is not None
-                    res_ev = self.local_evaluator.evaluate_batch(
-                        self, weighted_dev, out_pot_tree_dev, queue, wait_for=[evt]
-                    )
-                if isinstance(res_ev, cl.Event):
-                    evt = res_ev
-                else:
-                    local_evt = getattr(self.local_evaluator, "_last_event", None)
-                    if local_evt is not None:
-                        evt = local_evt
+                if use_bare:
+                    return fn(self, c_in, o_in, q, is_bare_density=True, **wkw)
+                return fn(self, c_in, o_in, q, **(wkw if batch else {}))
+
+            if n_rhs > 1 and bool(getattr(loc_eval, "_supports_batch", False)):
+                res_ev = _call_one(c_arg, out_pot_d, batch=True)
             elif n_rhs > 1:
+                res_ev = None
                 for r in range(n_rhs):
-                    c_r = (
-                        local_charges_dev[r * self.n_in : (r + 1) * self.n_in]
-                        if (use_bare or use_fp16)
-                        else weighted_dev[r * self.n_in : (r + 1) * self.n_in]  # type: ignore[index]
+                    res_ev = _call_one(
+                        c_arg[r * self.n_in : (r + 1) * self.n_in],
+                        out_pot_d[r * self.n_out : (r + 1) * self.n_out],
+                        batch=False,
                     )
-                    o_r = out_pot_tree_dev[r * self.n_out : (r + 1) * self.n_out]
-                    if use_bare:
-                        res_ev = self.local_evaluator(
-                            self,
-                            c_r,
-                            o_r,
-                            queue,
-                            is_bare_density=True,
-                            wait_for=[evt],
-                        )
-                    else:
-                        res_ev = self.local_evaluator(self, c_r, o_r, queue)
-                    if isinstance(res_ev, cl.Event):
-                        evt = res_ev
-                    else:
-                        local_evt = getattr(
-                            self.local_evaluator, "_last_event", None
-                        )
-                        if local_evt is not None:
-                            evt = local_evt
-            elif use_fp16:
-                self.local_evaluator(
-                    self,
-                    local_charges_dev,
-                    out_pot_tree_dev,
-                    queue,
-                    is_bare_density=use_bare,
-                    f_leaf_fp16=leaf_f16,
-                    weights_tree_dev=weights_tree_dev,
-                    wait_for=[evt],
-                )
-                res_ev = None
-            elif use_bare:
-                self.local_evaluator(
-                    self,
-                    local_charges_dev,
-                    out_pot_tree_dev,
-                    queue,
-                    is_bare_density=True,
-                    wait_for=[evt],
-                )
-                res_ev = None
             else:
-                assert weighted_dev is not None
-                res_ev = self.local_evaluator(
-                    self, weighted_dev, out_pot_tree_dev, queue
-                )
-            if n_rhs == 1:
+                res_ev = _call_one(c_arg, out_pot_d, batch=False)
+
+            if not self._is_native_c and cl is not None:
                 if isinstance(res_ev, cl.Event):
                     evt = res_ev
-                else:
-                    local_evt = getattr(self.local_evaluator, "_last_event", None)
-                    if local_evt is not None:
-                        evt = local_evt
+                elif getattr(loc_eval, "_last_event", None) is not None:
+                    evt = loc_eval._last_event
+
+            if out_grad_tree is not None:
+                g_fn = getattr(loc_eval, "eval_local_grad", None)
+                if g_fn is None:
+                    raise NotImplementedError(
+                        f"{type(loc_eval).__name__} lacks eval_local_grad"
+                    )
+                g_ev = g_fn(
+                    self, c_arg, out_grad_tree, q, is_bare_density=use_bare,
+                    f_leaf_fp16=leaf_f16 if use_f16 else None,
+                    weights_tree_dev=weights_d if use_f16 else None,
+                    **({} if self._is_native_c else {"wait_for": [evt]}),
+                )
+                if (
+                    not self._is_native_c and cl is not None
+                    and isinstance(g_ev, cl.Event)
+                ):
+                    evt = g_ev
         finally:
-            del weighted_dev
-            if heavy_workspace or alloc.held_blocks >= 24:
-                evt.wait()
-                alloc.free_held()
+            if not self._is_native_c and (
+                heavy_workspace or getattr(alloc, "held_blocks", 0) >= 24
+            ):
+                self._maybe_free_pool(alloc, evt, min_blocks=1)
             if prev_tf is _missing:
                 if hasattr(self, "_active_transform"):
                     delattr(self, "_active_transform")
