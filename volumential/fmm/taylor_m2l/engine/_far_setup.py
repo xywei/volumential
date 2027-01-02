@@ -470,7 +470,7 @@ def _init_far_field_engine_impl(
     elif self.config.m2l_mode == "monomial_exp" and not supp_mono:
         raise ValueError(
             f"m2l_mode='monomial_exp' unsupported for {self.dim}D {pk.kind!r} "
-            f"(kb={max_pb:.3g}, max_kb={HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}); "
+            f"(kb={max_pb:.3g}; requires kb <= {HELMHOLTZ_MONOMIAL_EXP_MAX_KB:g}); "
             "use m2l_mode='svd' or 'auto'"
         )
     else:
