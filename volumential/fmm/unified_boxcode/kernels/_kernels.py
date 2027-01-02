@@ -21,6 +21,12 @@ from loopty import (
     reduce_sum,
     scratch,
 )
+from loopty.ir.dim_generic import (
+    unroll_axes,
+    unroll_dim,
+    unroll_prod,
+    unroll_sum,
+)
 from loopty.math import cos, exp, log, rint, sin, sqrt, where
 
 from volumential._runtime.device import (
@@ -70,23 +76,39 @@ def _select_cheb(vals: tuple[Any, ...], idx: Any) -> Any:
     return res
 
 def _tab_prod(tabs: Any, pid: Any, modes: Any, m: Any, dim: int) -> Any:
-    p = tabs[0, pid, modes[0, m]]
-    for a in range(1, dim):
-        p = p * tabs[a, pid, modes[a, m]]
-    return p
+    return unroll_prod(dim, lambda a: tabs[a, pid, modes[a, m]])
 
 def _cheb_prod(ts: tuple[Any, ...], modes: Any, m: Any, dim: int) -> Any:
-    p = _select_cheb(ts[0], modes[0, m])
-    for a in range(1, dim):
-        p = p * _select_cheb(ts[a], modes[a, m])
-    return p
+    return unroll_prod(dim, lambda a: _select_cheb(ts[a], modes[a, m]))
 
 def _r2_nd(pts: Any, tc: Any, lt: Any, sx: tuple[Any, ...], dim: int) -> Any:
-    acc = (pts[0, tc, lt] - sx[0]) * (pts[0, tc, lt] - sx[0])
-    for a in range(1, dim):
+    def _sq(a: int) -> Any:
         da = pts[a, tc, lt] - sx[a]
-        acc = acc + da * da
-    return acc
+        return da * da
+    return unroll_sum(dim, _sq)
+
+def _box_center_axes(box_centers: Any, b: Any, dim: int) -> tuple[Any, ...]:
+    return unroll_axes(dim, lambda a: box_centers[a, b])
+
+def _cheb_axes(
+    pts: Any, pid: Any, cs: tuple[Any, ...], inv_half_h: Any, q_ord: int, dim: int
+) -> tuple[Any, ...]:
+    return unroll_axes(
+        dim, lambda a: _cheb_tuple(let((pts[a, pid] - cs[a]) * inv_half_h), q_ord)
+    )
+
+def _pt_axes(pts: Any, sc: Any, ls: Any, dim: int) -> tuple[Any, ...]:
+    return unroll_axes(dim, lambda a: pts[a, sc, ls])
+
+def _spos_axes(spos: Any, dim: int) -> tuple[Any, ...]:
+    return unroll_axes(dim, lambda a: spos[a])
+
+def _needs_poly(dim: int, kernel_id: int, use_poly: int, is_micro: bool) -> bool:
+    return (
+        bool(is_micro)
+        or (dim == 2 and kernel_id in (1, 2))
+        or (dim == 3 and use_poly == 1 and kernel_id in (1, 2))
+    )
 
 def _pair_vals(
     r2_expr: Any, poly: Any, params: Any, dim: int, kid: int, deg: int,
@@ -97,7 +119,7 @@ def _pair_vals(
     psc, er2, one, zero = params[7], params[8], params[9], params[10]
     t0, t1 = scratch((1,), T_val), scratch((1,), T_val)
     t0[0] = r2_expr
-    if is_micro:
+    if is_micro and poly is not None:
         inb = (t0[0] > er2) & (t0[0] < rm2)
         if dim == 2:
             t1[0] = where(inb, t0[0] * p1, one)
@@ -121,7 +143,7 @@ def _pair_vals(
         t2[0] = param * t1[0]
         return me * (-p1) * sin(t2[0]), me * p1 * cos(t2[0])
     if dim == 2:
-        if kid == 0:
+        if kid == 0 or poly is None:
             nz = t0[0] > er2
             return where(nz, psc, zero) * log(where(nz, t0[0], one)), zero
         t2, t3 = scratch((1,), T_val), scratch((1,), T_val)
@@ -132,7 +154,7 @@ def _pair_vals(
         vr = _horner_row(t2[0], poly, 1, deg)
         kre = where(ok, psc * log(t2[0]) * t3[0] + vr, zero)
         return kre, where(ok, p3 * t3[0], zero) if kid == 2 else zero
-    if use_poly == 1 and kid == 1:
+    if use_poly == 1 and kid == 1 and poly is not None:
         ok = (t0[0] > er2) & (t0[0] <= rm2)
         t2, t3, t4 = (scratch((1,), T_val) for _ in range(3))
         t1[0] = sqrt(where(ok, t0[0], one))
@@ -142,7 +164,7 @@ def _pair_vals(
         for _ in range(n_sq):
             t4[0] = t4[0] * t4[0]
         return (where(ok, psc, zero) / t1[0]) * t4[0], zero
-    if use_poly == 1 and kid == 2:
+    if use_poly == 1 and kid == 2 and poly is not None:
         ok = (t0[0] > er2) & (t0[0] <= rm2)
         t2, t3, t4, t5 = (scratch((1,), T_val) for _ in range(4))
         t1[0], me = sqrt(where(ok, t0[0], one)), where(ok, psc, zero)
@@ -179,12 +201,11 @@ def unified_anterpolate_kernel(
 ):
     """Dim-generic 1D/2D/3D point-to-Chebyshev-mode anterpolation."""
     for b in q_out.dom:
-        cs = (box_centers[0, b], box_centers[1, b], box_centers[2, b])
+        cs = _box_center_axes(box_centers, b, dim)
         for m in q_out.dom[b]:
             q_out[b, m] = reduce_sum(
                 weights[b, lp] * _cheb_prod(
-                    tuple(_cheb_tuple(let((pts[a, box_pids[b, lp]] - cs[a])
-                                          * inv_half_h), q_ord) for a in range(dim)),
+                    _cheb_axes(pts, box_pids[b, lp], cs, inv_half_h, q_ord, dim),
                     modes, m, dim,
                 ) for lp in weights.dom[b]
             )
@@ -201,11 +222,9 @@ def unified_interpolate_kernel(
 ):
     """Dim-generic 1D/2D/3D Chebyshev-mode-to-point interpolation."""
     for b in pot_out.dom:
-        cs = (box_centers[0, b], box_centers[1, b], box_centers[2, b])
+        cs = _box_center_axes(box_centers, b, dim)
         for lp in pot_out.dom[b]:
-            pid = box_pids[b, lp]
-            ts = tuple(_cheb_tuple(let((pts[a, pid] - cs[a]) * inv_half_h), q_ord)
-                       for a in range(dim))
+            ts = _cheb_axes(pts, box_pids[b, lp], cs, inv_half_h, q_ord, dim)
             pot_out[b, lp] = -k_smooth_zero * weights[b, lp] + reduce_sum(
                 u_modes_t[m, b] * _cheb_prod(ts, modes, m, dim)
                 for m in u_modes_t.dom
@@ -326,14 +345,15 @@ def unified_p2p_ocl_kernel(
     pts: Arr[Fin[3], Fin[n_chunks], Fin[blk], T_val],
     cw: Arr[Fin[n_chunks], Fin[blk], T_val],
     cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
-    poly: Arr[Fin[2], Fin[deg_p1], T_val], params: Arr[Fin[11], T_val],
+    params: Arr[Fin[11], T_val],
     pot: Arr[Fin[n_out], Fin[n_chunks], Fin[blk], T_val],
+    poly: Arr[Fin[2], Fin[deg_p1], T_val] | None = None,
     *, dim: Const[int] = 3, kernel_id: Const[int] = 0, deg_p1: Const[int] = 4,
     n_sq: Const[int] = 0, use_range_reduce: Const[int] = 0,
     use_poly: Const[int] = 0, is_micro: Const[bool] = False, n_out: Const[int] = 1,
 ):
     """Portable 1D/2D/3D chunked micro-core & direct List-1 P2P (GPU/OpenCL)."""
-    zero = params[10] + params[10] * poly[0, 0]
+    zero = params[10]
     for tc in pot.dom[0]:
         for lt in pot.dom[0, tc]:
             if not is_micro:
@@ -343,9 +363,7 @@ def unified_p2p_ocl_kernel(
             for kn in cnbrs.dom[tc]:
                 sc = cnbrs[tc, kn]
                 for ls in cw.dom[sc]:
-                    r2 = _r2_nd(pts, tc, lt,
-                                (pts[0, sc, ls], pts[1, sc, ls], pts[2, sc, ls]),
-                                dim)
+                    r2 = _r2_nd(pts, tc, lt, _pt_axes(pts, sc, ls, dim), dim)
                     kre, kim = _pair_vals(
                         r2, poly, params, dim, kernel_id, deg_p1, n_sq,
                         use_range_reduce, use_poly, is_micro,
@@ -360,14 +378,15 @@ def unified_p2p_c_kernel(
     pts: Arr[Fin[3], Fin[n_chunks], Fin[blk], T_val],
     cw: Arr[Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
     cnbrs: Arr[Fin[n_chunks], cnbr, Fin[n_chunks]],
-    poly: Arr[Fin[2], Fin[deg_p1], T_val], params: Arr[Fin[11], T_val],
+    params: Arr[Fin[11], T_val],
     pot: Arr[Fin[n_out], Fin[n_chunks], Fin[n_rhs], Fin[blk], T_val],
+    poly: Arr[Fin[2], Fin[deg_p1], T_val] | None = None,
     *, dim: Const[int] = 3, blk: Const[int] = 4, kernel_id: Const[int] = 0,
     deg_p1: Const[int] = 4, n_sq: Const[int] = 0, use_range_reduce: Const[int] = 0,
     use_poly: Const[int] = 0, is_micro: Const[bool] = False, n_out: Const[int] = 1,
 ):
     """Unified single/multi-RHS AVX-512 SIMD micro-core & direct List-1 P2P."""
-    zero = params[10] + params[10] * poly[0, 0]
+    zero = params[10]
     for tc in pot.dom[0]:
         if not is_micro:
             for r0 in pot.dom[0, tc]:
@@ -375,21 +394,23 @@ def unified_p2p_c_kernel(
                     pot[0, tc, r0, lt0] = zero
                     if n_out == 2:
                         pot[1, tc, r0, lt0] = zero
-        pbuf = scratch((2, deg_p1), T_val)
-        for d0 in pbuf.dom[0]:
-            pbuf[0, d0], pbuf[1, d0] = poly[0, d0], poly[1, d0]
+        if poly is not None:
+            pbuf = scratch((2, deg_p1), T_val)
+            for d0 in pbuf.dom[0]:
+                pbuf[0, d0], pbuf[1, d0] = poly[0, d0], poly[1, d0]
         for kn in cnbrs.dom[tc]:
             sc = cnbrs[tc, kn]
             for ls in pts.dom[0, sc]:
                 spos = scratch((3,), T_val)
-                for a in range(dim):
+                for a in unroll_dim(dim):
                     spos[a] = pts[a, sc, ls]
                 k_re, k_im = scratch((blk,), T_val), scratch((blk,), T_val)
                 for lt in k_re.dom:
-                    r2 = _r2_nd(pts, tc, lt, (spos[0], spos[1], spos[2]), dim)
+                    r2 = _r2_nd(pts, tc, lt, _spos_axes(spos, dim), dim)
                     kre, kim = _pair_vals(
-                        r2, pbuf, params, dim, kernel_id, deg_p1, n_sq,
-                        use_range_reduce, use_poly, is_micro,
+                        r2, pbuf if poly is not None else None, params, dim,
+                        kernel_id, deg_p1, n_sq, use_range_reduce, use_poly,
+                        is_micro,
                     )
                     k_re[lt] = kre
                     if (not is_micro) and n_out == 2:
@@ -403,7 +424,7 @@ def unified_p2p_c_kernel(
                             pot[1, tc, ri, lt2] += k_im[lt2] * wv[0]
 
 for _d in (1, 2, 3):
-    _mc = unified_p2p_c_kernel.specialize(dim=_d, is_micro=True, n_out=1)
+    _mc = unified_p2p_c_kernel.specialize(dim=_d, is_micro=True, n_out=1, poly=True)
     globals().update({
         f"unified_anterpolate_{_d}d_kernel":
             unified_anterpolate_kernel.specialize(dim=_d),
@@ -414,17 +435,21 @@ for _d in (1, 2, 3):
         f"unified_interpolate_{_d}d_tab_c_kernel":
             unified_interpolate_tab_c_kernel.specialize(dim=_d),
         f"unified_microcore_short_{_d}d_kernel":
-            unified_p2p_ocl_kernel.specialize(dim=_d, is_micro=True, n_out=1),
+            unified_p2p_ocl_kernel.specialize(
+                dim=_d, is_micro=True, n_out=1, poly=True
+            ),
         f"unified_microcore_short_{_d}d_simd_c_kernel": _mc,
         **({f"unified_microcore_short_{_d}d_mrhs_c_kernel": _mc} if _d >= 2 else {}),
     })
 for _nm, _kw, _m in (
-    ("1d", {"dim": 1}, False), ("2d_laplace", {"dim": 2, "kernel_id": 0}, False),
-    ("2d_poly", {"dim": 2, "kernel_id": 1}, True),
-    ("3d", {"dim": 3, "use_poly": 0}, True),
-    ("3d_yukawa_poly", {"dim": 3, "kernel_id": 1, "use_poly": 1}, True),
-    ("3d_helmholtz_poly", {"dim": 3, "kernel_id": 2, "use_poly": 1, "n_out": 2},
-     True),
+    ("1d", {"dim": 1, "poly": None}, False),
+    ("2d_laplace", {"dim": 2, "kernel_id": 0, "poly": None}, False),
+    ("2d_poly", {"dim": 2, "kernel_id": 1, "poly": True}, True),
+    ("3d", {"dim": 3, "use_poly": 0, "poly": None}, True),
+    ("3d_yukawa_poly",
+     {"dim": 3, "kernel_id": 1, "use_poly": 1, "poly": True}, True),
+    ("3d_helmholtz_poly",
+     {"dim": 3, "kernel_id": 2, "use_poly": 1, "n_out": 2, "poly": True}, True),
 ):
     _ck = unified_p2p_c_kernel.specialize(**_kw)
     globals().update({

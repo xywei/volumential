@@ -17,6 +17,7 @@ from volumential._runtime.out_of_core import (
     _event_elapsed_ms,
     create_three_opencl_queues,
 )
+from volumential.tree.geometry import _csr_bin_indices
 
 
 EngineKind = Literal["exp_m2l", "taylor_m2l"]
@@ -83,9 +84,7 @@ def _build_cone_csrs_from_pairs(
         ct = t_local[m]
         if ct.size > INT32_MAX:
             raise OverflowError(f"cone {cid_c} pairs ({ct.size}) > INT32_MAX")
-        ot = np.argsort(ct, kind="stable")
-        st = np.zeros(n_t + 1, i32)
-        np.cumsum(np.bincount(ct[ot], minlength=n_t), out=st[1:])
+        st, ot = _csr_bin_indices(ct, n_t)
         out.append(
             cls(st, _c(s_local[m][ot], i32), _c(cids[m][ot], i32), ct.size)
         )

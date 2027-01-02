@@ -7,11 +7,11 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import product
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 from loopty import Rows
+from loopty.ir.dim_generic import stencil_offsets
 from numpy.polynomial.legendre import leggauss
 from scipy import special
 from scipy.spatial import KDTree as cKDTree
@@ -183,7 +183,8 @@ def _clamp_mask_r(
 def _apply_local_ball_core(
     c_re: np.ndarray, c_im: np.ndarray | None, dens: np.ndarray, *,
     dim: int, is_st: bool, np_: int, nq: int, nt: int, nb: int,
-    sp: np.ndarray, spr: np.ndarray, perms: np.ndarray, f2q: np.ndarray | None,
+    sp: np.ndarray, spr: np.ndarray | None, perms: np.ndarray | None,
+    f2q: np.ndarray | None,
 ) -> tuple[np.ndarray, float]:
     t0, nv = time.perf_counter(), (dim if is_st else 1)
     is_m = dens.ndim == (3 if is_st else 2)
@@ -200,7 +201,10 @@ def _apply_local_ball_core(
         )
         if fn is not None:
             qo = np.empty((nq, nv, nt, nr))
-            fn(c5, sp, spr, perms, s_p, _F0, qo)
+            if spr is not None and perms is not None:
+                fn(c5, sp, s_p, _F0, qo, spr, perms)
+            else:
+                fn(c5, sp, s_p, _F0, qo)
         else:
             sg, e = s_p[sp], np.einsum
             qo = (np.stack([
@@ -304,8 +308,7 @@ def apply_local_ball_2d(
     np_, q = plan.c_re.shape[0], plan.c_re.shape[-1]
     return _apply_local_ball_core(
         plan.c_re, plan.c_im, sigma, dim=2, is_st=plan.is_stokeslet, np_=np_,
-        nq=np_, nt=q, nb=q, sp=plan.pan_nbrs, spr=np.zeros((np_, 3), np.int32),
-        perms=np.arange(q, dtype=np.int32)[None], f2q=None,
+        nq=np_, nt=q, nb=q, sp=plan.pan_nbrs, spr=None, perms=None, f2q=None,
     )
 def build_local_ball_plan_3d(
     mesh: SurfacePanelMesh3D, *, kernel_type: LayerKernelKind,
@@ -486,8 +489,8 @@ def evaluate_qbx_equivalent_reference(
                   _pl1._box_chunk_starts(pt.box_offsets, blk)[1])
     ns, st = pt.n_side, _pl1._grid_strides(pt.n_side, dim)
     s2m = {int(f): i for i, f in enumerate(ps2.box_ijk.astype(np.int64) @ st)}
-    ost, cl, cc = (np.array(list(product((-1, 0, 1), repeat=dim)), np.int64), [],
-                   np.empty(cgt.n_chunks, np.int32))
+    ost, cl, cc = (np.array(stencil_offsets(dim, radius=1, kind="box"), np.int64),
+                   [], np.empty(cgt.n_chunks, np.int32))
     for tb in range(pt.n_boxes):
         if (c1 := int(tbcs[tb + 1])) > (c0 := int(tbcs[tb])):
             nbs = pt.box_ijk[tb].astype(np.int64)[None] + ost
@@ -591,11 +594,19 @@ def _run_chunk_p2p(
               if (is_short and pa is not None)
               else (_lbk.compile_direct_p2p_2d_stokeslet_mrhs_c if dim == 2
                     else _lbk.compile_direct_p2p_3d_stokeslet_mrhs_c)(blk))
-    pab = (_f64(np.stack([pa, pb]))
-           if (is_short and pa is not None and pb is not None)
-           else np.array([[ipi], [float(param)]], float))
-    fn(cxyz, csrc, cg.chunk_nbrs, pab, np.float64(rc2), np.float64(irc),
-       np.float64(ipi), np.float64(0.5), np.float64(er2), _F1, _F0, uio)
+    pab = (
+        _f64(np.stack([pa, pb]))
+        if (is_short and pa is not None and pb is not None) else None
+    )
+    args = (
+        cxyz, csrc, cg.chunk_nbrs, np.float64(rc2), np.float64(irc),
+        np.float64(ipi), np.float64(0.5), np.float64(er2), np.float64(param),
+        _F1, _F0, uio,
+    )
+    if pab is not None:
+        fn(*args, pab)
+    else:
+        fn(*args)
     return uio[ci, :, :, li]
 def _lbl_cfg_init(s: Any) -> None:
     kt, pk = s.kernel_type, s.potential_kind

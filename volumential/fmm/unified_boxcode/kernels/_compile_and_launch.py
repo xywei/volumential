@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from loopty import Rows, Schedule
+from loopty import Rows, Schedule, StageBundle, StageSpec
 
 from volumential._runtime._weak_cache import WeakContextSubkeyLRUCache
 from volumential._runtime.device import collect_events, inner_opencl_context
@@ -37,12 +37,89 @@ def _pad3_stack(
     return (np.ascontiguousarray(out, dtype=dtype)
             if dtype is not None else np.ascontiguousarray(out))
 
-@lru_cache(maxsize=256)
-def _compile_c(knl: Any, axis: str, dt: str, **spec: Any) -> NativeCKernel:
-    k = knl.specialize(T_val=np.dtype(dt), **spec)
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(getattr(k, axis)).with_host_isa()
-    )
+def _par_sched(axis: str, *, guided: bool = False) -> Callable[[Any, str], Schedule]:
+    kw = {"schedule": "guided"} if guided else {}
+    return lambda k, tgt: Schedule(k, target=tgt).parallel(
+        getattr(k, axis), **kw
+    ).with_host_isa()
+
+_CORE_C_BUNDLE = StageBundle.from_specs(
+    {
+        "orbit_gather": StageSpec(
+            _k.unified_orbit_gather_kernel, schedules={"c": _par_sched("p")}
+        ),
+        "orbit_scatter": StageSpec(
+            _k.unified_orbit_scatter_kernel, schedules={"c": _par_sched("p")}
+        ),
+        "dense_gemm": StageSpec(
+            _k.unified_dense_gemm_kernel, schedules={"c": _par_sched("m")}
+        ),
+    },
+    name="unified_boxcode_core",
+)
+_TAB_C_BUNDLE = StageBundle.from_specs(
+    {
+        "anterp_tab": StageSpec(
+            _k.unified_anterpolate_tab_c_kernel,
+            schedules={"c": _par_sched("b", guided=True)},
+        ),
+        "interp_tab": StageSpec(
+            _k.unified_interpolate_tab_c_kernel,
+            schedules={"c": _par_sched("b", guided=True)},
+        ),
+    },
+    name="unified_boxcode_tab",
+)
+_MODE_C_BUNDLE = StageBundle.from_specs(
+    {
+        "anterp": StageSpec(
+            _k.unified_anterpolate_kernel,
+            schedules={"c": _par_sched("b", guided=True)},
+        ),
+        "interp": StageSpec(
+            _k.unified_interpolate_kernel,
+            schedules={"c": _par_sched("b", guided=True)},
+        ),
+    },
+    name="unified_boxcode_modes",
+)
+_TILED_GEMM_C_BUNDLE = StageBundle.from_specs(
+    {
+        "tiled_gemm": StageSpec(
+            _k.unified_tiled_gemm_c_kernel,
+            schedules={
+                "c": lambda k, tgt: Schedule(k, target=tgt)
+                .parallel(k.g)
+                .unroll(k.mi)
+                .simd(k.ni)
+                .with_host_isa()
+            },
+        ),
+    },
+    name="unified_boxcode_tiled_gemm",
+)
+_P2P_C_BUNDLE = StageBundle.from_specs(
+    {
+        "p2p": StageSpec(
+            _k.unified_p2p_c_kernel,
+            schedules={"c": _par_sched("tc", guided=True)},
+        ),
+    },
+    name="unified_boxcode_p2p",
+)
+_STAGE_BUNDLES = (
+    _CORE_C_BUNDLE,
+    _TAB_C_BUNDLE,
+    _MODE_C_BUNDLE,
+    _TILED_GEMM_C_BUNDLE,
+    _P2P_C_BUNDLE,
+)
+
+def _clear_stage_bundle_caches() -> None:
+    for b in _STAGE_BUNDLES:
+        b.clear_cache()
+
+_clear_stage_bundle_caches.cache_clear = _clear_stage_bundle_caches  # type: ignore[attr-defined]
 
 def _s2d(knl: Any, a0: str, a1: str) -> Callable[..., Schedule]:
     return lambda transform="cpu", wg_size=32, outer_wg=1: parallel_2d(
@@ -60,24 +137,25 @@ def _mk_s2d(
         )
     return _fn
 
-def _tab_c(knl: Any) -> Callable[[int, str], Any]:
-    @lru_cache(maxsize=16)
+def _tab_c(stage: str) -> Callable[[int, str], Any]:
     def _build(dim: int, dt: str = "float64") -> Any:
-        d, fn = int(dim), _compile_c(knl, "b", dt, dim=int(dim))
+        d = int(dim)
+        fn = _TAB_C_BUNDLE.for_params(T_val=np.dtype(dt), dim=d)[stage]
         return lambda *a: fn(
             _pad3_stack(a[:d]), a[d], a[d + 1],
             _pad3_stack(a[d + 2 : 2 * d + 2], np.int32), *a[2 * d + 2 :],
         )
     return _build
 
-def _mk_c(knl: Any, ax: str) -> Callable[..., NativeCKernel]:
-    return lambda dt="float64": _compile_c(knl, ax, dt)
+def _mk_c(stage: str) -> Callable[..., Any]:
+    return lambda dt="float64": _CORE_C_BUNDLE.for_params(T_val=np.dtype(dt))[stage]
 
-def _mk_dq(knl: Any) -> Callable[..., NativeCKernel]:
-    return lambda d, q, dt="float64": _compile_c(knl, "b", dt, dim=int(d),
-                                                 q_ord=int(q))
+def _mk_dq(stage: str) -> Callable[..., Any]:
+    return lambda d, q, dt="float64": _MODE_C_BUNDLE.for_params(
+        T_val=np.dtype(dt), dim=int(d), q_ord=int(q)
+    )[stage]
 
-def _mk_p3(kid: int, flag: str) -> Callable[..., NativeCKernel]:
+def _mk_p3(kid: int, flag: str) -> Callable[..., Any]:
     return lambda deg, v=0, blk=32, dt="float64": compile_direct_p2p_c(
         3, kid, blk, dt, deg_p1=deg, **{flag: v, "use_poly": 1}
     )
@@ -90,7 +168,7 @@ unified_anterpolate_schedule = _mk_s2d(
 )
 unified_microcore_short_schedule = _mk_s2d(
     _k.unified_p2p_ocl_kernel, "tc", "lt", "deg_p1", kernel_id=0, n_sq=0,
-    use_range_reduce=0, use_poly=0, is_micro=True, n_out=1,
+    use_range_reduce=0, use_poly=0, is_micro=True, n_out=1, poly=True,
 )
 
 def unified_interpolate_schedule(
@@ -108,11 +186,12 @@ def unified_direct_p2p_schedule(
     """Checked 2D OpenCL schedule for chunked direct 1D/2D/3D List-1 P2P."""
     if dim not in (1, 2, 3):
         raise ValueError(f"Unsupported dim={dim!r}")
-    kid = int(kernel_id)
+    kid, up = int(kernel_id), 1 if use_poly else 0
     k = _k.unified_p2p_ocl_kernel.specialize(
         dim=int(dim), kernel_id=kid, deg_p1=int(deg_p1), n_sq=int(n_sq),
-        use_range_reduce=int(use_range_reduce), use_poly=1 if use_poly else 0,
-        is_micro=False, n_out=2 if kid == 2 else 1,
+        use_range_reduce=int(use_range_reduce), use_poly=up, is_micro=False,
+        n_out=2 if kid == 2 else 1,
+        poly=True if _k._needs_poly(int(dim), kid, up, False) else None,
     )
     return parallel_2d(k, k.tc, k.lt, transform, wg_size, outer_wg)
 
@@ -124,40 +203,37 @@ def compile_cheb_table_c(q_ord: int, dtype_str: str = "float64") -> NativeCKerne
     )
     return compile_native_c_kernel(k, lambda s: s.parallel(k.i).with_host_isa())
 
-@lru_cache(maxsize=16)
 def compile_tiled_gemm_c(
     dtype_str: str = "float64", tile_m: int = 6, tile_n: int = 16
-) -> NativeCKernel:
+) -> Any:
     """Compile cached Native-C register-tiled AVX-512 GEMM kernel."""
-    k = _k.unified_tiled_gemm_c_kernel.specialize(
+    return _TILED_GEMM_C_BUNDLE.for_params(
         T_val=np.dtype(dtype_str), tile_m=int(tile_m), tile_n=int(tile_n)
-    )
-    return compile_native_c_kernel(
-        k, lambda s: s.parallel(k.g).unroll(k.mi).simd(k.ni).with_host_isa()
-    )
+    )["tiled_gemm"]
 
 def compile_direct_p2p_c(
     dim: int, kernel_id: int = 0, blk: int = 32, dtype_str: str = "float64",
     deg_p1: int = 17, *, n_sq: int = 0, use_range_reduce: int = 0, use_poly: int = 0,
-) -> NativeCKernel:
+) -> Any:
     """Compile cached unified single/multi-RHS AVX-512 direct List-1 P2P kernel."""
     if dim not in (1, 2, 3):
         raise ValueError(f"Unsupported dim={dim!r}")
-    kid = int(kernel_id)
-    return _compile_c(
-        _k.unified_p2p_c_kernel, "tc", dtype_str, dim=int(dim), blk=int(blk),
-        kernel_id=kid, deg_p1=int(deg_p1), n_sq=int(n_sq),
-        use_range_reduce=int(use_range_reduce), use_poly=int(use_poly),
-        is_micro=False, n_out=2 if kid == 2 else 1,
-    )
+    kid, up = int(kernel_id), int(use_poly)
+    need_p = _k._needs_poly(int(dim), kid, up, False)
+    return _P2P_C_BUNDLE.for_params(
+        T_val=np.dtype(dtype_str), dim=int(dim), blk=int(blk), kernel_id=kid,
+        deg_p1=int(deg_p1) if need_p else 1, n_sq=int(n_sq),
+        use_range_reduce=int(use_range_reduce), use_poly=up, is_micro=False,
+        n_out=2 if kid == 2 else 1, poly=True if need_p else None,
+    )["p2p"]
 
-compile_anterpolate_tab_c = _tab_c(_k.unified_anterpolate_tab_c_kernel)
-compile_interpolate_tab_c = _tab_c(_k.unified_interpolate_tab_c_kernel)
-compile_anterpolate_c = _mk_dq(_k.unified_anterpolate_kernel)
-compile_interpolate_c = _mk_dq(_k.unified_interpolate_kernel)
-compile_orbit_gather_c = _mk_c(_k.unified_orbit_gather_kernel, "p")
-compile_orbit_scatter_c = _mk_c(_k.unified_orbit_scatter_kernel, "p")
-compile_dense_gemm_c = _mk_c(_k.unified_dense_gemm_kernel, "m")
+compile_anterpolate_tab_c = _tab_c("anterp_tab")
+compile_interpolate_tab_c = _tab_c("interp_tab")
+compile_anterpolate_c = _mk_dq("anterp")
+compile_interpolate_c = _mk_dq("interp")
+compile_orbit_gather_c = _mk_c("orbit_gather")
+compile_orbit_scatter_c = _mk_c("orbit_scatter")
+compile_dense_gemm_c = _mk_c("dense_gemm")
 compile_direct_p2p_mrhs_c = compile_direct_p2p_c
 compile_direct_p2p_3d_yukawa_poly_c = (
     compile_direct_p2p_3d_yukawa_poly_mrhs_c
@@ -166,11 +242,11 @@ compile_direct_p2p_3d_helmholtz_poly_c = (
     compile_direct_p2p_3d_helmholtz_poly_mrhs_c
 ) = _mk_p3(2, "use_range_reduce")
 compile_microcore_short_c = compile_microcore_short_mrhs_c = (
-    lambda d, deg, blk=32, dt="float64": _compile_c(
-        _k.unified_p2p_c_kernel, "tc", dt, dim=int(d), blk=int(blk), kernel_id=0,
+    lambda d, deg, blk=32, dt="float64": _P2P_C_BUNDLE.for_params(
+        T_val=np.dtype(dt), dim=int(d), blk=int(blk), kernel_id=0,
         deg_p1=int(deg), n_sq=0, use_range_reduce=0, use_poly=0, is_micro=True,
-        n_out=1,
-    )
+        n_out=1, poly=True,
+    )["p2p"]
 )
 _OPENCL_COMPILED_CACHE_MAX = 64
 _OPENCL_COMPILED_CACHE: WeakContextSubkeyLRUCache[Any, str, Any] = (

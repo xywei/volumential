@@ -9,7 +9,7 @@ from typing import Literal
 import numpy as np
 
 from volumential.tree.geometry import (
-    _csr_ptr,
+    _csr_bin_indices,
     _inv_perm,
     compute_bounding_cube,
     encode_lexicographic_grid_keys,
@@ -112,9 +112,10 @@ def build_occupied_box_tree_from_offsets(
             return_index=True, return_inverse=True,
         )
         p_of = np.ascontiguousarray(inv_p, np.int64)
-        links.append((p_of, (gcur & 1).astype(np.int64),
-                      _csr_ptr(p_of, up.size, np.int64),
-                      np.argsort(p_of, kind="stable").astype(np.int64)))
+        c_ptr, c_ids = _csr_bin_indices(
+            p_of, int(up.size), ptr_dtype=np.int64, idx_dtype=np.int64
+        )
+        links.append((p_of, (gcur & 1).astype(np.int64), c_ptr, c_ids))
         gcur, d_cur = np.ascontiguousarray(pr[fp], np.int64), d_cur - 1
         grids.append(gcur)
         depths.append(d_cur)

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from loopty import Rows
+from loopty.ir.dim_generic import stencil_offsets
 from numpy.polynomial.chebyshev import cheb2poly, chebfit, chebpts1
 from numpy.polynomial.polynomial import polyval
 from scipy import special
@@ -264,7 +265,8 @@ def build_box_partition(
         lo, w = np.asarray(domain_lo, float).reshape(dim), float(domain_width)
     ns, h = 1 << int(level), w / (1 << int(level))
     order, inv_o, pts_s, bo, bijk64, nbrs, opairs = _bin_points_uniform(
-        pts, lo, h, ns, list(product((-1, 0, 1), repeat=dim)), rec_pairs=True
+        pts, lo, h, ns, list(stencil_offsets(dim, radius=1, kind="box")),
+        rec_pairs=True,
     )
     bijk, nb = bijk64.astype(np.int32), len(bijk64)
     return BoxPartition(
@@ -369,10 +371,10 @@ def select_list1_mode(
         s = 32.0 if tr else 64.0
     return "proxy_windowed" if avg_leaf_density >= s else "direct_p2p"
 def _run_chunked_p2p(
-    cg: ChunkedPointGrid, pts3: np.ndarray, poly2: np.ndarray, params: np.ndarray,
-    w_real: np.ndarray, *, pot_init: np.ndarray | None, has_im: bool,
-    backend: Literal["loopty-c", "opencl"], queue: cl.CommandQueue | None,
-    transform: str, dt: np.dtype[Any],
+    cg: ChunkedPointGrid, pts3: np.ndarray, poly2: np.ndarray | None,
+    params: np.ndarray, w_real: np.ndarray, *, pot_init: np.ndarray | None,
+    has_im: bool, backend: Literal["loopty-c", "opencl"],
+    queue: cl.CommandQueue | None, transform: str, dt: np.dtype[Any],
     c_kernel: Callable[..., Any], ocl_sched_fn: Callable[..., Any],
 ) -> tuple[np.ndarray, np.ndarray | None]:
     blk, is_m, no = cg.blk, w_real.ndim == 2, (2 if has_im else 1)
@@ -387,7 +389,10 @@ def _run_chunked_p2p(
         )
         if p2 is not None:
             pot[0, ci, :, li] = p2.astype(dt, copy=False)
-        c_kernel(pts3, cw, cg.chunk_nbrs, poly2, params, pot)
+        if poly2 is not None:
+            c_kernel(pts3, cw, cg.chunk_nbrs, params, pot, poly2)
+        else:
+            c_kernel(pts3, cw, cg.chunk_nbrs, params, pot)
         ore, oim = _f64(pot[0, ci, :, li]), (_f64(pot[1, ci, :, li])
                                              if has_im else None)
         return (ore if is_m else ore[:, 0],
@@ -395,7 +400,8 @@ def _run_chunked_p2p(
     assert queue is not None
     _, cla = _kk._require_pyopencl()
     cl_ = lambda a: _k.to_cl(queue, a)  # noqa: E731
-    pts_d, poly_d, par_d = cl_(pts3), cl_(poly2), cl_(params)
+    pts_d, par_d = cl_(pts3), cl_(params)
+    poly_arg = {"poly": cl_(poly2)} if poly2 is not None else {}
     cnbr_d = Rows(cl_(np.asarray(cg.chunk_nbrs.values)),
                   offsets=cl_(np.asarray(cg.chunk_nbrs.offsets)))
     re_c, im_c = [], []
@@ -411,7 +417,7 @@ def _run_chunked_p2p(
         _k.launch_opencl_2d(
             ocl_sched_fn, queue, transform, blk, cg.n_chunks, dt,
             {"pts": pts_d, "cw": cl_(cwf.reshape(cg.n_chunks, blk)),
-             "cnbrs": cnbr_d, "poly": poly_d, "params": par_d, "pot": pot_d},
+             "cnbrs": cnbr_d, "params": par_d, "pot": pot_d, **poly_arg},
         ).wait()
         ph_o = np.asarray(to_host(queue, pot_d), float)
         re_c.append(ph_o[0].ravel()[cg.pt_to_slot])
@@ -437,8 +443,11 @@ def apply_direct_list1(
     cg, kid = partition.direct_chunks, {"laplace": 0, "yukawa": 1, "helmholtz": 2}[
         kernel_type
     ]
-    rm2d, use_2d, pa, pb = (2.0 * math.sqrt(2.0) * partition.h * 1.001,
-                            dim == 2 and kid in (1, 2), np.zeros(1), np.zeros(1))
+    rm2d, use_2d = 2.0 * math.sqrt(2.0) * partition.h * 1.001, dim == 2 and kid in (
+        1, 2
+    )
+    pa: np.ndarray | None = None
+    pb: np.ndarray | None = None
     if use_2d:
         if (zm := abs(param) * rm2d) > 9.0:
             pts, offs = partition.pts_sorted, partition.box_offsets
@@ -493,9 +502,12 @@ def apply_direct_list1(
         (-0.5, -1.0 / (4.0 * math.pi), 1.0 / (4.0 * math.pi))[dim - 1],
         _eps_r2(partition.h, dt_s, min_r), 1.0, 0.0,
     ], dtype=dt)
-    pts3, poly2 = (_k._pad3_stack(cg.chunk_axes, dt),
-                   np.ascontiguousarray(np.stack([pa, pb]), dt))
-    deg = poly2.shape[1]
+    pts3 = _k._pad3_stack(cg.chunk_axes, dt)
+    poly2 = (
+        np.ascontiguousarray(np.stack([pa, pb]), dt)
+        if (pa is not None and pb is not None) else None
+    )
+    deg = int(poly2.shape[1]) if poly2 is not None else 1
     c_fn = (_k.compile_direct_p2p_c(
         dim, kid, cg.blk, dt_s, deg_p1=deg, n_sq=nsq, use_range_reduce=hrr,
         use_poly=up3d,
