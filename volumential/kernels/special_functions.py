@@ -118,7 +118,7 @@ def _reduced_bessel_j_scalar(p: int, zi: complex) -> np.ndarray:
         f1 = 1.0 - z2 / 10.0 + z4 / 280.0 - z6 / 15120.0
     else:
         sz, cz = np.sin(zi), np.cos(zi)
-        f0, f1 = sz / zi, 3.0 * (sz - zi * cz) / (zi * z2)
+        f0, f1 = sz / zi, 3.0 * (sz / zi - cz) / z2
     if p == 0:
         return np.array([f0], dtype=np.complex128)
     qn, qc, buf = 0.0j, 1.0 + 0.0j, np.empty(p + 1, dtype=np.complex128)

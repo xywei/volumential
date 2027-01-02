@@ -108,15 +108,15 @@ def evaluate_gaussian_laplacian_power(
     for c in mixture.components:
         r2 = np.sum((pts - np.asarray(c.center, dtype=np.float64)) ** 2, axis=1)
         a, d, d2, d4 = c.alpha, c.dim, c.dim + 2.0, c.dim + 4.0
-        cfs = (
-            (1.0,), (-2 * a * d, 4 * a**2),
-            (4 * a**2 * d * d2, -16 * a**3 * d2, 16 * a**4),
-            (-8 * a**3 * d * d2 * d4, 48 * a**4 * d2 * d4,
-             -96 * a**5 * d4, 64 * a**6),
-        )[order]
-        poly: np.ndarray | float = cfs[-1]
-        for cf in reversed(cfs[:-1]):
-            poly = poly * r2 + cf
+        if order == 0:
+            poly: np.ndarray | float = 1.0
+        elif order == 1:
+            poly = (4 * a**2) * r2 - 2 * a * d
+        elif order == 2:
+            poly = (16 * a**4 * r2 - 16 * a**3 * d2) * r2 + 4 * a**2 * d * d2
+        else:
+            poly = (((64 * a**6 * r2 - 96 * a**5 * d4) * r2
+                     + 48 * a**4 * d2 * d4) * r2 - 8 * a**3 * d * d2 * d4)
         res += c.amplitude * np.exp(-a * r2) * poly
     return res
 

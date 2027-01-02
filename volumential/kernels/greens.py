@@ -70,8 +70,8 @@ def _eval_scalar_greens(
         return diff * val[..., None] if grad else val
     if dim == 2:
         if family == "laplace":
-            ex = (_INV_2PI / sr2) if grad else (-np.log(r) * _INV_2PI)
-            val = np.where(nz, ex, 0.0)
+            val = np.where(nz, (_INV_2PI / sr2) if grad else (-np.log(r) * _INV_2PI),
+                           0.0)
         elif family in ("yukawa", "helmholtz"):
             yuk = family == "yukawa"
             p: float | complex = float(np.real(param)) if yuk else param
@@ -160,8 +160,20 @@ def eval_vector_dl_greens_3d(
     diag_tol_sq: float = 1e-28,
 ) -> np.ndarray:
     """Evaluate 3D Stokes Stresslet or Navier traction double-layer tensor."""
-    t = eval_vector_dl_tensor_3d(diff, family=family, nu=nu, diag_tol_sq=diag_tol_sq)
-    return np.einsum("...ija,...a->...ij", t, n_src)
+    d, _, _, _, ir3, ir5 = _inv_r_powers(diff, diag_tol_sq)
+    dn, rr = np.sum(d * n_src, axis=-1), d[..., :, None] * d[..., None, :]
+    t1 = (dn * ir5)[..., None, None] * rr
+    if family == "stokes":
+        return (3.0 * _INV_4PI) * t1
+    if family == "navier_elasticity":
+        om, om2 = 1.0 - float(nu), 1.0 - 2.0 * float(nu)
+        skew = (n_src[..., :, None] * d[..., None, :]
+                - d[..., :, None] * n_src[..., None, :])
+        return (_INV_8PI / om) * (
+            3.0 * t1 + om2 * (dn * ir3)[..., None, None] * np.eye(3)
+            + om2 * ir3[..., None, None] * skew
+        )
+    raise ValueError(f"Unsupported 3D vector Green's family: {family!r}")
 
 def eval_scalar_radial_derivatives(
     r2: np.ndarray, *, dim: int, family: str, kappa: float = 0.0,
@@ -224,9 +236,9 @@ def direct_scalar_eval_numpy(
     for i0 in range(0, n_tgt, chunk):
         i1 = min(n_tgt, i0 + chunk)
         dl = tuple(tgt[a, i0:i1, None] - src[a, None, :] for a in range(dim))
-        r2 = np.add.reduce([d * d for d in dl])
         a0, a1, a2, a3 = eval_scalar_radial_derivatives(
-            r2, dim=dim, family=kernel, kappa=kappa, helmholtz_k=helmholtz_k,
+            np.add.reduce([d * d for d in dl]), dim=dim, family=kernel,
+            kappa=kappa, helmholtz_k=helmholtz_k,
         )
         if q is not None:
             pot[:, i0:i1] += sc * (q @ a0.T)
@@ -241,13 +253,11 @@ def direct_scalar_eval_numpy(
             if grad is not None:
                 for a in range(dim):
                     grad[:, a, i0:i1] -= sc * sum(
-                        dip[:, b] @ _h2(a1, a2, dl, a, b).T for b in range(dim)
-                    )
+                        dip[:, b] @ _h2(a1, a2, dl, a, b).T for b in range(dim))
             if hess is not None:
                 for hi, (a, b) in enumerate(pairs):
                     hess[:, hi, i0:i1] -= sc * sum(
-                        dip[:, c] @ _h3(a2, a3, dl, a, b, c).T for c in range(dim)
-                    )
+                        dip[:, c] @ _h3(a2, a3, dl, a, b, c).T for c in range(dim))
     return pot, grad, hess
 
 def eval_addition_theorem_layer_3d(
@@ -275,13 +285,11 @@ def eval_addition_theorem_layer_3d(
     w, iw = pv * ry, 1.0 / np.maximum(pv * ry, 1e-30)
     pf = pv / (2.0 * math.pi**2) if family == "yukawa" else pv * _INV_4PI
     for ell in range(order + 1):
-        if ell == 0:
-            pl, dpl = o1, z0
-        elif ell == 1:
-            pl, dpl = mu, o1
-        else:
-            pl = ((2 * ell - 1) * mu * pl1 - (ell - 1) * pl2) / float(ell)
-            dpl = (2 * ell - 1) * pl1 + dp2
+        pl, dpl = (
+            (o1, z0) if ell == 0 else (mu, o1) if ell == 1 else
+            (((2 * ell - 1) * mu * pl1 - (ell - 1) * pl2) / float(ell),
+             (2 * ell - 1) * pl1 + dp2)
+        )
         if family == "laplace":
             if sl_on:
                 s_sl += rhol * pl

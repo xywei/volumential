@@ -18,8 +18,7 @@ try:
     from sumpy.symbolic import pymbolic_real_norm_2
 except ImportError as exc:
     raise ImportError(
-        "volumential.kernels.free_space requires optional symbolic kernel "
-        "dependencies ('pymbolic' and 'sumpy'). "
+        "volumential.kernels.free_space requires 'pymbolic' and 'sumpy'. "
         "Install volumential[bie] or volumential[inducer]."
     ) from exc
 
@@ -66,9 +65,9 @@ def displacement_component(dim, i, j, mu, nu=None):
     """Stokeslet (*nu* is ``None``) or Kelvin displacement component ``(i, j)``."""
     from sumpy.kernel import ElasticityComponentKernel, StokesletComponentKernel
 
-    if nu is None:
-        return _fixed(StokesletComponentKernel(dim, i, j), (i, j), mu=mu)
-    return _fixed(ElasticityComponentKernel(dim, i, j), (i, j), mu=mu, nu=nu)
+    k = (StokesletComponentKernel(dim, i, j) if nu is None
+         else ElasticityComponentKernel(dim, i, j))
+    return _fixed(k, (i, j), mu=mu, **({} if nu is None else {"nu": nu}))
 
 def kelvin_displacement(dim, i, j, *, lame_lambda=1.0, mu=1.0):
     """Displacement component i for unit force j in full space (plane strain 2D)."""
@@ -120,8 +119,7 @@ def kelvin_stress_constants(kernel):
     sc = getattr(kernel, "global_scaling_const", None)
     if not _is_component(kernel, 3) or type(sc) is not float or not sc > 0:
         return None
-    dim = kernel.dim
-    fs = 2 / ((4 if dim == 2 else 8) * pi * sc) - 1
+    dim, fs = kernel.dim, 2 / ((4 if kernel.dim == 2 else 8) * pi * sc) - 1
     for f in (*_floats(kernel.expression), fs):
         if abs(f - fs) < 1e-13 * (1 + abs(fs)) and (
             kernel == _kelvin_stress_component(kernel.tensor_axes, dim, f, sc)
@@ -149,8 +147,7 @@ def stokes_pressure(dim, j):
     """Stokeslet pressure for force j."""
     from sumpy.kernel import AxisTargetDerivative, LaplaceKernel
 
-    _axes(dim, (j,))
-    return AxisTargetDerivative(j, LaplaceKernel(dim))
+    return AxisTargetDerivative(_axes(dim, (j,))[0], LaplaceKernel(dim))
 
 def stokes_stress(dim, i, j, k):
     """Cauchy stress (i,j) for unit force k."""
@@ -160,9 +157,8 @@ def stokes_stress(dim, i, j, k):
 
 def _cross_axis(i, j):
     _axes(3, (i, j))
-    if i == j:
-        return 0, 0
-    return 3 - i - j, 1 if (i, j) in ((0, 1), (1, 2), (2, 0)) else -1
+    return (0, 0) if i == j else (3 - i - j,
+                                  1 if (i, j) in ((0, 1), (1, 2), (2, 0)) else -1)
 
 def biot_savart(i, j):
     """3D velocity i from vorticity/current j, for unit coupling."""
@@ -277,10 +273,11 @@ class ConstantKernel(_ExprKernel):
 def _extract_cahn_hilliard_coefficients(ch_kwargs, where):
     if not ch_kwargs:
         return None
-    if ("b" in ch_kwargs) != ("c" in ch_kwargs) or (
-        "b" not in ch_kwargs and "approx_at_origin" in ch_kwargs
-    ) or ch_kwargs.get("approx_at_origin", False):
-        raise TypeError(f"Invalid Cahn-Hilliard kwargs ({where})")
+    hb, hc = "b" in ch_kwargs, "c" in ch_kwargs
+    if hb != hc or (not hb and "approx_at_origin" in ch_kwargs):
+        raise TypeError(f"Cahn-Hilliard requires both b and c together ({where})")
+    if ch_kwargs.get("approx_at_origin", False):
+        raise TypeError(f"approx_at_origin unsupported for Cahn-Hilliard ({where})")
     b, c = complex(ch_kwargs["b"]), complex(ch_kwargs["c"])
     if not (np.isfinite(b) and np.isfinite(c)):
         raise ValueError("Cahn-Hilliard b and c must be finite")

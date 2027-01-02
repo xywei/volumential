@@ -87,7 +87,9 @@ def _normalize_scaling_extra_kwargs(
     opts.setdefault("infer_kernel_scaling", int(n_tables) == 1 and sup)
     sc_k, dc_k = "kernel_scaling_code", "kernel_displacement_code"
     if opts.get("infer_kernel_scaling", False) and not sup and sc_k not in opts:
-        raise RuntimeError(f"infer_kernel_scaling unsupported: {integral_kernel!r}")
+        raise RuntimeError(
+            f"infer_kernel_scaling is unsupported for {integral_kernel!r}."
+        )
     has_sc, has_dc = sc_k in opts, dc_k in opts
     if has_sc or has_dc:
         opts["infer_kernel_scaling"] = False
@@ -179,7 +181,10 @@ def check_single_table_source_levels(
         if lo != hi:
             raise RuntimeError(f"Single unscaled table spans levels ({lo}..{hi}).")
         if lo != sl:
-            raise RuntimeError(f"Single table level mismatch: {lo} != {sl}.")
+            raise RuntimeError(
+                f"Single near-field table level mismatch: {lo} != {sl}; "
+                "build per-level tables or a table at the active source level."
+            )
     if validation_cache is not None:
         for k in [k for k in validation_cache
                   if isinstance(k, tuple) and k[:1] == (tag,)]:
@@ -195,26 +200,23 @@ def warn_case_encoding_drift(
     """Log a warning if any List 1 encoded case vector drifts beyond *warn_tol*."""
     if warn_tol is None:
         return
-    tboxes, lists = to_host(queue, target_boxes), to_host(
-        queue, neighbor_source_boxes_lists
-    )
+    tboxes = to_host(queue, target_boxes)
+    lists = to_host(queue, neighbor_source_boxes_lists)
     if not len(tboxes) or not len(lists):
         return
     centers, levels = to_host(queue, box_centers), to_host(queue, box_levels)
     pair_t = np.repeat(tboxes, np.diff(to_host(queue, neighbor_source_boxes_starts)))
     s_ext = float(root_extent) * (0.5 ** levels[lists].astype(np.float64))
-    raw = (
-        (centers[:dim, pair_t] - centers[:dim, lists]) / s_ext[None, :] * 4.0
-        + float(encoding_shift)
-    )
+    raw = ((centers[:dim, pair_t] - centers[:dim, lists]) / s_ext[None, :] * 4.0
+           + float(encoding_shift))
     drift = np.abs(raw - np.rint(raw))
     flat = int(np.argmax(drift))
     if (md := float(drift.ravel()[flat])) > float(warn_tol):
         wd, pi = divmod(flat, raw.shape[1])
         logger.warning(
-            "List1 case drift %.3e > %.3e (t=%d, s=%d, d=%d, raw=%.17g)",
-            md, float(warn_tol), int(pair_t[pi]), int(lists[pi]),
-            int(wd), float(raw[wd, pi]),
+            "List1 case drift %.3e > %.3e (t=%d, s=%d, d=%d, raw=%.17g)", md,
+            float(warn_tol), int(pair_t[pi]), int(lists[pi]), int(wd),
+            float(raw[wd, pi]),
         )
 
 def _find_directional_source_derivative_kernel(kernel):
@@ -243,8 +245,7 @@ def _extract_symmetry_source_direction(out_kernel, source_extra_kwargs, queue):
     if dknl is None or not name or name not in source_extra_kwargs:
         return None
     dim, dvec = int(dknl.dim), source_extra_kwargs[name]
-    hvec = to_host(queue, dvec)
-    if hvec.size == 0:
+    if (hvec := to_host(queue, dvec)).size == 0:
         return None
     if hvec.dtype == object:
         try:
@@ -253,9 +254,7 @@ def _extract_symmetry_source_direction(out_kernel, source_extra_kwargs, queue):
             raise ValueError("symmetry_source_direction not vector-like") from exc
         if len(rows) != dim:
             raise ValueError(f"symmetry_source_direction expected {dim} components")
-    elif hvec.ndim == 1:
-        if hvec.size != dim:
-            raise ValueError(f"symmetry_source_direction expected length {dim}")
+    elif hvec.ndim == 1 and hvec.size == dim:
         rows = [hvec[i : i + 1] for i in range(dim)]
     elif hvec.ndim == 2 and dim in hvec.shape:
         rows = list(hvec if hvec.shape[0] == dim else hvec.T)
@@ -278,7 +277,9 @@ def _derive_source_kernels_from_target_kernels(
     try:
         return (single_valued(sks),)
     except (AssertionError, ValueError) as exc:
-        raise ValueError("target kernels must share a single source kernel") from exc
+        raise ValueError(
+            "target kernels must share a single source-side kernel"
+        ) from exc
 
 def _target_kernels_include_source_derivatives(target_kernels):
     for knl in target_kernels or ():

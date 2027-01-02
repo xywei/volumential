@@ -39,7 +39,7 @@ class UnsupportedCapabilityError(ValueError):
     ) -> None:
         super().__init__(message)
         self.solver, self.axis, self.value, self.reason = solver, axis, value, reason
-        self.supported = tuple(supported) if supported is not None else ()
+        self.supported = () if supported is None else tuple(supported)
 
 def _tok(raw: str) -> str:
     return "_".join(str(raw).strip().lower().replace("-", "_").split())
@@ -47,13 +47,10 @@ def _tok(raw: str) -> str:
 def _is_dim(dim: Any) -> bool:
     return isinstance(dim, (int, np.integer)) and not isinstance(dim, bool)
 
-def _err(
-    msg: str, axis: str, val: Any, sup: Sequence[Any] | None = None,
-    solver: str | None = None,
-) -> UnsupportedCapabilityError:
-    return UnsupportedCapabilityError(
-        msg, solver=solver, axis=axis, value=val, supported=sup
-    )
+def _err(msg: str, ax: str, val: Any, sup: Sequence[Any] | None = None,
+         solver: str | None = None) -> UnsupportedCapabilityError:
+    return UnsupportedCapabilityError(msg, solver=solver, axis=ax, value=val,
+                                      supported=sup)
 
 def _normalize_precision(precision: str) -> str:
     sup = sorted(VALID_PRECISIONS)
@@ -213,21 +210,17 @@ class KernelSpec:
                 aniso_metric_inv=ai, aniso_prefactor=ap, diag_tol_sq=tol_sq,
             )
         if self.name in ("stokes", "elasticity"):
-            fam, mv, nv = (
-                ("stokes", pv, 0.0) if self.name == "stokes"
-                else ("navier_elasticity", pv[0], pv[1])
-            )
-            return greens._eval_vector_sl_greens(arr, dim_i, fam, mv, nv, tol_sq)
+            f, mv, nv = (("stokes", pv, 0.0) if self.name == "stokes"
+                         else ("navier_elasticity", pv[0], pv[1]))
+            return greens._eval_vector_sl_greens(arr, dim_i, f, mv, nv, tol_sq)
         r2 = np.sum(arr * arr, axis=-1)
         nz = r2 > tol_sq
         sr2 = np.where(nz, r2, 1.0)
         r = np.sqrt(sr2)
         if self.name == "biharmonic":
-            if dim_i == 1:
-                return (np.abs(arr[..., 0]) ** 3) / 12.0
-            return np.where(
-                nz, _INV_8PI * (sr2 * np.log(r) if dim_i == 2 else -r), 0.0
-            )
+            return ((np.abs(arr[..., 0]) ** 3) / 12.0 if dim_i == 1 else
+                    np.where(nz, _INV_8PI * (sr2 * np.log(r) if dim_i == 2 else -r),
+                             0.0))
         rr, w = arr[..., :, None] * arr[..., None, :], pv * r
         iw2 = np.where(nz, 1.0 / (w * w), 0.0j)
         gk = np.where(nz, _INV_4PI * np.exp(1j * w) / r, 0.0j)
