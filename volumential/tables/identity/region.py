@@ -1,18 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Source regions for the identity table builder.
-
-A source region says *where* the source density lives: its faces, and the map
-from the source-box frame used by
-:class:`~volumential.tables.table.NearFieldInteractionTable` (the box
-``[0, b]^d``) to a reference frame in which the integrals are computed.  The
-channel (:mod:`volumential.tables.identity.channels` in 3D,
-:mod:`volumential.tables.identity.log_channel` in 2D) says *what* is
-integrated; the layout module says where the results go.
-
-This release has one region, the axis-aligned box, in two and three
-dimensions.  The protocol is the interface a later region (for instance a box
-clipped by a plane, for cut cells) implements.
-"""
+"""Source regions for the identity table builder."""
 
 from __future__ import annotations
 
@@ -27,17 +14,7 @@ __all__ = ["AxisAlignedBox", "PlanarFace", "SourceRegion"]
 
 @dataclass(frozen=True)
 class PlanarFace:
-    """One planar face of a source region in its reference frame.
-
-    In 2D a face is an edge of the region, a segment of a line.
-
-    :attr normal_axis: the axis the face is normal to.
-    :attr side: ``+1.0`` or ``-1.0``; the face lies in the plane
-        ``u[normal_axis] = side`` and its outward normal points along ``side``.
-    :attr in_face_axes: the remaining axes (two in 3D, one in 2D), in
-        increasing order; face moments are indexed by Legendre degrees along
-        these axes in this order.
-    """
+    """One planar face (in 2D, edge) of a source region in its reference frame."""
 
     normal_axis: int
     side: float
@@ -46,7 +23,7 @@ class PlanarFace:
 
 @runtime_checkable
 class SourceRegion(Protocol):
-    """What the identity builder needs to know about a source region."""
+    """Protocol implemented by source regions for the identity builder."""
 
     @property
     def dim(self) -> int:
@@ -55,11 +32,11 @@ class SourceRegion(Protocol):
 
     @property
     def length_scale(self) -> float:
-        """Physical length of one reference unit (the half-width of a box)."""
+        """Physical length of one reference unit (half-width of a box)."""
         ...
 
     def faces(self) -> tuple[PlanarFace, ...]:
-        """The planar faces bounding the region, in the reference frame."""
+        """Planar faces bounding the region in the reference frame."""
         ...
 
     def to_reference(self, points: np.ndarray) -> np.ndarray:
@@ -69,11 +46,7 @@ class SourceRegion(Protocol):
 
 @dataclass(frozen=True)
 class AxisAlignedBox:
-    """The source box ``[0, extent]^d``, with reference frame ``[-1, 1]^d``.
-
-    :attr extent: the box width ``b`` (positive).
-    :attr dim: the spatial dimension ``d``, 2 or 3 (default 3).
-    """
+    """The source box ``[0, extent]^d`` with reference frame ``[-1, 1]^d``."""
 
     extent: float
     dim: int = 3
@@ -91,19 +64,13 @@ class AxisAlignedBox:
         return 0.5 * float(self.extent)
 
     def faces(self) -> tuple[PlanarFace, ...]:
-        """The faces ``u_k = +1`` and ``u_k = -1``, axis by axis.
-
-        Six faces in 3D; the four edges of the square in 2D.
-        """
-        out = []
-        for axis in range(self.dim):
-            others = tuple(j for j in range(self.dim) if j != axis)
-            for side in (1.0, -1.0):
-                out.append(PlanarFace(axis, side, others))
-        return tuple(out)
+        """Faces ``u_k = +1`` and ``u_k = -1``, axis by axis."""
+        return tuple(
+            PlanarFace(axis, side, tuple(j for j in range(self.dim) if j != axis))
+            for axis in range(self.dim) for side in (1.0, -1.0))
 
     def to_reference(self, points: np.ndarray) -> np.ndarray:
-        """Map ``x`` in ``[0, b]^d`` coordinates to ``2 x / b - 1``."""
+        """Map ``x`` in ``[0, b]^d`` coordinates to ``2 (x / b) - 1``."""
         pts = np.asarray(points, dtype=np.float64)
         if pts.shape[-1] != self.dim:
             raise ValueError(

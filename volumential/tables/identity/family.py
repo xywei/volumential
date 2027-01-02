@@ -1,43 +1,5 @@
 # SPDX-License-Identifier: MIT
-r"""Near-field tables of a kernel family, from one description of the kernel.
-
-A member is a homogeneous kernel written as data, a combination of monomials in
-the offset ``d = u - xi`` (source minus target) times powers of its length, and
-in 2D of its logarithm,
-
-.. math:: k(d) = \sum_t c_t\, d^{\beta_t}\, r^{p_t} (\log r)^{m_t},
-
-made from :func:`~volumential.tables.identity.family_terms.power` and
-:func:`~volumential.tables.identity.family_terms.log_power` by differentiation,
-sums and multiples::
-
-    laplace = power(-1) / (4 * pi)
-    biharmonic_dxy = -power(1).diff(0).diff(1) / (8 * pi)
-    laplace_2d = -log_power(0) / (2 * pi)
-
-Everything the table builder needs follows from that data:
-
-* the volume recurrence of the Euler identity, whose only traces of the kernel
-  are its degree of homogeneity and what its logarithm multiplies;
-* the moments along a line, from a few functions of the offset along it
-  (:func:`~volumential.tables.identity.family_terms.line_terms`);
-* the faces next to the target, by recurrences that start from ``1/r`` and
-  ``r`` (:mod:`~volumential.tables.identity.family_spatial`);
-* the kernel's own values, for targets far from the box.
-
-The numbers are computed by the Loopty kernels of
-:mod:`~volumential.tables.identity.family_kernels`, compiled once for all
-members and orders.  The choice of a route per row, and the symmetry and layout
-of the stored table, are those of the hand-written builder
-(:mod:`~volumential.tables.identity.routes`,
-:mod:`~volumential.tables.identity.planar_routes` and
-:mod:`~volumential.tables.identity.layout`).
-
-A member needs a degree above minus the dimension, so that it can be integrated
-through the target.  In 3D it may hold ``1/r``, ``r``, and the first derivative
-of ``1/r`` and the first to third ones of ``r``; in 2D the same of ``log r`` and
-``r^2 log r``.  Any other term is refused.
-"""
+"""Near-field tables of a homogeneous kernel family from its algebraic terms."""
 
 from __future__ import annotations
 
@@ -47,8 +9,15 @@ from typing import Any
 
 import numpy as np
 
-from volumential.tables.identity import family_planar, family_spatial
-from volumential.tables.identity.family_compiled import kernel_schedule
+from volumential.tables.identity import (
+    family_planar,
+    family_spatial,
+    routes as _routes,
+)
+from volumential.tables.identity.family_compiled import (
+    kernel_schedule,
+    weighted_legendre,
+)
 from volumential.tables.identity.family_terms import (
     Kernel,
     combination,
@@ -58,64 +27,35 @@ from volumential.tables.identity.family_terms import (
     log_power,
     power,
 )
-from volumential.tables.identity.layout import (
-    _evaluate,
-    _fill_table,
-    _route_setup,
-)
+from volumential.tables.identity.layout import _eval_rows, _fill_table
+from volumential.tables.identity.legendre import accurate_gauss_rule
 from volumential.tables.identity.region import AxisAlignedBox, PlanarFace
-from volumential.tables.identity.routes import (
-    IdentityBuildConfig,
-    RoutePlan,
-    RouteSetup,
-)
+from volumential.tables.identity.routes import IdentityBuildConfig
 
 
 __all__ = [
-    "FAMILY_CONFIG",
-    "FamilyChannel",
-    "Kernel",
-    "PlanarFamilyChannel",
-    "build_family_table",
-    "combination",
-    "family_channel",
-    "family_member",
-    "family_rows",
-    "kernel_schedule",
-    "line_combination",
-    "line_terms",
-    "log_power",
-    "power",
+    "FAMILY_CONFIG", "FamilyChannel", "Kernel", "PlanarFamilyChannel",
+    "build_family_table", "combination", "family_channel", "family_member",
+    "family_rows", "kernel_schedule", "line_combination", "line_terms",
+    "log_power", "power",
 ]
 
-
-#: The builder's settings for a member.  The recurrences may amplify rounding
-#: by a third of what the hand-written builder allows, since the quadrature
-#: rows that replace theirs are cheap here.
+#: Default route-planner settings for the family builder.
 FAMILY_CONFIG = IdentityBuildConfig(error_target=3e-12, route_threshold_cap=30.0)
 
 
-# {{{ members as channels of the route planner
-
-
-def _require_integrable(kernel: Kernel) -> None:
-    if kernel.dim + kernel.degree <= 0:
-        raise NotImplementedError(
-            f"a kernel of degree {kernel.degree} in {kernel.dim}D is not "
-            "integrable at the target")
-
-
-@dataclass(frozen=True)
-class FamilyChannel:
-    """A 3D member as a channel of the route planner and the evaluation."""
-
+class _FamilyChannelBase:
     member: Kernel
-    dim: int = 3
-    scale: float = 1.0
+    dim: int
+    scale: float
+    gauss_rule = staticmethod(accurate_gauss_rule)
 
     def __post_init__(self) -> None:
-        """Refuse a kernel that cannot be integrated through the target."""
-        _require_integrable(self.member)
+        """Refuse a kernel that is not integrable at the target."""
+        if self.member.dim + self.member.degree <= 0:
+            raise NotImplementedError(
+                f"a kernel of degree {self.member.degree} in {self.member.dim}D "
+                "is not integrable at the target")
 
     @property
     def degree(self) -> int:
@@ -123,27 +63,43 @@ class FamilyChannel:
         return self.member.degree
 
     @property
-    def threshold_channel(self) -> FamilyChannel | None:
-        """The potential whose route threshold a directional kernel takes."""
-        return None if self.member.is_radial else FamilyChannel(power(-1))
+    def center_potential(self) -> float:
+        """Integral over ``[-1, 1]^dim`` at its centre."""
+        mod = family_planar if self.dim == 2 else family_spatial
+        return mod.center_potential(self.member)
+
+    @property
+    def threshold_channel(self) -> Any:
+        """Potential whose route threshold a directional kernel takes."""
+        return None if self.member.is_radial else (
+            PlanarFamilyChannel(log_power(0)) if self.dim == 2
+            else FamilyChannel(power(-1)))
+
+    def evaluate_rows(
+        self, xi: np.ndarray, setup: _routes.RouteSetup, plan: _routes.RoutePlan,
+        on_rows: Callable[[np.ndarray, np.ndarray], None],
+    ) -> dict[str, float | int]:
+        """Evaluate rows of *xi* by their planned routes."""
+        mod = family_planar if self.dim == 2 else family_spatial
+        return mod.evaluate_rows(self, xi, setup, plan, on_rows)
+
+
+@dataclass(frozen=True)
+class FamilyChannel(_FamilyChannelBase):
+    """3D :class:`Kernel` adapted as a route-planner channel."""
+
+    member: Kernel
+    dim: int = 3
+    scale: float = 1.0
 
     @property
     def prefers_closed_faces(self) -> bool:
-        """Whether the recurrences of a near face differentiate.
-
-        Each derivative costs digits, so such a member takes Gauss quadrature
-        wherever that is affordable.
-        """
-        return any(p < -1 for (_beta, p, _m), _ in self.member.terms)
-
-    @property
-    def center_potential(self) -> float:
-        """The integral over the reference box at its centre, from its faces."""
-        return family_spatial.center_potential(self.member)
+        """Whether near-face recurrences differentiate."""
+        return any(p < -1 for (_b, p, _m), _ in self.member.terms)
 
     @property
     def has_parity(self) -> bool:
-        """Whether mirrored targets have mirrored rows, up to their sign."""
+        """Whether mirrored targets produce mirrored rows up to sign."""
         return self.member.has_parity
 
     def displacement_kernel(
@@ -152,102 +108,47 @@ class FamilyChannel:
         """Kernel values at offsets ``u - xi`` of squared length *r2*."""
         return self.member((d0, d1, d2), r2)
 
-    def face_channel(self, normal_axis: int) -> _FamilyFaces:
-        """The face moments on the faces normal to *normal_axis*."""
-        return _FamilyFaces(self.member, normal_axis)
+    def face_channel(self, normal_axis: int) -> Any:
+        """Face-moment helper for faces normal to *normal_axis*."""
+        return family_spatial._CompiledFaceChannel(self.member, normal_axis)
 
     def volume_moments(
         self, xi: np.ndarray, faces: Any, face_values: Any, n: int
     ) -> np.ndarray:
         """Volume moments ``(n^3, T)`` from the faces."""
-        moments = np.stack(face_values).reshape(3, 2, n, n, -1)
-        rows = family_spatial.euler_rows(self.member, xi, moments, np.eye(n))
+        rows = family_spatial.euler_rows(
+            self.member, xi, np.stack(face_values).reshape(3, 2, n, n, -1))
         return np.moveaxis(rows.reshape(xi.shape[0], n**3), 0, 1)
 
-    def evaluate_rows(
-        self, xi: np.ndarray, setup: RouteSetup, plan: RoutePlan,
-        on_rows: Callable[[np.ndarray, np.ndarray], None],
-    ) -> dict[str, float | int]:
-        """Evaluate the rows of *xi* by their planned routes."""
-        return family_spatial.evaluate_rows(self, xi, setup, plan, on_rows)
-
 
 @dataclass(frozen=True)
-class _FamilyFaces:
-    """A member's moments on faces of one orientation, for the route code."""
-
-    kernel: Kernel
-    normal: int
-
-    def face_moments_recurrence(
-        self, height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int
-    ) -> np.ndarray:
-        """Face moments ``(n, n, N)`` by the recurrences."""
-        return np.moveaxis(family_spatial.near_faces(
-            self.kernel, self.normal, height, eta0, eta1, n), 0, 2)
-
-    def face_moments_semianalytic(
-        self, height: np.ndarray, eta0: np.ndarray, eta1: np.ndarray, n: int,
-        gauss_axis: int, n_nodes: int,
-    ) -> np.ndarray:
-        """Face moments ``(n, n, N)`` by Gauss quadrature along *gauss_axis*."""
-        return np.moveaxis(family_spatial.gauss_faces(
-            self.kernel, self.normal, gauss_axis, height, eta0, eta1, n,
-            n_nodes), 0, 2)
-
-
-@dataclass(frozen=True)
-class PlanarFamilyChannel:
-    """A 2D member as a channel of the 2D route planner and the evaluation.
-
-    It has the members of the protocol
-    :class:`~volumential.tables.identity.log_channel.PlanarChannel`, with
-    ``edge_moments`` in place of the segment methods.
-    """
+class PlanarFamilyChannel(_FamilyChannelBase):
+    """2D :class:`Kernel` adapted as a 2D route-planner channel."""
 
     member: Kernel
     dim: int = 2
     scale: float = 1.0
     target_derivative: None = None
 
-    def __post_init__(self) -> None:
-        """Refuse a kernel that cannot be integrated through the target."""
-        _require_integrable(self.member)
-
-    @property
-    def degree(self) -> int:
-        """Degree of homogeneity."""
-        return self.member.degree
-
-    @property
-    def threshold_channel(self) -> PlanarFamilyChannel | None:
-        """The potential whose route threshold a directional kernel takes."""
-        return None if self.member.is_radial else PlanarFamilyChannel(log_power(0))
-
     @property
     def has_log_term(self) -> bool:
-        """Whether a change of length adds a term, as it does to a logarithm."""
+        """Whether length rescaling adds a logarithm term."""
         return self.member.log_part is not None
 
     @property
     def log_term_is_constant(self) -> bool:
-        """Whether that term is the same for every target."""
-        log_part = self.member.log_part
-        return log_part is not None and log_part.degree == 0 and log_part.is_radial
-
-    @property
-    def center_potential(self) -> float:
-        """The integral over the reference square at its centre."""
-        return family_planar.center_potential(self.member)
+        """Whether the log term is target-independent."""
+        lp = self.member.log_part
+        return lp is not None and lp.degree == 0 and lp.is_radial
 
     def kernel(self, d0: np.ndarray, d1: np.ndarray) -> np.ndarray:
-        """Kernel values at offsets ``u - xi``."""
+        """Kernel values at 2D offsets ``u - xi``."""
         return self.member((d0, d1), d0 * d0 + d1 * d1)
 
     def edge_moments(
         self, height: np.ndarray, axial: np.ndarray, n: int, normal_axis: int
     ) -> np.ndarray:
-        """Moments ``(n, N)`` along lines normal to *normal_axis*."""
+        """Line moments ``(n, N)`` normal to *normal_axis*."""
         return family_planar.line_moments(
             self.member, normal_axis, height, axial, n)
 
@@ -257,97 +158,56 @@ class PlanarFamilyChannel:
     ) -> np.ndarray:
         """Volume moments ``(n^2, T)`` from the edges."""
         edges = np.empty((2, 2, n, xi.shape[0]))
-        for face, values in zip(faces, edge_values, strict=True):
-            edges[face.normal_axis, int(face.side < 0)] = values
-        rows = family_planar.euler_rows(self.member, xi, edges, np.eye(n))
-        return np.moveaxis(rows.reshape(xi.shape[0], n * n), 0, 1)
+        for f, v in zip(faces, edge_values, strict=True):
+            edges[f.normal_axis, int(f.side < 0)] = v
+        return np.moveaxis(family_planar.euler_rows(
+            self.member, xi, edges).reshape(xi.shape[0], n * n), 0, 1)
 
     def log_term(self, xi: np.ndarray, change_of_basis: np.ndarray) -> np.ndarray:
-        """What ``log lam`` multiplies when lengths grow by ``lam``.
-
-        :returns: the cardinal moments ``(q, q, T)``.
-        """
-        log_part = self.member.log_part
-        n = change_of_basis.shape[0]
-        if log_part is None:
+        """Cardinal moments ``(q, q, T)`` multiplying ``log(lam)``."""
+        lp, n = self.member.log_part, change_of_basis.shape[0]
+        if lp is None:
             return np.zeros((n, n, xi.shape[0]))
-        nodes, weights = family_planar.weighted_legendre(
-            n, n // 2 + 1 + log_part.degree)
-        return family_planar.polynomial_rows(
-            log_part, xi, nodes, change_of_basis @ weights)
-
-    def evaluate_rows(
-        self, xi: np.ndarray, setup: RouteSetup, plan: RoutePlan,
-        on_rows: Callable[[np.ndarray, np.ndarray], None],
-    ) -> dict[str, float | int]:
-        """Evaluate the rows of *xi* by their planned routes."""
-        return family_planar.evaluate_rows(self, xi, setup, plan, on_rows)
+        nodes, w = weighted_legendre(n, n // 2 + 1 + lp.degree)
+        return family_planar.polynomial_rows(lp, xi, nodes, change_of_basis @ w)
 
 
 def family_channel(kernel: Kernel) -> Any:
-    """The channel of a member."""
+    """Return the 2D or 3D family channel wrapping *kernel*."""
     return (PlanarFamilyChannel if kernel.dim == 2 else FamilyChannel)(kernel)
-
-
-# }}}
-
-
-# {{{ rows and tables
 
 
 def family_rows(
     kernel: Kernel, targets: np.ndarray, q_order: int, *,
     config: IdentityBuildConfig | None = None,
 ) -> np.ndarray:
-    """Integrals of a member against every cardinal function of ``[-1, 1]^d``.
-
-    :arg targets: targets of shape ``(T, d)`` in the reference frame.
-    :returns: an array of shape ``(T, q_order**d)``.
-    """
-    xi = np.asarray(targets, dtype=np.float64)
-    region = AxisAlignedBox(2.0, dim=kernel.dim)
-    channel = family_channel(kernel)
-    nodes = np.polynomial.legendre.leggauss(q_order)[0]
-    setup = _route_setup(
-        q_order, channel, region,
-        FAMILY_CONFIG if config is None else config, nodes)
-    out = np.empty((xi.shape[0], q_order**kernel.dim))
-
-    def store(idx: np.ndarray, values: np.ndarray) -> None:
-        out[idx] = values
-
-    _evaluate(xi, setup, channel, region, store)
+    """Cardinal source-mode integrals ``(T, q_order**d)`` on ``[-1, 1]^d``."""
+    xi, dim = np.asarray(targets, dtype=np.float64), kernel.dim
+    region, channel = AxisAlignedBox(2.0, dim=dim), family_channel(kernel)
+    setup = _routes._make_route_setup_nd(
+        dim, q_order, channel, region, FAMILY_CONFIG if config is None else config,
+        np.polynomial.legendre.leggauss(q_order)[0])
+    plan = _routes._plan_routes_nd(dim, xi, setup, None if dim == 2 else region)
+    out = np.empty((xi.shape[0], q_order**dim))
+    _eval_rows(xi, setup, plan, channel, region, out.__setitem__)
     return out
 
 
 def build_family_table(
     kernel: Kernel, sumpy_kernel: Any, q_order: int, *,
-    source_box_extent: float = 1.0,
-    config: IdentityBuildConfig | None = None,
+    source_box_extent: float = 1.0, config: IdentityBuildConfig | None = None,
 ) -> tuple[Any, dict[str, float | int]]:
-    """Build the near-field table of a member.
-
-    :arg sumpy_kernel: the same kernel for sumpy; the table's symmetries and
-        its evaluation at run time come from it.
-    :returns: the table, holding its symmetry representatives, and the counts
-        of the evaluation.
-    """
+    """Return the near-field interaction table of *kernel* and return stats."""
     from volumential.tables.table import (
         EXTERNAL_TABLE_BUILD_METHOD,
         NearFieldInteractionTable,
     )
 
-    options: dict[str, Any] = {
-        "source_box_extent": source_box_extent, "dtype": np.float64,
-        "progress_bar": False}
     table = NearFieldInteractionTable(
-        quad_order=q_order, dim=kernel.dim, sumpy_kernel=sumpy_kernel, **options)
+        quad_order=q_order, dim=kernel.dim, sumpy_kernel=sumpy_kernel,
+        source_box_extent=source_box_extent, dtype=np.float64, progress_bar=False)
     filled = _fill_table(
         table, family_channel(kernel), AxisAlignedBox(source_box_extent, kernel.dim),
         FAMILY_CONFIG if config is None else config)
-    table.build_method = EXTERNAL_TABLE_BUILD_METHOD
-    table.is_built = True
+    table.build_method, table.is_built = EXTERNAL_TABLE_BUILD_METHOD, True
     return table, {**filled.stats, "table_scale": filled.setup.table_scale}
-
-
-# }}}
