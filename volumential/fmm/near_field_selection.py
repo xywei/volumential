@@ -251,7 +251,7 @@ def estimate_near_field_memory(
     q = int(quad_order)
     n_q = q**3
     if method == "sog":
-        n_terms = 24 + 2.0 * q + 3.5 * max(0.0, -math.log10(tol))
+        n_terms = 30 + 2.0 * q + 3.5 * max(0.0, -math.log10(tol))
         return NearFieldEstimate(
             int(16 * n_terms * q * q) + 4096, 16 * n_boxes * n_q
         )
