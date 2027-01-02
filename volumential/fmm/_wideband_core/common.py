@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -39,6 +41,86 @@ def make_readonly(*arrays: np.ndarray) -> None:
     """Mark fixed index arrays read-only for Loopty ``auto_checking_once``."""
     for arr in arrays:
         arr.setflags(write=False)
+
+
+class PeakByteTracker:
+    """Track live and peak byte footprint during level-streaming FMM passes."""
+
+    __slots__ = ("live", "peak")
+
+    def __init__(self) -> None:
+        self.live = 0
+        self.peak = 0
+
+    def add(self, nbytes: int) -> None:
+        """Record an allocation of *nbytes* and update the peak."""
+        self.live += nbytes
+        self.peak = max(self.peak, self.live)
+
+    def sub(self, nbytes: int) -> None:
+        """Record a release of *nbytes*."""
+        self.live = max(0, self.live - nbytes)
+
+
+def load_wideband_c_lib(
+    module_path: str, loader_name: str, real_dtype_str: str = "<f8"
+) -> Any | None:
+    """Lazily import and load a compiled 2D/3D wideband StageBundle handle."""
+    try:
+        mod = importlib.import_module(module_path)
+    except ImportError:
+        return None
+    return getattr(mod, loader_name)(real_dtype_str)
+
+
+def wideband_c_lib_available(module_path: str, avail_name: str) -> bool:
+    """Return ``True`` when the compiled 2D/3D wideband backend is available."""
+    try:
+        mod = importlib.import_module(module_path)
+    except ImportError:
+        return False
+    return bool(getattr(mod, avail_name)())
+
+
+def build_optional_list1_csr(
+    include_near_field: bool,
+    n_boxes: int,
+    is_leaf: np.ndarray,
+    tgt_start: np.ndarray,
+    tgt_end: np.ndarray,
+    l1_t: np.ndarray,
+    l1_s: np.ndarray,
+    *,
+    sort_by_tgt_start: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build List-1 CSR when ``include_near_field`` is True, else empty CSR."""
+    if include_near_field:
+        return build_list1_csr(
+            n_boxes, is_leaf, tgt_start, tgt_end, l1_t, l1_s,
+            sort_by_tgt_start=sort_by_tgt_start,
+        )
+    return (
+        np.empty(0, dtype=np.int32),
+        np.zeros(1, dtype=np.int32),
+        np.empty(0, dtype=np.int32),
+    )
+
+
+@dataclass(frozen=True)
+class WidebandHelmholtzConfigBase:
+    """Shared frozen configuration fields for 2D & 3D wideband Helmholtz FMM."""
+
+    k: complex = 1.0
+    tol: float = 1e-6
+    ncrit: int | None = None
+    max_level: int = 24
+    normalization: Any = "green"
+    crossover_kh: float | None = None
+    use_native_c: bool = True
+    num_threads: int | None = None
+    points_layout: Any = "auto"
+    dtype: np.dtype[Any] | type | str = "complex128"
+    include_near_field: bool = True
 
 
 def resolve_wideband_dtype(
@@ -639,15 +721,6 @@ class WidebandHelmholtzBase:
         include_near_field: bool = True,
     ) -> Any:
         """Return empty-input result container with zeroed arrays and metadata."""
-        return self._empty_eval_result_inner(
-            result_cls, pg, t0, include_near_field=include_near_field
-        )
-
-    def _empty_eval_result_inner(
-        self, result_cls: Any, pg: int, t0: float, *,
-        include_near_field: bool = True,
-    ) -> Any:
-        """Build empty-input result container with zeroed arrays and metadata."""
         return result_cls(
             potential=np.zeros(self._n_tgt, dtype=self._cdt),
             grad=(

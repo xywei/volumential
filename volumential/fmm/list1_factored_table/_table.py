@@ -683,19 +683,12 @@ class List1FactoredTable:
         :meth:`~volumential.fmm.list1_fold.List1FoldPlan.pack_matrices` or
         :meth:`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables`.
         """
-        arr = np.asarray(mat)
-        if arr.shape != (self.n_q, self.n_q):
-            raise ValueError(
-                f"expected shape {(self.n_q, self.n_q)}, got {arr.shape}"
-            )
-        dt = self.dtype if dtype is None else np.dtype(dtype)
-        blk = np.ascontiguousarray(arr, dtype=dt)
-        if symmetrize:
-            if qtr_vec is None:
-                raise ValueError("qtr_vec is required when symmetrize=True")
-            from volumential.fmm._list1_graded_fold import symmetrize_list1_block_3d
+        from volumential.fmm._list1_graded_fold import _prepare_dense_block_3d
 
-            blk = symmetrize_list1_block_3d(blk, self.quad_order, qtr_vec)
+        blk, dt = _prepare_dense_block_3d(
+            mat, self.quad_order, qtr_vec=qtr_vec, symmetrize=symmetrize,
+            dtype=self.dtype if dtype is None else dtype,
+        )
         v_t = np.ascontiguousarray(self.v_cheb_1d.T, dtype=np.float64)
         cheb_src = np.ascontiguousarray(_sym._apply_separable_3d(blk, v_t), dt)
         if self.n_muted_removed > 0:
@@ -788,9 +781,7 @@ def factor_near_field_table(
             f"factor_near_field_table requires dim=3, got {table.dim!r}"
         )
     q, h = int(table.quad_order), float(table.source_box_extent)
-    n_q = q**3
     c2t = _tp._canonical_gl_node_map(table, q)
-    emap, raw = _orb.reduced_entry_map(table), np.asarray(table.data)
     from volumential.fmm._list1_graded_fold import symmetrize_list1_block_3d
 
     def _cid(qvec: tuple[int, int, int]) -> int:
@@ -807,13 +798,8 @@ def factor_near_field_table(
         cid = _cid(qvec)
         if cid < 0:
             raise ValueError(f"Case vector {qvec!r} not present in table gallery")
-        fids = np.arange(cid * n_q * n_q, (cid + 1) * n_q * n_q, dtype=np.int64)
-        if emap is not None:
-            pos, sgn = emap.positions_and_signs(fids)
-            vals = raw[pos] * sgn
-        else:
-            vals = raw[fids]
-        mat = np.ascontiguousarray(vals.reshape(n_q, n_q).T[np.ix_(c2t, c2t)])
+        vals = _orb._extract_single_case_matrix(table, cid, np.dtype(table.dtype))
+        mat = np.ascontiguousarray(vals.T[np.ix_(c2t, c2t)])
         return symmetrize_list1_block_3d(mat, q, qvec) if symmetrize else mat
 
     t_self = _extract((0, 0, 0))

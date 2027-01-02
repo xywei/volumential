@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -15,7 +14,6 @@ from loopty import (
     DType,
     Fin,
     Ragged,
-    Schedule,
     dims,
     kernel,
     let,
@@ -23,13 +21,10 @@ from loopty import (
 )
 from loopty.math import cos, exp, sin, sqrt, where
 
-from volumential._runtime.native_c_backend import NativeCKernel
 from volumential.fmm._wideband_core import (
-    apply_wideband_c_schedule,
-    build_wideband_schedule,
-    compile_wideband_c_kernel,
     l2l_shift_mul_kernel,
     m2m_shift_accum_kernel,
+    make_wideband_poly_registry,
 )
 
 
@@ -346,8 +341,6 @@ _SPECS_3D: dict[str, tuple[Any, str]] = {
     "p2p_list1_helmholtz": (p2p_list1_helmholtz_3d_kernel, "li"),
     "p2p_list1_helmholtz_grad": (p2p_list1_helmholtz_grad_3d_kernel, "li"),
 }
-_WIDEBAND_3D_KERNELS: dict[str, Any] = {k: v[0] for k, v in _SPECS_3D.items()}
-_OUTER_LOOP_NAME_3D: dict[str, str] = {k: v[1] for k, v in _SPECS_3D.items()}
 _COMPLEX_3D_KINDS: frozenset[str] = frozenset(
     {"m2l_rokhlin", "m2m_high_shift_accum", "l2l_high_shift_mul"}
 )
@@ -373,38 +366,21 @@ def _specialize_wideband_3d_kernel(
     return kern.specialize(T_r3d=real_dt, is_real_k=bool(is_real_k))
 
 
-def _apply_wideband_3d_c_schedule(
-    sched: Schedule, kind: str, dtype_str: str, *, parallel: bool
-) -> Schedule:
-    """Apply checked CPU schedule (``split_complex`` + outer parallelism)."""
-    split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
-    return apply_wideband_c_schedule(
-        sched, _OUTER_LOOP_NAME_3D[kind], split_complex=split_c, parallel=parallel
-    )
-
-
-@lru_cache(maxsize=256)
-def wideband_3d_schedule(
-    kind: str, dtype_str: str = "<c16", *, target: str = "c",
-    parallel: bool = True, is_real_k: bool = True,
-) -> Schedule:
-    """Build a checked multi-target :class:`~loopty.Schedule` for 3D wideband FMM."""
-    kern = _specialize_wideband_3d_kernel(kind, dtype_str, is_real_k=is_real_k)
-    split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
-    return build_wideband_schedule(
-        kern, _OUTER_LOOP_NAME_3D[kind], split_complex=split_c,
-        target=target, parallel=parallel,
-    )
-
-
-@lru_cache(maxsize=256)
-def native_c_wideband_3d_kernel(
-    kind: str, dtype_str: str = "<c16", *, parallel: bool = True,
-    is_real_k: bool = True,
-) -> NativeCKernel:
-    """Compile and cache one Native-C 3D wideband Loopty kernel."""
-    kern = _specialize_wideband_3d_kernel(kind, dtype_str, is_real_k=is_real_k)
-    split_c = kind in _COMPLEX_3D_KINDS and np.dtype(dtype_str).kind == "c"
-    return compile_wideband_c_kernel(
-        kern, _OUTER_LOOP_NAME_3D[kind], split_complex=split_c, parallel=parallel
-    )
+(
+    _WIDEBAND_3D_KERNELS,
+    _OUTER_LOOP_NAME_3D,
+    _apply_wideband_3d_c_schedule,
+    wideband_3d_schedule,
+    native_c_wideband_3d_kernel,
+) = make_wideband_poly_registry(
+    _SPECS_3D,
+    _specialize_wideband_3d_kernel,
+    lambda kind, dt: (dt, kind in _COMPLEX_3D_KINDS and np.dtype(dt).kind == "c"),
+    maxsize=256,
+)
+wideband_3d_schedule.__doc__ = (
+    "Build a checked multi-target :class:`~loopty.Schedule` for 3D wideband FMM."
+)
+native_c_wideband_3d_kernel.__doc__ = (
+    "Compile and cache one Native-C 3D wideband Loopty kernel."
+)

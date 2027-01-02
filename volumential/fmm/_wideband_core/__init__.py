@@ -16,6 +16,7 @@ from ._poly_common import (
     compile_wideband_c_kernel,
     l2l_shift_mul_kernel,
     m2m_shift_accum_kernel,
+    make_wideband_poly_registry,
 )
 from ._runtime import (
     WIDEBAND_EXTRA_CFLAGS,
@@ -29,14 +30,18 @@ from ._runtime import (
 )
 from ._volume_adapter import WidebandVolumeFarFieldAdapterBase
 from .common import (
+    PeakByteTracker,
     WidebandDTypeLike,
     WidebandHelmholtzBase,
+    WidebandHelmholtzConfigBase,
     build_adaptive_tree_pair_dict,
     build_list1_csr,
+    build_optional_list1_csr,
     cast_contiguous,
     compute_bounding_box,
     finalize_direct_outputs,
     group_pairs_by_level_csr,
+    load_wideband_c_lib,
     make_readonly,
     normalize_dipoles_dim,
     normalize_points_dim,
@@ -45,14 +50,17 @@ from .common import (
     rows_view,
     run_direct_helmholtz_common,
     validate_wideband_config,
+    wideband_c_lib_available,
 )
 
 
 __all__ = [
     "WIDEBAND_EXTRA_CFLAGS",
+    "PeakByteTracker",
     "VerifiedLooptyManifest",
     "WidebandDTypeLike",
     "WidebandHelmholtzBase",
+    "WidebandHelmholtzConfigBase",
     "WidebandStageBundleBase",
     "WidebandVolumeFarFieldAdapterBase",
     "apply_num_threads",
@@ -60,6 +68,7 @@ __all__ = [
     "build_adaptive_tree_pair_dict",
     "build_fft_batch_schedule",
     "build_list1_csr",
+    "build_optional_list1_csr",
     "build_wideband_schedule",
     "cast_contiguous",
     "compile_wideband_c_kernel",
@@ -74,8 +83,10 @@ __all__ = [
     "group_pairs_by_level_csr",
     "l2l_shift_mul_kernel",
     "load_cached_wideband_bundle",
+    "load_wideband_c_lib",
     "m2m_shift_accum_kernel",
     "make_readonly",
+    "make_wideband_poly_registry",
     "normalize_dipoles_dim",
     "normalize_points_dim",
     "prepare_direct_inputs",
@@ -84,4 +95,5 @@ __all__ = [
     "run_direct_helmholtz_common",
     "run_fft_235_batch",
     "validate_wideband_config",
+    "wideband_c_lib_available",
 ]

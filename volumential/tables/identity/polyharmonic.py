@@ -367,66 +367,43 @@ class PowerSeriesAccuracyEstimate:
 
 
 def _normalize_power_guard_args(
-    dim: int,
-    kernel_type: str,
-    n_terms: int | None,
-    tol: float,
-    max_radius_factor: float | None,
-    dtype: Any,
+    dim: int, kernel_type: str, n_terms: int | None, tol: float,
+    max_radius_factor: float | None, dtype: Any,
 ) -> tuple[int, str, int, float, float, float]:
     """Validate shared inputs for unwindowed power-series accuracy guards."""
-    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+    if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or int(dim) not in (2, 3):  # noqa: E501
         raise ValueError(f"dim must be 2 or 3, got {dim!r}")
     dim_i = int(dim)
-    if dim_i not in (2, 3):
-        raise ValueError(f"dim must be 2 or 3, got {dim!r}")
-    if not isinstance(kernel_type, str):
-        raise ValueError(
-            f"kernel_type must be 'Helmholtz' or 'Yukawa', got {kernel_type!r}"
-        )
-    canonical = _SUPPORTED_POWER_SERIES_KERNELS.get(kernel_type.lower())
+    canonical = (
+        _SUPPORTED_POWER_SERIES_KERNELS.get(kernel_type.lower())
+        if isinstance(kernel_type, str) else None
+    )
     if canonical is None:
         raise ValueError(
             f"kernel_type must be 'Helmholtz' or 'Yukawa', got {kernel_type!r}"
         )
     if n_terms is None:
         n_t = HIGHEST_POWER + 2 if dim_i == 3 else HIGHEST_POWER // 2 + 1
-    else:
-        if isinstance(n_terms, bool) or not isinstance(
-            n_terms, (int, np.integer)
-        ):
-            raise ValueError(f"n_terms must be a positive int, got {n_terms!r}")
-        n_t = int(n_terms)
-        if n_t < 1:
-            raise ValueError(f"n_terms must be >= 1, got {n_terms!r}")
-    if isinstance(tol, bool) or not isinstance(tol, numbers.Real):
-        raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
-    tol_f = float(tol)
-    if not (math.isfinite(tol_f) and 0.0 < tol_f < 1.0):
+    elif isinstance(n_terms, bool) or not isinstance(n_terms, (int, np.integer)):
+        raise ValueError(f"n_terms must be a positive int, got {n_terms!r}")
+    elif (n_t := int(n_terms)) < 1:
+        raise ValueError(f"n_terms must be >= 1, got {n_terms!r}")
+    if isinstance(tol, bool) or not isinstance(tol, numbers.Real) or not (
+        math.isfinite(tol_f := float(tol)) and 0.0 < tol_f < 1.0
+    ):
         raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
     if max_radius_factor is None:
         rho = 2.0 * math.sqrt(float(dim_i))
-    else:
-        if isinstance(max_radius_factor, bool) or not isinstance(
-            max_radius_factor, numbers.Real
-        ):
-            raise ValueError(
-                "max_radius_factor must be finite positive, "
-                f"got {max_radius_factor!r}"
-            )
-        rho = float(max_radius_factor)
-        if not (math.isfinite(rho) and rho > 0.0):
-            raise ValueError(
-                "max_radius_factor must be finite positive, "
-                f"got {max_radius_factor!r}"
-            )
+    elif isinstance(max_radius_factor, bool) or not isinstance(
+        max_radius_factor, numbers.Real
+    ) or not (math.isfinite(rho := float(max_radius_factor)) and rho > 0.0):
+        raise ValueError(
+            f"max_radius_factor must be finite positive, got {max_radius_factor!r}"
+        )
     dt = np.dtype(dtype)
     if dt.kind not in ("f", "c"):
-        raise ValueError(
-            f"dtype must be floating or complex, got {dtype!r}"
-        )
-    eps = float(np.finfo(dt).eps)
-    return dim_i, canonical, n_t, tol_f, rho, eps
+        raise ValueError(f"dtype must be floating or complex, got {dtype!r}")
+    return dim_i, canonical, n_t, tol_f, rho, float(np.finfo(dt).eps)
 
 
 def _series_truncation_and_condition(
@@ -435,52 +412,24 @@ def _series_truncation_and_condition(
     """Compute overflow-free ``(truncation, condition)`` at argument ``z``."""
     if z == 0.0:
         return 0.0, 1.0
-    if dim == 3:
-        log_z = math.log(z)
-        inc_logs = [
-            n * log_z - math.lgamma(n + 1) for n in range(n_terms)
-        ]
-        if max(inc_logs) > _LOG_OVERFLOW_GUARD:
-            cond = math.inf
-        else:
-            cond = math.fsum(math.exp(v) for v in inc_logs)
-        n_peak = max(n_terms, math.floor(z))
-        peak_log = n_peak * log_z - math.lgamma(n_peak + 1)
-        if peak_log > _LOG_OVERFLOW_GUARD:
-            return math.inf, cond
-        trunc = 0.0
-        n = n_terms
-        while True:
-            lv = n * log_z - math.lgamma(n + 1)
-            term = math.exp(lv) if lv > -745.0 else 0.0
-            trunc += term
-            if n >= n_peak and (term == 0.0 or term <= 1e-17 * trunc):
-                break
-            n += 1
-        return trunc, cond
-
-    half_z = 0.5 * z
-    log_hz = math.log(half_z)
-    inc_logs = [
-        2.0 * (m * log_hz - math.lgamma(m + 1)) for m in range(n_terms)
-    ]
-    if max(inc_logs) > _LOG_OVERFLOW_GUARD:
-        cond = math.inf
-    else:
-        cond = math.fsum(math.exp(v) for v in inc_logs)
-    m_peak = max(n_terms, math.floor(half_z))
-    peak_log = 2.0 * (m_peak * log_hz - math.lgamma(m_peak + 1))
-    if peak_log > _LOG_OVERFLOW_GUARD:
+    arg, mult = (z, 1.0) if dim == 3 else (0.5 * z, 2.0)
+    log_a = math.log(arg)
+    inc_logs = [mult * (k * log_a - math.lgamma(k + 1)) for k in range(n_terms)]
+    cond = (
+        math.inf if max(inc_logs) > _LOG_OVERFLOW_GUARD
+        else math.fsum(math.exp(v) for v in inc_logs)
+    )
+    k_peak = max(n_terms, math.floor(arg))
+    if mult * (k_peak * log_a - math.lgamma(k_peak + 1)) > _LOG_OVERFLOW_GUARD:
         return math.inf, cond
-    trunc = 0.0
-    m = n_terms
+    trunc, k = 0.0, n_terms
     while True:
-        lv = 2.0 * (m * log_hz - math.lgamma(m + 1))
+        lv = mult * (k * log_a - math.lgamma(k + 1))
         term = math.exp(lv) if lv > -745.0 else 0.0
         trunc += term
-        if m >= m_peak and (term == 0.0 or term <= 1e-17 * trunc):
+        if k >= k_peak and (term == 0.0 or term <= 1e-17 * trunc):
             break
-        m += 1
+        k += 1
     return trunc, cond
 
 

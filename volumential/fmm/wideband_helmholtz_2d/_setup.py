@@ -11,7 +11,7 @@ import numpy as np
 from volumential.fmm._wideband_core import (
     WidebandHelmholtzBase,
     apply_num_threads,
-    build_list1_csr,
+    build_optional_list1_csr,
     cast_contiguous as _cast,
     group_pairs_by_level_csr,
     make_readonly as _make_readonly,
@@ -60,14 +60,14 @@ class _WidebandHelmholtz2DSetupBase(WidebandHelmholtzBase):
         tgt_start, tgt_end, is_leaf = self._tgt_start, self._tgt_end, self._is_leaf  # type: ignore[attr-defined]
         cx, cy = self._cx, self._cy  # type: ignore[attr-defined]
 
-        if self._config.include_near_field:
-            self._tgt_leaf_ids, self._l1_ptr, self._l1_src_boxes = build_list1_csr(
-                n_boxes, is_leaf, tgt_start, tgt_end, td["l1_t"], td["l1_s"]
-            )
-        else:
-            self._tgt_leaf_ids = np.empty(0, dtype=np.int32)
-            self._l1_ptr = np.zeros(1, dtype=np.int32)
-            self._l1_src_boxes = np.empty(0, dtype=np.int32)
+        (
+            self._tgt_leaf_ids,
+            self._l1_ptr,
+            self._l1_src_boxes,
+        ) = build_optional_list1_csr(
+            self._config.include_near_field,
+            n_boxes, is_leaf, tgt_start, tgt_end, td["l1_t"], td["l1_s"],
+        )
         self._l2_by_level: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         l2_t, l2_s = td["l2_t"], td["l2_s"]
         if l2_t.size > 0:

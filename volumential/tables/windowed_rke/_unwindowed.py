@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import numbers
 import pathlib
 import warnings
 from dataclasses import dataclass
@@ -29,6 +27,7 @@ from volumential.tables.windowed_rke._core import (
     RKEQuadratureError,
     RKEWindowConditioningError,
     _box_extent,
+    _channel_cache_file,
     _finalize_assembled_table,
     _load_channel_data,
     _RadialProfile,
@@ -103,20 +102,6 @@ class UnwindowedChoice:
     safety_factor: float = UNWINDOWED_SAFETY_FACTOR
 
 
-def _require_positive_real(name: str, value: Any) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
-        raise ValueError(
-            f"{name} must be a real number, got {value!r} ({type(value).__name__})"
-        )
-    try:
-        res = float(value)
-    except OverflowError:
-        res = math.inf
-    if not (math.isfinite(res) and res > 0.0):
-        raise ValueError(f"{name} must be finite and positive, got {value!r}")
-    return res
-
-
 def _require_kernel_type(kernel_type: Any) -> str:
     if isinstance(kernel_type, str) and kernel_type in ("Helmholtz", "Yukawa"):
         return kernel_type
@@ -142,7 +127,7 @@ def _validate_unwindowed_args(
 ) -> tuple[int, str, int, float]:
     return (
         _req_int("dim", dim, 2, 3), _require_kernel_type(kernel_type),
-        _req_int("q_order", q_order, 1), _require_positive_real("theta", theta),
+        _req_int("q_order", q_order, 1), _req_pos("theta", theta),
     )
 
 def _require_rule_range(dim: int, q_order: int, theta: float) -> None:
@@ -161,7 +146,7 @@ def _require_rule_range(dim: int, q_order: int, theta: float) -> None:
 def unwindowed_theta_limit(dim: int, tolerance: float) -> float:
     """Largest ``|parameter| * b`` assembled at *tolerance*; 0 if none is."""
     dim = _req_int("dim", dim, 2, 3)
-    tol = _require_positive_real("tolerance", tolerance)
+    tol = _req_pos("tolerance", tolerance)
     return max(
         (lim for t, lim in UNWINDOWED_THETA_LIMITS[dim] if t <= tol), default=0.0
     )
@@ -283,7 +268,7 @@ def choose_unwindowed_parameters(
     dim, kernel_type, q_order, theta = _validate_unwindowed_args(
         dim, kernel_type, q_order, theta
     )
-    tol = _require_positive_real("tolerance", tolerance)
+    tol = _req_pos("tolerance", tolerance)
     if tol < UNWINDOWED_SMALLEST_TOLERANCE:
         raise RKEParameterRangeError(
             f"tolerance {tol:.1e} is below {UNWINDOWED_SMALLEST_TOLERANCE:.0e}, "
@@ -392,12 +377,10 @@ def _build_or_load_power_term(
     cache_path: str | pathlib.Path, base: NearFieldInteractionTable,
     entry_ids: np.ndarray, name: str, *, force_recompute: bool = False,
 ) -> np.ndarray:
-    key = (
+    fpath = _channel_cache_file(
+        cache_path, "powers", "term",
         f"v{_POWER_CACHE_FORMAT_VERSION}|g{IDENTITY_GENERATOR_REVISION}|"
-        f"d{int(base.dim)}|q{int(base.quad_order)}|{name}"
-    )
-    fpath = pathlib.Path(f"{cache_path}.powers") / (
-        f"term_{hashlib.sha256(key.encode('ascii')).hexdigest()[:24]}.npz"
+        f"d{int(base.dim)}|q{int(base.quad_order)}|{name}",
     )
     if not force_recompute and (
         saved := _load_channel_data(fpath, entry_ids, 1)
@@ -618,6 +601,7 @@ def unwindowed_table_provenance(certificate: Mapping[str, Any]) -> dict[str, Any
 def _finalize_unit_values(
     base: NearFieldInteractionTable, ids: np.ndarray, uvals: np.ndarray,
     kernel_type: str, parameter: float, extent: float, level: int,
+    cert: Mapping[str, Any] | None = None,
 ) -> NearFieldInteractionTable:
     yuk = kernel_type == "Yukawa"
     vals = extent * extent * (np.real(uvals) if yuk else uvals)
@@ -628,6 +612,9 @@ def _finalize_unit_values(
     )
     tbl._table_cache_request_kernel_type = kernel_type  # type: ignore[attr-defined]
     tbl._table_kernel_parameters = {"lam" if yuk else "k": parameter}  # type: ignore[attr-defined]
+    if cert is not None:
+        for k, v in unwindowed_table_provenance(cert).items():
+            setattr(tbl, f"provenance_{k}", v)
     return tbl
 
 
@@ -726,7 +713,6 @@ def assemble_unwindowed_parameterized_table(
     if ap is not None and not math.isfinite(ap):
         ap = None
     area = ext * ext
-    tbl = _finalize_unit_values(base, ids, res.values, kernel_type, param, ext, lvl)
     cert = {
         "method": UNWINDOWED_PROVENANCE_METHOD, "kernel_type": kernel_type,
         "parameter": param, "theta": theta, "theta_limit": limit, "tolerance": tol,
@@ -747,6 +733,7 @@ def assemble_unwindowed_parameterized_table(
         "assembled_max_abs_imag": float(area * np.max(np.abs(np.imag(res.values)))),
         "channel_builder": "identity",
     }
-    for k, v in unwindowed_table_provenance(cert).items():
-        setattr(tbl, f"provenance_{k}", v)
+    tbl = _finalize_unit_values(
+        base, ids, res.values, kernel_type, param, ext, lvl, cert
+    )
     return tbl, cert

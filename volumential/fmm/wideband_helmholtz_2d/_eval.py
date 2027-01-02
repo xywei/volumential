@@ -14,7 +14,7 @@ from volumential.fmm._wideband_2d_kernels import (
     WATSON_WE,
     native_c_wideband_2d_kernel,
 )
-from volumential.fmm._wideband_core import distinct_grad_buffers
+from volumential.fmm._wideband_core import PeakByteTracker, distinct_grad_buffers
 from volumential.fmm.wideband_helmholtz_2d.specs import (
     _SIG_CHUNK_BYTES,
     _rows,
@@ -63,17 +63,9 @@ def _run_far_field_2d(
 ) -> tuple[float, float, float, float, float, float, float, int]:
     """Streaming 100%-Loopty upward, M2L, List-3/4, downward, and L2P pass for 2D."""
     p2m_s = upward_s = m2l_s = downward_s = l2p_s = list3_s = list4_s = 0.0
-    peak_bytes = cur_bytes = 0
+    mem = PeakByteTracker()
+    _add, _sub = mem.add, mem.sub
     rdt, c_str, item_c = solver._rdt, solver._c_str, 2 * solver._rdt.itemsize
-
-    def _add(nb: int) -> None:
-        nonlocal cur_bytes, peak_bytes
-        cur_bytes += nb
-        peak_bytes = max(peak_bytes, cur_bytes)
-
-    def _sub(nb: int) -> None:
-        nonlocal cur_bytes
-        cur_bytes = max(0, cur_bytes - nb)
 
     gxr_b, gxi_b, gyr_b, gyi_b = distinct_grad_buffers(
         2, pg, rdt, gx_r, gx_i, gy_r, gy_i
@@ -367,4 +359,4 @@ def _run_far_field_2d(
         del l_r_map[ell], l_i_map[ell]
         _sub(n_lvl * nterms * item_c)
 
-    return p2m_s, upward_s, m2l_s, downward_s, l2p_s, list3_s, list4_s, peak_bytes
+    return p2m_s, upward_s, m2l_s, downward_s, l2p_s, list3_s, list4_s, mem.peak

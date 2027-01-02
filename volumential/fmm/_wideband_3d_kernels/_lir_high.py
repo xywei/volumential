@@ -44,40 +44,33 @@ _AspP, _ArowP = _A[_Ftp, _Fpp, _R], _A[_Fpp, _R]
 
 
 @kernel(non_polyhedral=True)
-def _fft_shift_parent_3d_sub(
-    oct_i: _I, sh_r: _A8sh, sh_i: _A8sh,
+def _azimuthal_fft_shift_3d_sub(
+    oct_i: _I, sign: _I, shift_first: _I, sh_r: _A8sh, sh_i: _A8sh,
     spec_r: _AspP, spec_i: _AspP, row_r: _ArowP, row_i: _ArowP,
     tmp_r: _ArowP, tmp_i: _ArowP,
 ):
-    """Inverse azimuthal FFT + child phase shift in-place on ``spec``."""
+    """In-place azimuthal FFT and octant phase shift on ``spec`` (either order)."""
     for it in Fin[_n_th_p_hi]:
-        fft_235_row_sub(
-            _n_ph_p_hi, spec_r[it, :], spec_i[it, :], row_r, row_i, tmp_r, tmp_i, 1
-        )
-        for q in Fin[_n_ph_p_hi]:
-            xr, xi = row_r[q], row_i[q]
-            sr, si = sh_r[oct_i, it, q], sh_i[oct_i, it, q]
-            spec_r[it, q] = xr * sr - xi * si
-            spec_i[it, q] = xr * si + xi * sr
-
-
-@kernel(non_polyhedral=True)
-def _shift_fft_parent_3d_sub(
-    oct_i: _I, sign: _I, sh_r: _A8sh, sh_i: _A8sh,
-    row_r: _ArowP, row_i: _ArowP, tmp_r: _ArowP, tmp_i: _ArowP,
-    spec_r: _AspP, spec_i: _AspP,
-):
-    """Apply child downward phase shift in-place on ``spec`` and azimuthal FFT."""
-    for it in Fin[_n_th_p_hi]:
-        for q in Fin[_n_ph_p_hi]:
-            gr, gi = spec_r[it, q], spec_i[it, q]
-            sr, si = sh_r[oct_i, it, q], sh_i[oct_i, it, q]
-            row_r[q] = gr * sr - gi * si
-            row_i[q] = gr * si + gi * sr
-        fft_235_row_sub(
-            _n_ph_p_hi, row_r, row_i, spec_r[it, :], spec_i[it, :],
-            tmp_r, tmp_i, sign,
-        )
+        if shift_first != 0:
+            for q in Fin[_n_ph_p_hi]:
+                gr, gi = spec_r[it, q], spec_i[it, q]
+                sr, si = sh_r[oct_i, it, q], sh_i[oct_i, it, q]
+                row_r[q] = gr * sr - gi * si
+                row_i[q] = gr * si + gi * sr
+            fft_235_row_sub(
+                _n_ph_p_hi, row_r, row_i, spec_r[it, :], spec_i[it, :],
+                tmp_r, tmp_i, sign,
+            )
+        else:
+            fft_235_row_sub(
+                _n_ph_p_hi, spec_r[it, :], spec_i[it, :],
+                row_r, row_i, tmp_r, tmp_i, sign,
+            )
+            for q in Fin[_n_ph_p_hi]:
+                xr, xi = row_r[q], row_i[q]
+                sr, si = sh_r[oct_i, it, q], sh_i[oct_i, it, q]
+                spec_r[it, q] = xr * sr - xi * si
+                spec_i[it, q] = xr * si + xi * sr
 
 
 @kernel(non_polyhedral=True)
@@ -158,8 +151,9 @@ def eval_m2m_high_3d_lir(
             _polar_transfer_3d_sub(
                 l_c, inv_nph_c, i_even, i_odd, spec_c_r, spec_c_i, spec_p_r, spec_p_i
             )
-            _fft_shift_parent_3d_sub(
-                oct_i, sh_r, sh_i, spec_p_r, spec_p_i, row_r, row_i, tmp_p_r, tmp_p_i
+            _azimuthal_fft_shift_3d_sub(
+                oct_i, 1, 0, sh_r, sh_i, spec_p_r, spec_p_i,
+                row_r, row_i, tmp_p_r, tmp_p_i,
             )
             for it in Fin[_n_th_p_hi]:
                 for q in Fin[_n_ph_p_hi]:
@@ -194,9 +188,9 @@ def eval_l2l_high_3d_lir(
             for q in Fin[_n_ph_p_hi]:
                 spec_p_r[it, q] = float(gp_r[ploc, it, q])
                 spec_p_i[it, q] = float(gp_i[ploc, it, q])
-        _shift_fft_parent_3d_sub(
-            child_oct[ci], 1, sh_r, sh_i, row_p_r, row_p_i,
-            tmp_p_r, tmp_p_i, spec_p_r, spec_p_i,
+        _azimuthal_fft_shift_3d_sub(
+            child_oct[ci], 1, 1, sh_r, sh_i, spec_p_r, spec_p_i,
+            row_p_r, row_p_i, tmp_p_r, tmp_p_i,
         )
         _polar_transfer_3d_sub(
             l_c, 1.0, an_even, an_odd, spec_p_r, spec_p_i, spec_c_r, spec_c_i
@@ -256,8 +250,9 @@ def eval_low_to_high_m2m_3d_lir(
                     spec_p_i[i, bp] += ev_i + od_i
                     spec_p_r[_n_th_p_hi - 1 - i, bp] += ev_r - od_r
                     spec_p_i[_n_th_p_hi - 1 - i, bp] += ev_i - od_i
-            _fft_shift_parent_3d_sub(
-                oct_i, sh_r, sh_i, spec_p_r, spec_p_i, row_r, row_i, tmp_r, tmp_i
+            _azimuthal_fft_shift_3d_sub(
+                oct_i, 1, 0, sh_r, sh_i, spec_p_r, spec_p_i,
+                row_r, row_i, tmp_r, tmp_i,
             )
             for it in Fin[_n_th_p_hi]:
                 for q in Fin[_n_ph_p_hi]:
@@ -291,9 +286,9 @@ def eval_high_to_low_l2l_3d_lir(
             for q in Fin[_n_ph_p_hi]:
                 spec_p_r[it, q] = float(gp_r[ploc, it, q])
                 spec_p_i[it, q] = float(gp_i[ploc, it, q])
-        _shift_fft_parent_3d_sub(
-            child_oct[ci], -1, sh_r, sh_i, row_r, row_i,
-            tmp_r, tmp_i, spec_p_r, spec_p_i,
+        _azimuthal_fft_shift_3d_sub(
+            child_oct[ci], -1, 1, sh_r, sh_i, spec_p_r, spec_p_i,
+            row_r, row_i, tmp_r, tmp_i,
         )
         for m in range(-p_c, p_c + 1):
             am = -m if m < 0 else m
@@ -344,15 +339,6 @@ def _eval_sph_hankel1_up_3d(
 
 
 @kernel(non_polyhedral=True)
-def _init_clenshaw_ab_3d_sub(l_eff: _I, n_ell: _I, ar: _Ael, br: _Ael):
-    """Initialize reversed Legendre recurrence coefficients ``(ar, br)``."""
-    for idx in range(n_ell):
-        ell = l_eff - idx
-        ar[idx] = float(2 * ell + 1) / float(ell + 1)
-        br[idx] = float(ell + 1) / float(ell + 2)
-
-
-@kernel(non_polyhedral=True)
 def _fill_clenshaw_hankel_coeffs_3d_sub(
     l_eff: _I, n_ell: _I, ikr: _R, iki: _R,
     hr: _Ael, hi: _Ael, cr: _Ael, ci: _Ael,
@@ -370,23 +356,6 @@ def _fill_clenshaw_hankel_coeffs_3d_sub(
             pr_, pi_h = hi[ell], -hr[ell]
         cr[idx] = w_ * (ikr * pr_ - iki * pi_h)
         ci[idx] = w_ * (ikr * pi_h + iki * pr_)
-
-
-@kernel(non_polyhedral=True)
-def _clenshaw_eval_3d_sub(
-    n_ell: _I, mu: _R, ar: _Ael, br: _Ael, cr: _Ael, ci: _Ael,
-    out2: _A[_F[2], _R],
-):
-    """Evaluate complex Legendre Clenshaw sum into ``out2[0..1]``."""
-    b1r, b1i, b2r, b2i = 0.0, 0.0, 0.0, 0.0
-    for idx in range(n_ell):
-        am, bv = ar[idx] * mu, br[idx]
-        b0r = cr[idx] + am * b1r - bv * b2r
-        b0i = ci[idx] + am * b1i - bv * b2i
-        b2r, b2i = b1r, b1i
-        b1r, b1i = b0r, b0i
-    out2[0] = b1r
-    out2[1] = b1i
 
 
 @kernel(non_polyhedral=True)
@@ -417,8 +386,10 @@ def eval_list3_high_3d_lir(
         ar = local_scratch((n_ell,), _R, init=0.0)
         br = local_scratch((n_ell,), _R, init=0.0)
         acc8 = local_scratch((8,), _R, init=None)
-        cl2 = local_scratch((2,), _R, init=0.0)
-        _init_clenshaw_ab_3d_sub(l_eff, n_ell, ar, br)
+        for idx in range(n_ell):
+            ell = l_eff - idx
+            ar[idx] = float(2 * ell + 1) / float(ell + 1)
+            br[idx] = float(ell + 1) / float(ell + 2)
         for e in range(p0, p1):
             sb, sloc = l3_src_box_ids[e], l3_src_loc_ids[e]
             bx, by, bz = float(cx[sb]), float(cy[sb]), float(cz[sb])
@@ -457,8 +428,13 @@ def eval_list3_high_3d_lir(
                     dxh, dyh, dzh = dx * inv_d, dy * inv_d, dz * inv_d
                     for d in Fin[_n_dir_hi]:
                         mu = dir_x[d] * dxh + dir_y[d] * dyh + dir_z[d] * dzh
-                        _clenshaw_eval_3d_sub(n_ell, mu, ar, br, cr, ci, cl2)
-                        b1r, b1i, wt = cl2[0], cl2[1], weights[d]
+                        b1r, b1i, b2r, b2i = 0.0, 0.0, 0.0, 0.0
+                        for idx in range(n_ell):
+                            am, bv = ar[idx] * mu, br[idx]
+                            b0r = cr[idx] + am * b1r - bv * b2r
+                            b0i = ci[idx] + am * b1i - bv * b2i
+                            b2r, b2i, b1r, b1i = b1r, b1i, b0r, b0i
+                        wt = weights[d]
                         fsr_d, fsi_d = float(f_r[sloc, d]), float(f_i[sloc, d])
                         vr = wt * (b1r * fsr_d - b1i * fsi_d)
                         vi = wt * (b1r * fsi_d + b1i * fsr_d)
@@ -513,8 +489,10 @@ def eval_list4_high_3d_lir(
         ar = local_scratch((n_ell,), _R, init=0.0)
         br = local_scratch((n_ell,), _R, init=0.0)
         acc8 = local_scratch((8,), _R, init=None)
-        cl2 = local_scratch((2,), _R, init=0.0)
-        _init_clenshaw_ab_3d_sub(l_eff, n_ell, ar, br)
+        for idx in range(n_ell):
+            ell = l_eff - idx
+            ar[idx] = float(2 * ell + 1) / float(ell + 1)
+            br[idx] = float(ell + 1) / float(ell + 2)
         for e in range(p0, p1):
             sb = l4_src_box_ids[e]
             for j in range(src_start[sb], src_end[sb]):
@@ -560,8 +538,13 @@ def eval_list4_high_3d_lir(
                 dxh, dyh, dzh = dx * inv_d, dy * inv_d, dz * inv_d
                 for d in Fin[_n_dir_hi]:
                     mu = dir_x[d] * dxh + dir_y[d] * dyh + dir_z[d] * dzh
-                    _clenshaw_eval_3d_sub(n_ell, mu, ar, br, cr, ci, cl2)
-                    b1r, b1i, wr, wi = cl2[0], cl2[1], qr, qi
+                    b1r, b1i, b2r, b2i = 0.0, 0.0, 0.0, 0.0
+                    for idx in range(n_ell):
+                        am, bv = ar[idx] * mu, br[idx]
+                        b0r = cr[idx] + am * b1r - bv * b2r
+                        b0i = ci[idx] + am * b1i - bv * b2i
+                        b2r, b2i, b1r, b1i = b1r, b1i, b0r, b0i
+                    wr, wi = qr, qi
                     if has_dip != 0:
                         sdp_r = dir_x[d] * x0 + dir_y[d] * y0 + dir_z[d] * z0
                         sdp_i = dir_x[d] * x1 + dir_y[d] * y1 + dir_z[d] * z1

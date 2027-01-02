@@ -10,11 +10,14 @@ from typing import Any, Literal
 import numpy as np
 
 from volumential.fmm._wideband_core import (
+    WidebandHelmholtzConfigBase,
     build_adaptive_tree_pair_dict,
+    load_wideband_c_lib,
     normalize_dipoles_dim,
     normalize_points_dim,
     rows_view as _rows,  # noqa: F401
     validate_wideband_config,
+    wideband_c_lib_available,
 )
 
 
@@ -30,6 +33,7 @@ _DUMMY_F64.setflags(write=False)
 _DUMMY_I32.setflags(write=False)
 ROKHLIN_TILE_WIDTH: int = 64
 _F64_3D: np.dtype[Any] = np.dtype(np.float64)
+_WB3_KERNELS_MOD = "volumential.fmm._wideband_3d_kernels"
 
 
 def native_c_wideband_3d_kernel(
@@ -46,24 +50,16 @@ def native_c_wideband_3d_kernel(
 
 def _load_c_lib(real_dtype_str: str = "<f8") -> Any | None:
     """Compile (cached) and load the 100%-Loopty 3D wideband StageBundle."""
-    try:
-        from volumential.fmm._wideband_3d_kernels import (
-            load_wideband_3d_aot_helpers,
-        )
-    except ImportError:
-        return None
-    return load_wideband_3d_aot_helpers(real_dtype_str)
+    return load_wideband_c_lib(
+        _WB3_KERNELS_MOD, "load_wideband_3d_aot_helpers", real_dtype_str
+    )
 
 
 def wideband_helmholtz_3d_c_available() -> bool:
     """Return ``True`` if the compiled Loopty 3D wideband backend works."""
-    try:
-        from volumential.fmm._wideband_3d_kernels import (
-            wideband_3d_aot_helpers_available,
-        )
-    except ImportError:
-        return False
-    return wideband_3d_aot_helpers_available()
+    return wideband_c_lib_available(
+        _WB3_KERNELS_MOD, "wideband_3d_aot_helpers_available"
+    )
 
 
 @dataclass
@@ -144,20 +140,12 @@ def _build_octree_and_lists_numpy(
 
 
 @dataclass(frozen=True)
-class WidebandHelmholtz3DConfig:
+class WidebandHelmholtz3DConfig(WidebandHelmholtzConfigBase):
     """Configuration for :class:`WidebandHelmholtz3DFMM`."""
 
-    k: complex = 1.0
-    tol: float = 1e-6
-    ncrit: int | None = None
     max_level: int = 20
     normalization: Helmholtz3DNormalization = "green"
-    crossover_kh: float | None = None
-    use_native_c: bool = True
-    num_threads: int | None = None
     points_layout: PointsLayout3D = "auto"
-    dtype: np.dtype[Any] | type | str = "complex128"
-    include_near_field: bool = True
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""

@@ -210,9 +210,11 @@ def build_list1_implicit_bd_plan(
             return None
         p_csgn, mat_off, n_orb = np.ones(n_pairs, dtype=np.float64), 0, (7 if d == 2 else 10)
 
-    p_tlev = np.clip(s_levs - table_starting_level, 0, n_tables - 1).astype(np.int32) if per_level_tables else np.zeros(n_pairs, dtype=np.int32)
-    p_mid = (mat_off + p_tlev * n_orb + p_orb).astype(np.int32)
-    p_sc = p_csgn if scaling_power == 0 else ((s_ext / float(table_root_extent)) ** scaling_power) * p_csgn
+    p_mid, p_sc = _o._compute_pair_mat_and_scale(
+        s_levs, s_ext, p_orb, p_csgn, mat_off=mat_off, n_orbits=n_orb,
+        table_root_extent=table_root_extent, table_starting_level=table_starting_level,
+        scaling_power=scaling_power, per_level_tables=per_level_tables, n_tables=n_tables,
+    )
     csr_dev, sbox_d, mat_d, bc_d, scale_d, disp_d, _ = _upload_sorted_csr_pairs(
         queue, geom, box_levels, p_tgt, geom["box_to_active"][p_sbox].astype(np.int32),
         p_mid, p_bc, np.uint8, p_sc, root_extent, table_root_extent, has_log_disp,
@@ -300,14 +302,20 @@ def _get_or_build_list1_gpu_plan(
     return plan._gpu_plan_cache[ctx]
 
 
-def _record_wrangler_executor(wrangler: Any, ctx: cl.Context, key: tuple[Any, ...], sched: Schedule) -> None:
-    """Record a launched schedule's compiled handle on *wrangler* for inspection."""
-    if wrangler is None:
-        return
+def _wrangler_exec_cache(wrangler: Any) -> dict[Any, Any]:
+    """Return (creating if needed) ``wrangler._list1_canon_executors``."""
     cache = getattr(wrangler, "_list1_canon_executors", None)
     if cache is None:
         cache = {}
         wrangler._list1_canon_executors = cache
+    return cache
+
+
+def _record_wrangler_executor(wrangler: Any, ctx: cl.Context, key: tuple[Any, ...], sched: Schedule) -> None:
+    """Record a launched schedule's compiled handle on *wrangler* for inspection."""
+    if wrangler is None:
+        return
+    cache = _wrangler_exec_cache(wrangler)
     if key not in cache or cache[key].context != ctx:
         cache[key] = sched.compiled(ctx)
 
@@ -515,6 +523,23 @@ def execute_list1_loopy(
     )
 
 
+def _implicit_bd_launch_kwargs(
+    plan: List1ImplicitBdCSRPlan, mats_dev: Any, d: int, q_val: int,
+    pair_sbox_rows: Any, mode_dev: Any, out_dev: Any,
+) -> dict[str, Any]:
+    """Build shared tensor-reshaped kwargs for single/batch implicit-``B_d`` kernels."""
+    return {
+        "canon_mats": mats_dev.reshape((int(mats_dev.shape[0]), *([q_val] * (2 * d)))),
+        "mode_coefs": mode_dev, "result": out_dev,
+        "box_gather_idx": plan.box_gather_idx_dev.reshape((plan.n_active_boxes, *([q_val] * d))),
+        "target_gather_idx": plan.target_gather_idx_dev.reshape((plan.n_tboxes, *([q_val] * d))),
+        "pair_sbox": pair_sbox_rows,
+        "pair_mat_id": Rows(plan.pair_mat_id_dev, offsets=plan.csr_starts_dev),
+        "pair_b_code": Rows(plan.pair_b_code_dev, offsets=plan.csr_starts_dev),
+        "pair_scale": Rows(plan.pair_scale_dev, offsets=plan.csr_starts_dev),
+    }
+
+
 def execute_list1_implicit_bd(
     *, queue: cl.CommandQueue, orbit_dev: ImplicitBdOrbitDeviceData, plan: List1ImplicitBdCSRPlan,
     mode_coefs, out_pot, transform: str = "auto", accumulate: bool = False,
@@ -536,13 +561,7 @@ def execute_list1_implicit_bd(
         )
         evt = _launch_checked(
             sched, queue, None, ("box_gather_idx", "target_gather_idx", "pair_sbox", "pair_mat_id"),
-            canon_mats=mats_dev.reshape((int(mats_dev.shape[0]), *([q_val] * (2 * d)))),
-            mode_coefs=c["mode_dev"], result=c["out_dev"],
-            box_gather_idx=plan.box_gather_idx_dev.reshape((plan.n_active_boxes, *([q_val] * d))),
-            target_gather_idx=plan.target_gather_idx_dev.reshape((plan.n_tboxes, *([q_val] * d))),
-            pair_sbox=pair_sbox_rows, pair_mat_id=Rows(plan.pair_mat_id_dev, offsets=plan.csr_starts_dev),
-            pair_b_code=Rows(plan.pair_b_code_dev, offsets=plan.csr_starts_dev),
-            pair_scale=Rows(plan.pair_scale_dev, offsets=plan.csr_starts_dev),
+            **_implicit_bd_launch_kwargs(plan, mats_dev, d, q_val, pair_sbox_rows, c["mode_dev"], c["out_dev"]),
         )
         return evt, tf, 0, 1
 
@@ -694,15 +713,7 @@ def execute_list1_implicit_bd_batch(
             queue, c["n_rhs_val"], c["tile_k_main"],
             lambda tk: sched_fn(q_val, c["tf"], tk, c["wg_sz"], coef_dtype=c["c_dt"], mat_dtype=c["m_dt"], res_dtype=c["r_dt"], work_dtype=c["w_dt"], accumulate=c["acc_flag"], transposed=c["use_t"]),
             evt, ("box_gather_idx", "target_gather_idx", "pair_sbox", "pair_mat_id"),
-            {
-                "canon_mats": mats_dev.reshape((int(mats_dev.shape[0]), *([q_val] * (2 * d)))),
-                "mode_coefs": c["mode_kn_dev"], "result": c["out_kn_dev"],
-                "box_gather_idx": plan.box_gather_idx_dev.reshape((plan.n_active_boxes, *([q_val] * d))),
-                "target_gather_idx": plan.target_gather_idx_dev.reshape((plan.n_tboxes, *([q_val] * d))),
-                "pair_sbox": pair_sbox_rows, "pair_mat_id": Rows(plan.pair_mat_id_dev, offsets=plan.csr_starts_dev),
-                "pair_b_code": Rows(plan.pair_b_code_dev, offsets=plan.csr_starts_dev),
-                "pair_scale": Rows(plan.pair_scale_dev, offsets=plan.csr_starts_dev),
-            },
+            _implicit_bd_launch_kwargs(plan, mats_dev, d, q_val, pair_sbox_rows, c["mode_kn_dev"], c["out_kn_dev"]),
         )
 
     return _run_batch_csr_driver(
@@ -887,11 +898,7 @@ def _run_host_plan_dispatch(
     n_tboxes: int, n_q: int, mode_coefs: Any, out_pot: Any, apply_fn: Callable[[np.ndarray, np.ndarray], Any],
 ) -> tuple[Any, Any]:
     """Record *host_plan* on *wrangler*, run on host arrays, and sync back to device."""
-    executors = getattr(wrangler, "_list1_canon_executors", None)
-    if executors is None:
-        executors = {}
-        wrangler._list1_canon_executors = executors
-    executors[exec_key] = host_plan
+    _wrangler_exec_cache(wrangler)[exec_key] = host_plan
     mode_coefs_h = np.asarray(_dev.to_host(queue, mode_coefs))
     out_is_host = isinstance(out_pot, np.ndarray)
     out_h = out_pot if out_is_host else (np.empty(out_pot.shape, dtype=out_pot.dtype) if n_tboxes * n_q == out_pot.size else np.asarray(out_pot.get(queue=queue)))

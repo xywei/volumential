@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import pathlib
 from dataclasses import dataclass
@@ -20,10 +19,12 @@ from volumential.tables.windowed_rke._core import (
     RKEParameterRangeError,
     _box_extent,
     _build_radial_ppoly,
+    _channel_cache_file,
     _load_channel_data,
     _RadialProfile,
     _real_parameter_unit_kernel,
     _req_int,
+    _req_pos,
     _smooth_remainder_entry_values,
     _store_channel_data,
 )
@@ -34,14 +35,12 @@ from volumential.tables.windowed_rke._unwindowed import (
     _entry_targets,
     _finalize_unit_values,
     _require_kernel_type,
-    _require_positive_real,
     _term_name,
     _unit_gl,
     _unit_skeleton,
     _validate_unwindowed_args,
     unwindowed_coefficients,
     unwindowed_remainder_profile,
-    unwindowed_table_provenance,
 )
 
 
@@ -352,9 +351,9 @@ def reduced_degree(q_order: int, lowest_order: int) -> int:
 def _cache_file(
     cache_path: str | pathlib.Path, kind: str, key: str
 ) -> pathlib.Path:
-    raw = f"v{_REDUCED_POWER_FORMAT_VERSION}|{kind}|{key}".encode("ascii")
-    dig = hashlib.sha256(raw).hexdigest()[:24]
-    return pathlib.Path(f"{cache_path}.powers") / f"{kind}_{dig}.npz"
+    return _channel_cache_file(
+        cache_path, "powers", kind, f"v{_REDUCED_POWER_FORMAT_VERSION}|{kind}|{key}"
+    )
 
 
 def load_or_build_reduced_powers(
@@ -617,7 +616,7 @@ def choose_unwindowed_per_target_parameters(
     dim, kernel_type, q_order, theta = _validate_unwindowed_args(
         dim, kernel_type, q_order, theta
     )
-    tol = _require_positive_real("tolerance", tolerance)
+    tol = _req_pos("tolerance", tolerance)
     if tol < UNWINDOWED_PER_TARGET_SMALLEST_TOLERANCE:
         raise RKEParameterRangeError(
             f"tolerance {tol:.1e} is below "
@@ -780,7 +779,7 @@ def assemble_unwindowed_per_target_table(
     dim, q_order = _req_int("dim", dim, 2, 3), _req_int("q_order", q_order, 1)
     kernel_type = _require_kernel_type(kernel_type)
     lvl = _req_int("source_box_level", source_box_level, 0)
-    param = _require_positive_real("parameter", parameter)
+    param = _req_pos("parameter", parameter)
     ext = _box_extent(root_extent, lvl)
     choice = choose_unwindowed_per_target_parameters(
         dim, kernel_type, q_order, param * ext, tolerance
@@ -826,9 +825,6 @@ def assemble_unwindowed_per_target_table(
     if not np.all(np.isfinite(uvals)):
         raise RuntimeError("unwindowed assembly produced non-finite entries")
     largest = max(float(np.max(np.abs(uvals))), 1.0e-300)
-    tbl = _finalize_unit_values(
-        entries.base, entries.ids, uvals, kernel_type, param, ext, lvl
-    )
     cert = {
         "method": UNWINDOWED_PER_TARGET_PROVENANCE_METHOD,
         "kernel_type": kernel_type, "parameter": param, "theta": choice.theta,
@@ -849,6 +845,7 @@ def assemble_unwindowed_per_target_table(
         ),
         "channel_builder": "identity",
     }
-    for k, v in unwindowed_table_provenance(cert).items():
-        setattr(tbl, f"provenance_{k}", v)
+    tbl = _finalize_unit_values(
+        entries.base, entries.ids, uvals, kernel_type, param, ext, lvl, cert
+    )
     return tbl, cert

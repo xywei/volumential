@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import numbers
 import os
 import sys
 import tempfile
@@ -76,11 +77,22 @@ def _req_int(
     return ival
 
 def _req_pos(name: str, value: Any) -> float:
-    if isinstance(value, (bool, np.bool_)) or not (
-        np.isfinite(f := float(value)) and f > 0.0
-    ):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be finite positive real, got {value!r}")
+    try:
+        f = float(value)
+    except OverflowError:
+        f = float("inf")
+    if not (np.isfinite(f) and f > 0.0):
         raise ValueError(f"{name} must be finite positive, got {value!r}")
     return f
+
+
+def _channel_cache_file(
+    cache_path: str | Path, subdir: str, prefix: str, key: str
+) -> Path:
+    dig = hashlib.sha256(key.encode("ascii")).hexdigest()[:24]
+    return Path(f"{cache_path}.{subdir}") / f"{prefix}_{dig}.npz"
 
 def _box_extent(root_extent: float, source_box_level: int) -> float:
     return _req_pos("box_extent", float(root_extent) * 0.5**source_box_level)
@@ -703,12 +715,11 @@ def _build_or_load_channel_family(
     base.source_box_level, base.window_theta, base.channel_index = lvl, w_th, 0
     ids, groups = _entry_groups(base)
     sfx = "" if d_axis is None else f"|da{int(d_axis)}"
-    key = (
+    fpath = _channel_cache_file(
+        cache_path, "windowed", "family",
         f"v{_CHANNEL_CACHE_FORMAT_VERSION}|d{dim}|q{q}|l{lvl}|"
-        f"r{float(root_ext):.17g}|t{float(w_th):.17g}|p{p_s}|h{h_ord}{sfx}"
+        f"r{float(root_ext):.17g}|t{float(w_th):.17g}|p{p_s}|h{h_ord}{sfx}",
     )
-    dig = hashlib.sha256(key.encode("ascii")).hexdigest()[:24]
-    fpath = Path(f"{cache_path}.windowed") / f"family_{dig}.npz"
     if not force and (sd := _load_channel_data(fpath, ids, p_s)) is not None:
         return base, ids, sd
     keys = list(groups)
@@ -1004,7 +1015,7 @@ def _assemble_unit(
 ) -> tuple[NearFieldInteractionTable, dict[str, Any]]:
     p_s = _req_int("p_star", p_s, 1)
     mc, z_u = _req_pos("max_condition", mc), _req_zeta(z_u)
-    ext = _req_pos("box_extent", float(root_ext) * 0.5**lvl)
+    ext = _box_extent(root_ext, lvl)
     th_a = float(np.sqrt(abs(z_u)))
     w_th = resolve_window_theta(th_a, w_th_in, dim=dim)
     sq = (
@@ -1088,7 +1099,7 @@ def assemble_windowed_parameterized_table(
         raise NotImplementedError("windowed RKE supports Helmholtz and Yukawa")
     lvl = _req_int("source_box_level", source_box_level, 0)
     param = _req_pos("parameter", parameter)
-    th = param * _req_pos("box_extent", float(root_extent) * 0.5**lvl)
+    th = param * _box_extent(root_extent, lvl)
     w_th = resolve_window_theta(th, window_theta, dim=dim)
     sgn = 1.0 if fam == "Yukawa" else -1.0
     try:
@@ -1120,7 +1131,7 @@ def assemble_windowed_damped_table(
     dim, q_order = _req_int("dim", dim, 2, 3), _req_int("q_order", q_order, 1)
     da, dk = _req_deriv(dim, deriv_axis, deriv_kind)
     lvl, zc = _req_int("source_box_level", source_box_level, 0), _req_zeta(zeta)
-    zu = zc * (_req_pos("box_extent", float(root_extent) * 0.5**lvl) ** 2)
+    zu = zc * (_box_extent(root_extent, lvl) ** 2)
     tbl, cert = _assemble_unit(
         cache_path, dim, q_order, zu,
         _radial_kernel(dim, "Damped", zu, da is not None), zc, np.complex128,
