@@ -192,8 +192,7 @@ class NearFieldManager:
             ),
         )
         disk = ProjectedTableCache(use_projected_cache=True)
-        cached = disk.load(pt_key)
-        if cached is not None:
+        if (cached := disk.load(pt_key)) is not None:
             with contextlib.suppress(KeyError, ValueError, TypeError):
                 return List1FactoredTable.from_projected_payload(cfg, cached)
         table = build_list1_factored_table(cfg)
@@ -235,8 +234,7 @@ def _plain_table_bytes(wrangler: Any) -> int | None:
     seen: dict[int, int] = {}
     for tables in wrangler.near_field_table.values():
         for table in tables:
-            data = getattr(table, "data", None)
-            if data is None:
+            if (data := getattr(table, "data", None)) is None:
                 return None
             seen[id(data)] = int(data.nbytes)
     return sum(seen.values())

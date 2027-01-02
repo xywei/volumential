@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Unified Loopty kernels and schedules for symmetric & wave List 3 / List 4."""
+"""Unified Loopty kernels, schedules, and StageBundles for List 3 / List 4."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from typing import Any
 
@@ -16,16 +16,14 @@ from loopty import (
     Fin,
     Ragged,
     Schedule,
+    StageBundle,
     dims,
     kernel,
     let,
     reduce_sum,
 )
 
-from volumential._runtime.native_c_backend import (
-    NativeCKernel,
-    compile_native_c_kernel,
-)
+from volumential._runtime import native_c_backend as _ncb
 
 
 # ruff: noqa: F821
@@ -53,7 +51,7 @@ def unequal_take_modes(
     row: Arr[Fin[_na_u], Fin[_nb_u]], wt: Arr[Fin[_na_u], _T_u],
     out: Arr[Fin[_na_u], Fin[_nm_u], _T_u],
 ):
-    """Copy the scaled expansions of the boxes that take part."""
+    """Copy scaled expansions of participating boxes."""
     for a in out.dom:
         for m in out.dom[a]:
             out[a, m] = wt[a] * src[row[a], m, rhs]
@@ -65,7 +63,7 @@ def unequal_add_modes(
     row: Arr[Fin[_na_u], Distinct[Fin[_nb_u]]], wt: Arr[Fin[_na_u], _T_u],
     dst: Arr[Fin[_nb_u], Fin[_nm_u], Fin[_nk_u], _T_u],
 ):
-    """Add scaled expansions to the expansions of a level."""
+    """Add scaled expansions to a level."""
     for a in y.dom:
         for m in y.dom[a]:
             dst[row[a], m, rhs] += wt[a] * y[a, m]
@@ -77,7 +75,7 @@ def unequal_take_nodes(
     idx: Arr[Fin[_na_u], Fin[_nq_u], Fin[_np_u]],
     out: Arr[Fin[_na_u], Fin[_nq_u], _T_u],
 ):
-    """Copy the node values of the leaves that take part."""
+    """Copy node values of participating leaves."""
     for a in out.dom:
         for q in out.dom[a]:
             out[a, q] = src[idx[a, q], rhs]
@@ -89,7 +87,7 @@ def unequal_add_nodes(
     idx: Arr[Fin[_na_u], Fin[_nq_u], Distinct[Fin[_np_u]]],
     pot: Arr[Fin[_np_u], Fin[_nk_u], _T_u],
 ):
-    """Add node values to the potential in tree order."""
+    """Add node values to the tree-order potential."""
     for a in y.dom:
         for q in y.dom[a]:
             pot[idx[a, q], rhs] += y[a, q]
@@ -102,7 +100,7 @@ def unequal_pair_sources(
     idx: Arr[Fin[_ng_u], Fin[_ni_u], Fin[_ni_u]],
     sgn: Arr[Fin[_ng_u], Fin[_ni_u], _T_u], out: Arr[Fin[_nr_u], Fin[_ni_u], _T_u],
 ):
-    """``out[r, c] = sgn[g, c] x[box[r], idx[g, c]]`` with ``g = sym[r]``."""
+    """Gather and sign-permute source rows for each pair."""
     for r in out.dom:
         for c in out.dom[r]:
             out[r, c] = sgn[sym[r], c] * x[box[r], idx[sym[r], c]]
@@ -115,7 +113,7 @@ def unequal_products(
     y: Arr[Fin[_nr_u], Fin[_nl_u], Fin[width], _T_u],
     *, width: Const[int] = 8,
 ):
-    """``y[r, p] = x[r] @ mat[p]``: every row times the same matrix."""
+    """Multiply each source row by the symmetry-class matrix panels."""
     for p in mat.dom:
         for r in x.dom:
             for lane in y.dom[r, p]:
@@ -132,30 +130,21 @@ def unequal_pair_targets(
     box: Arr[Fin[_nt_u], Distinct[Fin[_nx_u]]],
     idx: Arr[Fin[_ng_u], Fin[_no_u], Fin[_nf_u]],
     sgn: Arr[Fin[_ng_u], Fin[_no_u], _T_u], out: Arr[Fin[_nx_u], Fin[_no_u], _T_u],
+    *, by_value: Const[bool] = False,
 ):
-    """``out[box[t], m] += sum_j sgn[g, m] y[pair[t, j], idx[g, m]]``."""
-    for t in pair.dom:
-        for j in pair.dom[t]:
-            r, g = let(pair[t, j]), let(sym[t, j])
+    """Accumulate symmetry-permuted pair products into target boxes."""
+    if by_value:
+        for t in pair.dom:
             for m in out.dom[0]:
-                out[box[t], m] += sgn[g, m] * y[r, idx[g, m]]
-
-
-@kernel
-def unequal_pair_targets_by_value(
-    y: Arr[Fin[_nr_u], Fin[_nf_u], _T_u],
-    pair: Arr[Fin[_nt_u], _runs_u, Fin[_nr_u]],
-    sym: Arr[Fin[_nt_u], _runs_u, Fin[_ng_u]],
-    box: Arr[Fin[_nt_u], Distinct[Fin[_nx_u]]],
-    idx: Arr[Fin[_ng_u], Fin[_no_u], Fin[_nf_u]],
-    sgn: Arr[Fin[_ng_u], Fin[_no_u], _T_u], out: Arr[Fin[_nx_u], Fin[_no_u], _T_u],
-):
-    """Like :func:`unequal_pair_targets`, with pairs innermost for GPU items."""
-    for t in pair.dom:
-        for m in out.dom[0]:
+                for j in pair.dom[t]:
+                    g = let(sym[t, j])
+                    out[box[t], m] += sgn[g, m] * y[pair[t, j], idx[g, m]]
+    else:
+        for t in pair.dom:
             for j in pair.dom[t]:
-                g = let(sym[t, j])
-                out[box[t], m] += sgn[g, m] * y[pair[t, j], idx[g, m]]
+                r, g = let(pair[t, j]), let(sym[t, j])
+                for m in out.dom[0]:
+                    out[box[t], m] += sgn[g, m] * y[r, idx[g, m]]
 
 
 @kernel
@@ -167,7 +156,7 @@ def wave_take(
     y: Arr[Fin[_no_w], Fin[_nt_w], Fin[width], _T_w],
     *, width: Const[int] = 8,
 ):
-    """``y[i, t] = sgn[s, i] x[box[t], idx[s, i]]`` with ``s = side[t]``."""
+    """Gather and sign-weight source values into wave panels."""
     for t in box.dom:
         for p in y.dom:
             for lane in y.dom[p, t]:
@@ -185,7 +174,7 @@ def wave_factor(
     y: Arr[Fin[_no_w], Fin[_nt_w], Fin[width], _T_w],
     *, width: Const[int] = 8,
 ):
-    """``y[p, t] = sum_j x[pan[p, j], t, pos[p, j]] val[p, j]``."""
+    """Apply one sparse panel factor to wave tasks."""
     for p in y.dom:
         for t in y.dom[p]:
             for lane in y.dom[p, t]:
@@ -202,7 +191,7 @@ def wave_combine(
     y: Arr[Fin[_bo_w], Fin[_bp_w], Fin[_nt_w], Fin[width], _T_w],
     *, terms: Const[int] = 2, width: Const[int] = 8,
 ):
-    """``y[b] = sum_j sgn[b, j] x[blk[b, j]]`` for blocks of panels."""
+    """Combine blocks of wave panels with fixed signed combinations."""
     for t in y.dom[0, 0]:
         for b in y.dom:
             for p in y.dom[b]:
@@ -222,7 +211,7 @@ def wave_shift(
     v: Arr[Fin[2], Fin[_nq_w], Fin[_nt_w], Fin[width], _T_w],
     *, width: Const[int] = 8,
 ):
-    """Add ``phase[ph[k]] w[src[k]]`` to ``v[tgt[k]]`` for each pair ``k``."""
+    """Accumulate phase-shifted source waves into target waves."""
     for p in row.dom:
         q = let(row[p])
         for k in src.dom:
@@ -246,7 +235,7 @@ def wave_add(
     sgn: Arr[Fin[_nv_w], _T_w], out: Arr[Fin[_nb_w], Fin[_nv_w], _T_w],
     *, width: Const[int] = 8,
 ):
-    """``out[box[k], m] += sgn[m] y[pan[m], task[k], pos[m]]``."""
+    """Scatter-add unpacked wave values into target boxes."""
     for k in box.dom:
         for m in out.dom[0]:
             out[box[k], m] += sgn[m] * y[pan[m], task[k], pos[m]]
@@ -257,22 +246,19 @@ _KERNELS: dict[str, Any] = {
     "take_nodes": unequal_take_nodes, "add_nodes": unequal_add_nodes,
     "sources": unequal_pair_sources, "products": unequal_products,
     "targets": unequal_pair_targets,
-    "targets_by_value": unequal_pair_targets_by_value,
 }
 _WAVE_KERNELS: dict[str, Any] = {
     "take": wave_take, "factor": wave_factor, "combine": wave_combine,
     "shift": wave_shift, "add": wave_add,
 }
+_COPY_KINDS: tuple[str, ...] = (
+    "take_modes", "add_modes", "take_nodes", "add_nodes",
+)
 _LOOPS: dict[str, tuple[str, str]] = {
     "take_modes": ("a", "m"), "add_modes": ("a", "m"),
     "take_nodes": ("a", "q"), "add_nodes": ("a", "q"),
-    "sources": ("r", "c"), "targets": ("t", "m"), "targets_by_value": ("t", "m"),
+    "sources": ("r", "c"), "targets": ("t", "m"),
 }
-
-
-def made_loop(sched: Schedule, name: str) -> Any:
-    """Return the handle of a loop created by a schedule step via ``sched.loop``."""
-    return sched.loop(name)
 
 
 def _schedule_panel_reduce(
@@ -309,9 +295,10 @@ def _opencl_split(sched: Schedule, grp: Any, item: Any, wg: int, split: bool) ->
     sched = sched.on_groups(grp, axis=0)
     if wg <= 1:
         return sched
-    if split:
-        return sched.split(item, wg).on_items(item.inner, axis=0)
-    return sched.on_items(item, axis=0)
+    return (
+        sched.split(item, wg).on_items(item.inner, axis=0)
+        if split else sched.on_items(item, axis=0)
+    )
 
 
 def _apply_unequal(
@@ -359,16 +346,16 @@ def _apply_wave(
     )
 
 
-def _spec_unequal(kind: str, dtype_str: str, width: int) -> Any:
-    kw = {"width": int(width)} if kind == "products" else {}
-    return _KERNELS[kind].specialize(T_u=np.dtype(dtype_str), **kw)
-
-
-def _spec_wave(kind: str, dtype_str: str, width: int, terms: int) -> Any:
-    return _WAVE_KERNELS[kind].specialize(
-        T_w=np.dtype(dtype_str), width=int(width),
-        **({"terms": int(terms)} if kind == "combine" else {}),
-    )
+def _compile_bundle(name: str, stages: Mapping[str, Schedule]) -> dict[str, Any]:
+    caps = _ncb.probe_c_compiler()
+    if caps is None:
+        raise _ncb.NativeCUnavailableError(_ncb._NO_CC_MSG)
+    with _ncb._with_volumential_cache_dir():
+        compiled = StageBundle(
+            stages, name=name, openmp=True, opt_level=3, native=True,
+            explicit_cc=caps.compiler, cache=True,
+        ).compile()
+    return {k: compiled[k] for k in compiled.names}
 
 
 @lru_cache(maxsize=64)
@@ -377,20 +364,14 @@ def unequal_schedule(
     rows: int = 8, wg: int = 1, width: int = 8,
 ) -> Schedule:
     """Return the checked schedule of one symmetric List 3 / List 4 kernel."""
-    k = "targets_by_value" if kind == "targets" and wg > 1 else kind
-    kern = _spec_unequal(k, dtype_str, width)
-    return _apply_unequal(k, Schedule(kern, target=target), kern, rows, target, wg)
-
-
-@lru_cache(maxsize=64)
-def native_c_unequal_kernel(
-    kind: str, dtype_str: str, rows: int = 8, width: int = 8
-) -> NativeCKernel:
-    """Compile (once) the Native-C form of one symmetric List 3 / List 4 kernel."""
-    kern = _spec_unequal(kind, dtype_str, width)
-    return compile_native_c_kernel(
-        kern, lambda s: _apply_unequal(kind, s, kern, rows, "c", 1)
-    )
+    kw: dict[str, Any] = {}
+    if kind == "products":
+        kw["width"] = int(width)
+    elif kind == "targets":
+        kw["by_value"] = wg > 1
+    kern = _KERNELS[kind].specialize(T_u=np.dtype(dtype_str), **kw)
+    sched = Schedule(kern, target=target)
+    return _apply_unequal(kind, sched, kern, rows, target, wg)
 
 
 @lru_cache(maxsize=64)
@@ -399,16 +380,75 @@ def wave_schedule(
     rows: int = 6, wg: int = 1, width: int = 8, terms: int = 2,
 ) -> Schedule:
     """Return the checked schedule of one plane-wave kernel."""
-    kern = _spec_wave(kind, dtype_str, width, terms)
+    kw: dict[str, Any] = {"width": int(width)}
+    if kind == "combine":
+        kw["terms"] = int(terms)
+    kern = _WAVE_KERNELS[kind].specialize(T_w=np.dtype(dtype_str), **kw)
     return _apply_wave(kind, Schedule(kern, target=target), kern, rows, target, wg)
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=8)
+def _copy_c_bundle(dtype_str: str) -> dict[str, Any]:
+    dt = np.dtype(dtype_str)
+    return _compile_bundle(
+        f"unequal_copy_{dt.name}",
+        {k: unequal_schedule(k, dtype_str, target="c") for k in _COPY_KINDS},
+    )
+
+
+@lru_cache(maxsize=16)
+def _sym_pair_c_bundle(dtype_str: str, rows: int, width: int) -> dict[str, Any]:
+    dt = np.dtype(dtype_str)
+    return _compile_bundle(
+        f"unequal_sym_{dt.name}_r{rows}_w{width}",
+        {
+            k: unequal_schedule(k, dtype_str, target="c", rows=rows, width=width)
+            for k in ("sources", "products", "targets")
+        },
+    )
+
+
+@lru_cache(maxsize=16)
+def _wave_c_bundle(dtype_str: str, rows: int, width: int) -> dict[str, Any]:
+    dt = np.dtype(dtype_str)
+    stages = {
+        k: wave_schedule(k, dtype_str, target="c", rows=rows, width=width)
+        for k in ("take", "factor", "shift", "add")
+    }
+    for terms in (2, 4):
+        stages[f"combine_{terms}"] = wave_schedule(
+            "combine", dtype_str, target="c", rows=rows, width=width, terms=terms
+        )
+    return _compile_bundle(f"unequal_wave_{dt.name}_r{rows}_w{width}", stages)
+
+
+@lru_cache(maxsize=32)
+def _wave_combine_extra(dtype_str: str, rows: int, width: int, terms: int) -> Any:
+    dt = np.dtype(dtype_str)
+    s = wave_schedule(
+        "combine", dtype_str, target="c", rows=rows, width=width, terms=terms
+    )
+    return _compile_bundle(
+        f"unequal_wave_c{terms}_{dt.name}_r{rows}_w{width}", {"combine": s}
+    )["combine"]
+
+
+def native_c_unequal_kernel(
+    kind: str, dtype_str: str, rows: int = 8, width: int = 8
+) -> Any:
+    """Return compiled Native-C stage for one symmetric List 3 / List 4 kernel."""
+    if kind in _COPY_KINDS:
+        return _copy_c_bundle(dtype_str)[kind]
+    return _sym_pair_c_bundle(dtype_str, int(rows), int(width))[kind]
+
+
 def native_c_wave_kernel(
     kind: str, dtype_str: str, rows: int = 6, width: int = 8, terms: int = 2
-) -> NativeCKernel:
-    """Compile (once) the Native-C form of one plane-wave kernel."""
-    kern = _spec_wave(kind, dtype_str, width, terms)
-    return compile_native_c_kernel(
-        kern, lambda s: _apply_wave(kind, s, kern, rows, "c", 1)
-    )
+) -> Any:
+    """Return the compiled Native-C stage for one plane-wave kernel."""
+    if kind == "combine":
+        t = int(terms)
+        if t in (2, 4):
+            return _wave_c_bundle(dtype_str, int(rows), int(width))[f"combine_{t}"]
+        return _wave_combine_extra(dtype_str, int(rows), int(width), t)
+    return _wave_c_bundle(dtype_str, int(rows), int(width))[kind]

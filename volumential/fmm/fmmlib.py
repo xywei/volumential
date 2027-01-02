@@ -8,8 +8,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyopencl as cl
-import pyopencl.array
+import pyopencl.array as cla
 from boxtree.pyfmmlib_integration import (
     FMMLibExpansionWrangler,
     FMMLibTreeIndependentDataForWrangler,
@@ -36,6 +35,15 @@ from volumential.tables.list1 import apply_list1_tables
 
 
 logger = logging.getLogger(__name__)
+_SCALE_FACTORS: dict[tuple[str, int], float] = {
+    ("l", 2): -0.5 / np.pi, ("h", 2): 1.0,
+    ("l", 3): 0.25 / np.pi, ("h", 3): 0.25 / np.pi,
+}
+
+
+def _check_imany_ier(ier: Any, label: str) -> None:
+    if (np.asarray(ier) != 0).any():
+        raise RuntimeError(f"{label} failed")
 
 
 class FMMLibBatchedStagesMixin:
@@ -86,8 +94,7 @@ class FMMLibBatchedStagesMixin:
                 centers_offsets=np.asarray(boxes, np.int32),
                 nterms=self.level_orders[lev],
             )
-            if (np.asarray(ier) != 0).any():
-                raise RuntimeError(f"formmp_imany failed on level {lev}")
+            _check_imany_ier(ier, f"formmp_imany on level {lev}")
             mp_v[boxes - lev_st] = expn.T
         return mpoles
 
@@ -140,8 +147,9 @@ class FMMLibBatchedStagesMixin:
         ref_offs = (
             self._get_targets(ps) - self.tree.box_centers[:, ref_ibox].reshape(-1, 1)
         )
-        taeval = self.tree_indep.get_expn_eval_routine("ta")
-        rscale = self.level_to_rscale(lev)
+        taeval, rscale = (
+            self.tree_indep.get_expn_eval_routine("ta"), self.level_to_rscale(lev)
+        )
         eshape = self.expansion_shape(self.level_orders[lev])
         ncoefs, center = int(np.prod(eshape)), np.zeros(self.dim)
         mat = np.zeros((ref_offs.shape[1], ncoefs), np.complex128)
@@ -176,7 +184,7 @@ class FMMLibBatchedStagesMixin:
     ) -> Any:
         if not hasattr(self, "_l2p_layout_cache"):
             self._l2p_layout_cache = {}
-        output = FMMLibExpansionWrangler.output_zeros(self)  # type: ignore[arg-type]
+        output: Any = FMMLibExpansionWrangler.output_zeros(self)  # type: ignore[arg-type]
         for lev in range(self.tree.nlevels):
             lo, hi = level_starts[lev : lev + 2]
             if lo == hi:
@@ -223,11 +231,11 @@ class FPNDFMMLibTreeIndependentDataForWrangler(
         if not bases or not all(type(k) is type(bases[0]) for k in bases):
             raise ValueError("FMMLib target_kernels must share one base kernel type")
         base = bases[0]
-        if isinstance(base, LaplaceKernel):
-            f_knl = FMMLibKernel.LAPLACE
-        elif isinstance(base, HelmholtzKernel):
-            f_knl = FMMLibKernel.HELMHOLTZ
-        else:
+        f_knl = {
+            LaplaceKernel: FMMLibKernel.LAPLACE,
+            HelmholtzKernel: FMMLibKernel.HELMHOLTZ,
+        }.get(type(base))
+        if f_knl is None:
             raise ValueError("FMMLib supports only Laplace and Helmholtz kernels")
         FMMLibTreeIndependentDataForWrangler.__init__(
             self, base.dim, f_knl,
@@ -306,10 +314,10 @@ class FPNDFMMLibExpansionWrangler(
     ) -> None:
         _ = args
         self.tree_indep, self.queue, self.device_tree = tree_indep, queue, tree
-        self.dtype, self.quad_order = dtype, quad_order
-        self.potential_kind = potential_kind
+        self.dtype, self.quad_order, self.potential_kind = (
+            dtype, quad_order, potential_kind
+        )
         self._l2p_layout_cache: dict[tuple[Any, ...], bool] = {}
-
         outputs, src_derivs, k_names = [], [], []
         for knl in self.tree_indep.target_kernels:
             if self.is_supported_helmknl(knl):
@@ -358,7 +366,7 @@ class FPNDFMMLibExpansionWrangler(
         from boxtree.array_context import PyOpenCLArrayContext as BoxtreeActx
 
         self._fmmlib_actx = BoxtreeActx(queue)
-        host_trav = self._fmmlib_actx.to_numpy(kwargs["traversal"])
+        host_trav: Any = self._fmmlib_actx.to_numpy(kwargs["traversal"])
         rot = None
         if tree.dimensions == 3:
             from boxtree.pyfmmlib_integration import FMMLibRotationData
@@ -386,13 +394,15 @@ class FPNDFMMLibExpansionWrangler(
         )
 
     def _map_components(self, arr: FMMArray, fn: Any) -> FMMArray:
-        if isinstance(arr, np.ndarray) and arr.dtype == object:
-            return obj_array_1d([fn(c) for c in arr])
-        return fn(arr)
+        return (
+            obj_array_1d([fn(c) for c in arr])
+            if isinstance(arr, np.ndarray) and arr.dtype == object else fn(arr)
+        )
 
     def _delegate(self, name: str, *args: Any) -> StageResult:
-        fn = getattr(FMMLibExpansionWrangler, name)
-        return fn(self, self._fmmlib_actx, *args), None
+        return getattr(FMMLibExpansionWrangler, name)(
+            self, self._fmmlib_actx, *args
+        ), None
 
     def validate_source_fields(self, n_fields: int, *, list1_only: bool) -> None:
         """Reject multi-field sources for FMMLib wranglers."""
@@ -412,9 +422,9 @@ class FPNDFMMLibExpansionWrangler(
             from boxtree.array_context import PyOpenCLArrayContext as BoxtreeActx
 
             traversal = BoxtreeActx(queue).to_numpy(traversal)
-        if isinstance(src_weights[0], cl.array.Array):
+        if isinstance(src_weights[0], cla.Array):
             src_weights = obj_array_1d([sw.get(queue) for sw in src_weights])
-        if isinstance(src_func[0], cl.array.Array):
+        if isinstance(src_func[0], cla.Array):
             src_func = obj_array_1d([sf.get(queue) for sf in src_func])
         return traversal, src_weights, src_func, queue
 
@@ -422,7 +432,7 @@ class FPNDFMMLibExpansionWrangler(
         """Convert direct P2P outputs for :meth:`finalize_potentials`."""
         inv_s = 1.0 / self.get_scale_factor()
         comps = [
-            (c.get(self.queue) if isinstance(c, cl.array.Array) else np.asarray(c))
+            (c.get(self.queue) if isinstance(c, cla.Array) else np.asarray(c))
             * inv_s
             for c in p2p_out
         ]
@@ -430,14 +440,10 @@ class FPNDFMMLibExpansionWrangler(
 
     def get_scale_factor(self) -> float:
         """Return the factor bringing pyfmmlib's kernel normalization to sumpy's."""
-        factors = {
-            ("l", 2): -1 / (2 * np.pi), ("h", 2): 1.0,
-            ("l", 3): 1 / (4 * np.pi), ("h", 3): 1 / (4 * np.pi),
-        }
         key = (self.tree_indep.eqn_letter, self.dim)
-        if key not in factors:
+        if key not in _SCALE_FACTORS:
             raise NotImplementedError(f"scale factor for pyfmmlib {key}")
-        return factors[key]
+        return _SCALE_FACTORS[key]
 
     def multipole_expansion_zeros(self) -> FMMArray:
         """Return zeroed multipole-expansion storage for every box."""
@@ -505,12 +511,13 @@ class FPNDFMMLibExpansionWrangler(
             return self._pde_conforming_engine.form_multipoles(
                 level_starts, source_boxes, src_weights
             )
-        imany = self._get_batched_formmp_routine()
-        if imany is not None:
+        if (imany := self._get_batched_formmp_routine()) is not None:
             return self._form_multipoles_batched(
                 imany, level_starts, source_boxes, src_weights
             ), None
-        return self._delegate("form_multipoles", level_starts, source_boxes, src_weights)
+        return self._delegate(
+            "form_multipoles", level_starts, source_boxes, src_weights
+        )
 
     def coarsen_multipoles(self, *args: Any) -> StageResult:
         """M2M: accumulate child multipole expansions into their parents."""
@@ -521,12 +528,13 @@ class FPNDFMMLibExpansionWrangler(
         nbr_starts: BoxIndexArray, nbr_lists: BoxIndexArray, mode_coefs: FMMArray,
     ) -> tuple[FMMArray, object]:
         """Near-field (List 1) contribution to *out_pot* for one target kernel."""
-        is_dev = isinstance(out_pot, cl.array.Array)
+        is_dev = isinstance(out_pot, cla.Array)
 
         def to_dev(a: Any) -> Any:
-            if isinstance(a, cl.array.Array):
-                return a
-            return cl.array.to_device(self.queue, np.ascontiguousarray(a))
+            return (
+                a if isinstance(a, cla.Array)
+                else cla.to_device(self.queue, np.ascontiguousarray(a))
+            )
 
         out_dev = to_dev(out_pot)
         res, evt = apply_list1_tables(
@@ -562,7 +570,7 @@ class FPNDFMMLibExpansionWrangler(
             return self._pde_conforming_engine.eval_direct(
                 mode_coefs, defer_decode=bool(self._pde_defer_list1_decode)
             )
-        pot = self.output_zeros()
+        pot: Any = self.output_zeros()
         pot = pot if pot.dtype == object else obj_array_1d([pot])
         events = []
         for i, knl in enumerate(self.tree_indep.target_kernels):
@@ -571,10 +579,11 @@ class FPNDFMMLibExpansionWrangler(
             )
             events.append(evt)
         for out_pot in pot:
-            if isinstance(out_pot, cl.array.Array):
+            if isinstance(out_pot, cla.Array):
                 out_pot.finish()
-        out = pot[0] if len(pot) == 1 else pot
-        return out, SumpyTimingFuture(self.queue, events)
+        return (pot[0] if len(pot) == 1 else pot), SumpyTimingFuture(
+            self.queue, events
+        )
 
     def multipole_to_local(self, *args: Any) -> StageResult:
         """M2L: translate List 2 multipole expansions into local expansions."""
@@ -604,16 +613,20 @@ class FPNDFMMLibExpansionWrangler(
         (weights,) = src_weights
         local_exps = self.local_expansion_zeros()
         formta = self.tree_indep.get_routine("%ddformta", suffix="_imany")
-        srcs = np.asfortranarray(upsampled.sources)
-        src_offs = upsampled.box_source_starts[lists]
-        nsrcs = upsampled.box_source_counts_nonchild
-        centers = self._get_single_box_centers_array()
+        srcs, src_offs = (
+            np.asfortranarray(upsampled.sources), upsampled.box_source_starts[lists]
+        )
+        nsrcs, centers = (
+            upsampled.box_source_counts_nonchild,
+            self._get_single_box_centers_array(),
+        )
         charge = upsampled.upsample(weights)
         for lev in range(self.tree.nlevels):
             lo, hi = level_starts[lev : lev + 2]
             if lo == hi:
                 continue
             tgt_st, tgt_v = self.local_expansions_view(local_exps, lev)
+            tgt_arr: Any = tgt_v
             c_offs, s_st = tgt_boxes[lo:hi], starts[lo : 1 + hi]
             ier, expn = formta(
                 rscale=self.level_to_rscale(lev), sources=srcs,
@@ -623,9 +636,8 @@ class FPNDFMMLibExpansionWrangler(
                 charge=charge, charge_starts=s_st, charge_offsets=src_offs,
                 **self.kernel_kwargs,
             )
-            if ier.any():
-                raise RuntimeError("formta failed")
-            tgt_v[c_offs - tgt_st] = expn.T
+            _check_imany_ier(ier, "formta")
+            tgt_arr[c_offs - tgt_st] = expn.T
         return local_exps, None
 
     def refine_locals(self, *args: Any) -> StageResult:

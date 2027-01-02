@@ -91,16 +91,13 @@ def list4_upsampled_q_order(q_order: int, list4_upsampling: float) -> int:
     return max(q, math.ceil(float(list4_upsampling) * q - 1e-9))
 
 
-def _lagrange_basis_values(nodes: np.ndarray, points: np.ndarray) -> np.ndarray:
-    return evaluate_lagrange_basis_1d_all(nodes, points).T
-
-
 @lru_cache(maxsize=32)
 def _list4_upsampling_1d(q_order: int, fine_q: int) -> tuple[np.ndarray, np.ndarray]:
     cn, cw = np.polynomial.legendre.leggauss(q_order)
     fn, fw = np.polynomial.legendre.leggauss(fine_q)
     m1 = np.ascontiguousarray(
-        fw[:, None] * _lagrange_basis_values(cn, fn) / cw[None, :], np.float64
+        fw[:, None] * evaluate_lagrange_basis_1d_all(cn, fn).T / cw[None, :],
+        np.float64,
     )
     fn.setflags(write=False)
     m1.setflags(write=False)
@@ -137,6 +134,13 @@ def _fine_box_nodes(
     return np.ascontiguousarray(pts.reshape(dim, -1).astype(dtype, copy=False))
 
 
+def _fine_q_of(layout: List4UpsampledSources) -> int:
+    return (
+        int(layout.matrix_1d.shape[0])
+        if layout.matrix_1d is not None else round(layout.matrix.shape[0] ** (1 / 3))
+    )
+
+
 @dataclass(frozen=True)
 class List4UpsampledSources:
     """Upsampled sources of a traversal's List 4 source boxes on the host."""
@@ -165,23 +169,26 @@ class List4UpsampledSources:
         """Number of upsampled sources."""
         return int(self.sources.shape[1])
 
-    def _upsample_separable_host(self, coarse: np.ndarray) -> np.ndarray:
-        nbox, dim = self.gather.shape[0], self.sources.shape[0]
-        dt = np.result_type(coarse.dtype, self.matrix.dtype)
-        if nbox == 0:
-            return np.empty(0, dtype=dt)
-        if self.matrix_1d is None or dim not in (1, 2, 3):
-            out = coarse @ self.matrix.astype(dt, copy=False).T
-            return np.ascontiguousarray(out.reshape(-1))
-        c_q, u1 = self.matrix_1d.shape[1], np.ascontiguousarray(self.matrix_1d, dt)
-        out = np.ascontiguousarray(coarse, dt).reshape((nbox, *([c_q] * dim)))
-        for _ in range(dim):
-            out = np.tensordot(out, u1, axes=([1], [1]))
-        return np.ascontiguousarray(out.reshape(-1))
-
     def upsample(self, strengths: np.ndarray) -> np.ndarray:
         """Return upsampled strengths in the order of :attr:`sources`."""
         return self.upsample_gathered(np.asarray(strengths)[self.gather])
+
+    def upsample_gathered(self, coarse: np.ndarray) -> np.ndarray:
+        """Return upsampled strengths from strengths in :attr:`gather` order."""
+        arr = np.asarray(coarse).reshape(self.gather.shape)
+        nbox, dim = self.gather.shape[0], self.sources.shape[0]
+        dt = np.result_type(arr.dtype, self.matrix.dtype)
+        if nbox == 0:
+            return np.empty(0, dtype=dt)
+        if self.matrix_1d is None or dim not in (1, 2, 3):
+            return np.ascontiguousarray(
+                (arr @ self.matrix.astype(dt, copy=False).T).reshape(-1)
+            )
+        u1 = np.ascontiguousarray(self.matrix_1d, dt)
+        out = np.ascontiguousarray(arr, dt).reshape((nbox, *([u1.shape[1]] * dim)))
+        for _ in range(dim):
+            out = np.tensordot(out, u1, axes=([1], [1]))
+        return np.ascontiguousarray(out.reshape(-1))
 
     def upsample_device(
         self, actx: Any, strengths: Any, gather: Any, matrix: Any
@@ -189,26 +196,16 @@ class List4UpsampledSources:
         """Interpolate tree-order strengths on device via 1D sum factorization."""
         q, nbox, dim = actx.queue, self.gather.shape[0], self.sources.shape[0]
         if nbox == 0:
-            dt = np.result_type(strengths.dtype, self.matrix.dtype)
-            return _require_pyopencl()[1].empty(q, (0,), dtype=dt)
+            return _require_pyopencl()[1].empty(
+                q, (0,), dtype=np.result_type(strengths.dtype, self.matrix.dtype)
+            )
         coarse = strengths.with_queue(q)[gather.reshape(-1)]
         if self.matrix_1d is not None and dim in (1, 2, 3):
-            c_q = int(self.matrix_1d.shape[1])
-            sh = (nbox, *([c_q] * dim))
-            out, _ = tensor_contract_nd(
-                q, coarse.reshape(sh), [self._get_u1_dev(q)] * dim
-            )
+            sh = (nbox, *([int(self.matrix_1d.shape[1])] * dim))
+            mats = [self._get_u1_dev(q)] * dim
         else:
-            out, _ = tensor_contract_nd(
-                q, coarse.reshape(self.gather.shape), [matrix]
-            )
-        return out.reshape(-1)
-
-    def upsample_gathered(self, coarse: np.ndarray) -> np.ndarray:
-        """Return upsampled strengths from strengths in :attr:`gather` order."""
-        return self._upsample_separable_host(
-            np.asarray(coarse).reshape(self.gather.shape)
-        )
+            sh, mats = self.gather.shape, [matrix]
+        return tensor_contract_nd(q, coarse.reshape(sh), mats)[0].reshape(-1)
 
 
 def build_list4_upsampled_sources(
@@ -218,10 +215,12 @@ def build_list4_upsampled_sources(
     compute_fine_sources: bool = True,
 ) -> tuple[List4UpsampledSources | None, str | None]:
     """Place the upsampled nodes of the List 4 source boxes in *lists*."""
-    lists = np.asarray(lists)
-    centers_all, levels = np.asarray(box_centers), np.asarray(box_levels)
-    starts = np.asarray(box_source_starts)
-    counts = np.asarray(box_source_counts_nonchild)
+    lists, centers_all, levels = (
+        np.asarray(lists), np.asarray(box_centers), np.asarray(box_levels)
+    )
+    starts, counts = (
+        np.asarray(box_source_starts), np.asarray(box_source_counts_nonchild)
+    )
     dim, cdt, q_ord, fq = (
         len(sources), sources[0].dtype, int(q_order), int(fine_q_order)
     )
@@ -243,9 +242,10 @@ def build_list4_upsampled_sources(
             f"List 4 boxes hold {bad.tolist()} sources where "
             f"q_order**dim = {nq} is needed"
         )
-
     gather = starts[sboxes].astype(np.int64)[:, None] + np.arange(nq)
-    centers, hs = centers_all[:, sboxes], 0.5 * float(root_extent) / 2.0 ** levels[sboxes]
+    centers, hs = (
+        centers_all[:, sboxes], 0.5 * float(root_extent) / 2.0 ** levels[sboxes]
+    )
     coords = (
         np.stack([ax[gather] for ax in sources])
         if gather_coordinates is None else gather_coordinates(sources, gather)
@@ -452,17 +452,17 @@ def _physical_bank(
     bank = np.empty((len(first), ncoeff, ncoarse), np.float64)
     has_fine = layout.sources.shape[1] > 0
     if not has_fine:
-        fq = (
-            int(layout.matrix_1d.shape[0])
-            if layout.matrix_1d is not None else round(nfine ** (1 / 3))
+        ref_nodes, _ = list4_upsampling_matrix(
+            int(wrangler.quad_order), _fine_q_of(layout), 3
         )
-        ref_nodes, _ = list4_upsampling_matrix(int(wrangler.quad_order), fq, 3)
         root_ext = float(wrangler.tree.root_extent)
     batch = max(1, (8 * 1024**2) // (8 * ncoeff * nfine))
     for beg in range(0, len(first), batch):
         end = min(beg + batch, len(first))
         if has_fine:
-            nodes = layout.sources[:, (st_fine[beg:end, None] + np.arange(nfine)).ravel()]
+            nodes = layout.sources[
+                :, (st_fine[beg:end, None] + np.arange(nfine)).ravel()
+            ]
         else:
             sb = source[first[beg:end]]
             hs = 0.5 * root_ext / (2.0 ** levels[sb])
@@ -477,7 +477,9 @@ def _physical_bank(
 
 def _octant_reflection_signs(expansion: Any) -> np.ndarray:
     cids = np.asarray(expansion.get_coefficient_identifiers(), np.int32)
-    act = np.arange(8, dtype=np.int32)[:, None] & ((cids % 2) @ np.array([1, 2, 4], np.int32))
+    act = np.arange(8, dtype=np.int32)[:, None] & (
+        (cids % 2) @ np.array([1, 2, 4], np.int32)
+    )
     odd = ((act & 1) + ((act >> 1) & 1) + ((act >> 2) & 1)) & 1
     return np.where(odd, -1.0, 1.0).astype(np.float64)
 
@@ -499,7 +501,10 @@ def _build_pos_octant_b3_map() -> tuple[
             p = tuple(sorted((0, 1, 2), key=lambda a: t[a]))
             to_slot[c] = len(codes)
             codes.append(c)
-            info.append((_B3_CANONICAL_INDEX[(t[p[0]], t[p[1]], t[p[2]])], (p[0], p[1], p[2])))
+            info.append((
+                _B3_CANONICAL_INDEX[(t[p[0]], t[p[1]], t[p[2]])],
+                (p[0], p[1], p[2]),
+            ))
     return tuple(codes), to_slot, tuple(info)
 
 
@@ -510,7 +515,7 @@ _POS_OCTANT_CODES, _POS_OCTANT_CODE_TO_SLOT, _POS_OCTANT_B3_INFO = (
 
 def _laplace3d_taylor_recurrence(
     dx: np.ndarray, dy: np.ndarray, dz: np.ndarray, order: int
-) -> list[list[np.ndarray]]:
+) -> tuple[list[list[np.ndarray]], list[float]]:
     n_pts, inv_r2 = int(dx.shape[0]), 1.0 / (dx * dx + dy * dy + dz * dz)
     dx2, dy2, dz2 = dx * inv_r2, dy * inv_r2, dz * inv_r2
     prev2: list[np.ndarray] | None = None
@@ -537,7 +542,7 @@ def _laplace3d_taylor_recurrence(
             cur.append(row)
         layers.append(cur)
         prev2, prev1 = prev1, cur
-    return layers
+    return layers, [float(math.factorial(k)) for k in range(order + 1)]
 
 
 def _contract_3d_separable(arr: np.ndarray, mat_1d: np.ndarray, q: int) -> np.ndarray:
@@ -561,11 +566,11 @@ def _eval_laplace3d_unit_maps_arbitrary(
         (canon_xyz[:, ax : ax + 1] - g.ravel()[None, :]).ravel()
         for ax, g in enumerate(np.meshgrid(*([0.5 * fn1d] * 3), indexing="ij"))
     )
-    layers = _laplace3d_taylor_recurrence(dx, dy, dz, order)
-    facts = [float(math.factorial(k)) for k in range(order + 1)]
-    raw = np.empty((len(cids), ng * fine_order**3), np.float64)
-    for m, (i, j, k) in enumerate(cids):
-        raw[m] = layers[i + j + k][i][j] * (facts[i] * facts[j] * facts[k])
+    layers, facts = _laplace3d_taylor_recurrence(dx, dy, dz, order)
+    raw = np.stack([
+        layers[i + j + k][i][j] * (facts[i] * facts[j] * facts[k])
+        for i, j, k in cids
+    ])
     c3 = _contract_3d_separable(
         raw.reshape(len(cids), ng, fine_order, fine_order, fine_order),
         mat_1d, q_order,
@@ -586,9 +591,11 @@ def _b3_canonical_laplace3d_bank(
     rf, od = np.arange(fine_order), ia != ib
 
     def _pair(a: np.ndarray, b: np.ndarray, zf: bool) -> tuple[np.ndarray, ...]:
-        if zf:
-            return (np.repeat(rf, len(a)), np.tile(a, fine_order), np.tile(b, fine_order))
-        return (np.repeat(a, fine_order), np.repeat(b, fine_order), np.tile(rf, len(a)))
+        return (
+            (np.repeat(rf, len(a)), np.tile(a, fine_order), np.tile(b, fine_order))
+            if zf else
+            (np.repeat(a, fine_order), np.repeat(b, fine_order), np.tile(rf, len(a)))
+        )
 
     xy, yz = _pair(ia, ib, False), _pair(ia, ib, True)
     xy_od, yz_od = _pair(ib[od], ia[od], False), _pair(ib[od], ia[od], True)
@@ -603,8 +610,7 @@ def _b3_canonical_laplace3d_bank(
     st = np.cumsum([0, *(int(a.shape[0]) for a in coords[0])])
     sls = {g: slice(int(st[k]), int(st[k + 1])) for k, (g, _) in enumerate(specs)}
     dx, dy, dz = (np.concatenate(c) for c in coords)
-    layers = _laplace3d_taylor_recurrence(dx, dy, dz, order)
-    facts = [float(math.factorial(k)) for k in range(order + 1)]
+    layers, facts = _laplace3d_taylor_recurrence(dx, dy, dz, order)
     needed = sorted({p for mi in cids for p in permutations(mi)})
     mi_row = {mi: idx for idx, mi in enumerate(needed)}
     full = np.empty((len(needed), 6, fine_order, fine_order, fine_order), np.float64)
@@ -639,8 +645,9 @@ def _b3_canonical_laplace3d_bank(
             [mi_row[(mi[perm[0]], mi[perm[1]], mi[perm[2]])] for mi in cids],
             dtype=np.intp,
         )
-        axes = (0, 1 + inv_p[0], 1 + inv_p[1], 1 + inv_p[2])
-        bank19[slot] = np.transpose(canon_c[rows, ci], axes).reshape(ncoeff, ncoarse)
+        bank19[slot] = np.transpose(
+            canon_c[rows, ci], (0, 1 + inv_p[0], 1 + inv_p[1], 1 + inv_p[2])
+        ).reshape(ncoeff, ncoarse)
     bank19.setflags(write=False)
     return bank19
 
@@ -663,8 +670,9 @@ def _laplace3d_symmetric_bank(
         for mi in expansion.get_coefficient_identifiers()
     )
     degs = np.array([sum(mi) for mi in cids], np.int64)
-    signs = _octant_reflection_signs(expansion)
-    rscale = float(wrangler.level_to_rscale(level))
+    signs, rscale = _octant_reflection_signs(expansion), float(
+        wrangler.level_to_rscale(level)
+    )
     qtr = np.rint(4.0 * abs_d).astype(np.int64)
     if (
         np.all(widths == widths[0]) and np.all((qtr >= 1) & (qtr <= 5) & (qtr % 2 == 1))
@@ -705,20 +713,19 @@ def build_geometry_groups(
         raise ValueError("build_geometry_groups requires a 3D tree")
     q = wrangler.queue
     use_host = resolve_transform_kind(q, "auto")[0] == "cpu"
-    centers, levels = wrangler.tree.box_centers.get(q), wrangler.tree.box_levels.get(q)
+    centers, levels = (
+        wrangler.tree.box_centers.get(q), wrangler.tree.box_levels.get(q)
+    )
     tgt_ids, st_h, srcs = targets.get(q), starts.get(q), lists.get(q)
-    offsets, plans, q_ord = (
-        wrangler.local_expansions_level_starts(), [], int(wrangler.quad_order)
+    offsets, plans, q_ord, fq = (
+        wrangler.local_expansions_level_starts(), [], int(wrangler.quad_order),
+        _fine_q_of(layout),
     )
     ids = np.arange(q_ord**3, dtype=np.int32).reshape((q_ord,) * 3)
     perms = np.stack([
         np.flip(ids, axis=tuple(i for i in range(3) if m & (1 << i))).ravel()
         for m in range(8)
     ])
-    fq = (
-        int(layout.matrix_1d.shape[0])
-        if layout.matrix_1d is not None else round(layout.matrix.shape[0] ** (1 / 3))
-    )
 
     def up_i32(x: Any) -> Any:
         return _require_pyopencl()[1].to_device(q, np.ascontiguousarray(x, np.int32))
@@ -744,11 +751,15 @@ def build_geometry_groups(
                 wrangler, expn, level, centers, levels, source, target, fq
             )
             if can_ref
-            else _physical_bank(wrangler, layout, level, centers, levels, source, target)
+            else _physical_bank(
+                wrangler, layout, level, centers, levels, source, target
+            )
         )
         ls, le = int(offsets[level]), int(offsets[level + 1])
         n_lb, lstart = (le - ls) // ncoeff, wrangler.tree_level_start_box_nrs[level]
-        srows = np.searchsorted(layout.source_boxes, source).astype(np.int32, copy=False)
+        srows = np.searchsorted(layout.source_boxes, source).astype(
+            np.int32, copy=False
+        )
         if use_host:
             dst = (target - lstart).astype(np.int32, copy=False)
             mi, oi = np.asarray(mat_ids, np.int32), np.asarray(oct_ids, np.int32)
@@ -801,7 +812,9 @@ def _cla_to_host_1d_f64(
             np.ndarray((n,), dtype=ary.dtype, buffer=raw, strides=(stride,)),
             np.float64,
         )
-    return np.asarray(ary[cla.arange(queue, n, dtype=np.int32)].get(queue), np.float64)
+    return np.asarray(
+        ary[cla.arange(queue, n, dtype=np.int32)].get(queue), np.float64
+    )
 
 
 def apply_geometry_groups(wrangler: Any, groups: Any, strengths: Any) -> Any:
