@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 """Dual-Space Multilevel Kernel-Splitting (DMK) multi-kernel and volume example.
 
-Demonstrates Volumential's portable transformed-Loopy DMK solvers across:
+Demonstrates Volumential's portable Loopty DMK solvers across:
 
 1. All five point-kernel DMK families on 2D and 3D boxtrees via
    :class:`~volumential.dmk.DMKBoxTreeSolver` (Laplace, Yukawa, Stokes,
    Helmholtz, and 3D dyadic Maxwell), verified against direct free-space
-   summation and CPU/GPU Loopy transform parity.
+   summation and CPU/GPU Loopty transform parity.
 2. High-level volume-integral DMK through
    :class:`~volumential.VolumePotentialSource` and :func:`~volumential.V` on
    both uniform and 2:1-balanced adaptive boxtrees, comparing:

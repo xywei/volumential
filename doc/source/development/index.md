@@ -35,8 +35,9 @@ columns, Python 3.12 target — and it replaced the former
 `[flake8]`/`[isort]`/`[pycodestyle]` sections of `setup.cfg`.
 
 ```bash
-uvx ruff@0.13.0 check
-uvx ruff@0.13.0 check --fix          # fixable rules only; re-read every hunk
+uvx ruff check
+uvx ruff check --select E9,F63,F7,F82 volumential/ test/ examples/
+uvx ruff check --fix          # fixable rules only; re-read every hunk
 uvx basedpyright -p pyproject.toml --level error
 ```
 

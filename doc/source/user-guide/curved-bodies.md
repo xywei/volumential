@@ -171,11 +171,13 @@ time of the point sums grows with the number of boxes that hold a density.
 
 ## Parametric cut-cell local fit, fast options, and adaptive octrees
 
-For full 3D Dirichlet BVPs on parametric surfaces (star-shaped or doubly
+For full 3D Laplace, Yukawa, and Helmholtz BVPs (Dirichlet, Neumann, and
+Mixed/Robin, with gradients) on parametric surfaces (star-shaped or doubly
 periodic Fourier), curved-edge lenses, and 2:1-balanced adaptive octrees, see
 {mod}`volumential.fmm.cutcell_local_fit`
 ({class}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension`,
 {class}`~volumential.fmm.cutcell_local_fit.AdaptiveCutCellExtension`,
+{func}`~volumential.fmm.cutcell_local_fit.solve_cutcell_bvp`,
 {func}`~volumential.fmm.cutcell_local_fit.solve_cutcell_laplace_bvp`, and
 {func}`~volumential.fmm.cutcell_local_fit.solve_adaptive_cutcell_laplace_bvp`):
 
@@ -199,5 +201,5 @@ periodic Fourier), curved-edge lenses, and 2:1-balanced adaptive octrees, see
   {meth}`~volumential.fmm.cutcell_local_fit.LocalCutCellExtension.load_geometry`
   (`.npz` format guarded by a surface fingerprint, with zero `pickle`).
 
-For implicit smooth domains or Yukawa/Helmholtz interior cut-cell BVPs, see
+For smooth implicit level-set domains, see
 {mod}`volumential.fmm.cutcell_high_order_bvp` and {doc}`choosing-a-solver`.

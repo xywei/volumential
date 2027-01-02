@@ -15,7 +15,8 @@ land as pull requests against `main`.
 ## The loop
 
 ```bash
-uvx ruff@0.13.0 check
+uvx ruff check
+uvx ruff check --select E9,F63,F7,F82 volumential/ test/ examples/
 uvx basedpyright -p pyproject.toml --level error
 uv run pytest -vv test/test_architecture_and_loopty.py
 uv run pytest -q

@@ -407,7 +407,7 @@ directly from Flatiron Institute's CPU point-particle libraries:
   ({func}`~volumential.fmm.flatiron.make_flatiron_fmm_solver`):
   wraps `fmm2dpy` (`lfmm2d`, `hfmm2d`, `bhfmm2d`) and `fmm3dpy` (`lfmm3d`,
   `hfmm3d`, `stfmm3d`) to compute the punctured point-quadrature potential and
-  applies a **single fused Loopy canonical-orbit List 1 pass**
+  applies a **single fused Loopty canonical-orbit List 1 pass**
   (`M_vol - M_pt_quad`) to replace all List 1 point interactions with
   Volumential's singular volume quadrature. For 2D Biharmonic, `backend=None`
   automatically wraps `fmm2dpy.bhfmm2d` via
@@ -433,8 +433,8 @@ directly from Flatiron Institute's CPU point-particle libraries:
   {func}`~volumential.dmk.pydmk_backend.compare_with_pydmk`): wrap Flatiron's
   `dmk` / `pydmk` (`pdmk`/`bdmk`) for 2D/3D Laplace, Yukawa, and square-root
   Laplace both as a direct benchmark reference for Volumential's device-resident
-  Loopy {class}`~volumential.dmk.solver.DMKBoxTreeSolver` and as a
-  List-1-corrected volume solver sharing the same fused Loopy List 1 engine.
+  Loopty {class}`~volumential.dmk.solver.DMKBoxTreeSolver` and as a
+  List-1-corrected volume solver sharing the same fused Loopty List 1 engine.
 
 ## Related
 

@@ -95,7 +95,9 @@ table = manager.get("sog")  # built here, and nothing else
 print(table.build_s, manager.memory_bytes("sog"))
 ```
 
-The options `factoring_mode` and `list1_fold` still work. Each fixes one half of a
+The options `factoring_mode` and `list1_fold` still work (`list1_fold` is
+validated strictly via {func}`~volumential.fmm.list1_fold.validate_list1_fold`,
+accepting `bool` or `"auto"`). Each fixes one half of a
 table method: `factoring_mode="exact_orbit"` with `list1_fold=False` is `"svd"`.
 A combination that contradicts `near_field` raises an error. `solver.config` keeps
 the options as you gave them, so you can build another solver from it with other
@@ -188,7 +190,7 @@ Four threads, with `OMP_WAIT_POLICY=passive`:
   for the Yukawa kernel at orders 6 and 8. One run was different: at order 8 with
   four threads and without `OMP_WAIT_POLICY=passive`, the sum of Gaussians took
   14 ms and `"folded_pde"` 17 ms.
-- At order 2 and on very small grids `"auto"` does not fold. `"folded_pde"` was
+- At orders below 4 and on very small grids `"auto"` does not fold. `"folded_pde"` was
   faster there too in some runs, by less than a millisecond.
 - With a memory limit that rules the folded methods out, `"auto"` takes `"sog"`
   before `"pde"` from four threads on. That is not always the faster one: at order

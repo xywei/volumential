@@ -47,7 +47,7 @@ PyPI and creates a matching GitHub Release:
 pip install volumential
 ```
 
-Core Volumential (`loopty>=0.21.0`, `lanky>=0.18.0`, `modepy>=2026.1`, `numpy`,
+Core Volumential (`loopty>=0.22.0`, `lanky>=0.19.0`, `modepy>=2026.1`, `numpy`,
 `scipy`) and the optional `fmmlib` (`pyfmmlib>=2026.1`) and `benchmark`
 (`mpmath`) extras install directly from PyPI. `[project.optional-dependencies]`
 uses plain PEP 508 package names (no direct VCS URL references) so built wheels

@@ -199,7 +199,7 @@ pipeline.
 - Coupled volume–boundary PDEs and symbolic expressions:
   {doc}`../user-guide/pytential-interop`.
 - The near/far split without the API: {doc}`../user-guide/near-field-anatomy`.
-- All 10 maintained examples and 3 notebooks (including 3D Laplace FMM vs
+- All 11 maintained examples and 3 notebooks (including 3D Laplace FMM vs
   Box-DMK, Helmholtz convergence, Biharmonic PDE-conforming acceleration,
   2D Stokes velocity/divergence, DMK multi-kernel, and branched flow):
   {doc}`../examples/index`.

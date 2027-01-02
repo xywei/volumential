@@ -26,7 +26,7 @@ without conda's PoCL runtime.
 
 ## Dependency pins
 
-Core dependencies (`loopty>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
+Core dependencies (`loopty>=0.22.0`, `lanky>=0.19.0`, `modepy>=2026.1`, `numpy`, `scipy`) and
 optional PyPI extras (`fmmlib` via `pyfmmlib>=2026.1`, `benchmark` via
 `mpmath`) resolve directly from PyPI. The optional `inducer` GPU/BIE stack
 (`arraycontext`, `boxtree`, `gmsh_interop`, `loopy`, `meshmode`, `pymbolic`,
@@ -63,8 +63,9 @@ python build/traversal-check/benchmarks/adaptive_timing_3d.py --mode full \
 ## Lint, architecture, types, tests, and docs
 
 ```bash
-# Lint (ruff.toml is the single config; full check runs in CI)
-uvx ruff@0.13.0 check
+# Lint (ruff.toml is the single config; CI runs unpinned ruff + fatal-error check)
+uvx ruff check
+uvx ruff check --select E9,F63,F7,F82 volumential/ test/ examples/
 uvx typos --config .typos.toml .github/workflows .github/scripts volumential README.md DEVELOPMENT.md pyproject.toml
 
 # Type check

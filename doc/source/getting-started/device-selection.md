@@ -47,7 +47,7 @@ export PYOPENCL_TEST=portable:0    # the same, for pytest ctx_factory fixtures
 Setting both avoids a subtle mismatch:
 
 - `volumential.create_fp64_context()`,
-  {func}`~volumential.source.create_array_context`, all ten maintained example
+  {func}`~volumential.source.create_array_context`, all eleven maintained example
   scripts in `examples/`, and the self-managed fp64 tests (volume FMM
   regressions, full-accuracy sweeps, windowed RKE tests, manufactured batched
   Duffy checks, batched FMMLib stage tests, and shared table builds) read

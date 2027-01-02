@@ -199,7 +199,10 @@ for hierarchical and tensor-grid operators appear in
 [Kohnke et al. (2021)](https://doi.org/10.1177/1094342020964857).
 
 The option is `list1_fold`, with the values `"auto"` (default), `True` and
-`False`. `True` raises {class}`~volumential.fmm.list1_fold.List1FoldUnsupportedError`
+`False`, validated strictly via
+{func}`~volumential.fmm.list1_fold.validate_list1_fold` (any other value raises
+`ValueError`). `True` raises
+{class}`~volumential.fmm.list1_fold.List1FoldUnsupportedError`
 where the fold is not available.
 
 | Path | Fold | What `"auto"` does |
@@ -207,13 +210,21 @@ where the fold is not available.
 | {class}`~volumential.fmm.pde_conforming.config.PDEConformingConfig` with `backend="loopty-c"` | uniform and adaptive trees, fp64, fp32 and complex, one or several right-hand sides | folds in 3D |
 | same with `backend="opencl"` (CPU or GPU) | same, not timed on a GPU yet | not folded |
 | both, `precision="fp16"` | refused | not folded |
-| {meth}`List1FactoredTable.apply_grid <volumential.fmm.list1_factored_table.List1FactoredTable.apply_grid>` and {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` | both factoring modes | folds from order 3, 8 boxes and 4096 nodes on |
+| {meth}`List1FactoredTable.apply_grid <volumential.fmm.list1_factored_table.List1FactoredTable.apply_grid>` and {class}`~volumential.fmm.fast_native_fmm.FastNativeVolumeFMM` | both factoring modes | folds from order 4, 8 boxes and 4096 nodes on |
 
 One plan ({class}`~volumential.fmm.list1_fold.List1FoldPlan`) and one set of
 Loopty kernels serve both backends. The kernels state three steps: add the
 sources, multiply, add to the targets. Each has a schedule for compiled C and one
 for OpenCL. Low-rank orbit tables are multiplied out before they are folded. The
-folded engine always uses orbit-resident tables.
+folded engine always uses orbit-resident tables. For wavenumber or screening
+sweeps on a fixed tree, callers can reuse the fold plan and update packed tables
+in place without re-planning: transform dense `(q^3, q^3)` blocks into the
+folded modal layout with
+{meth}`~volumential.fmm.list1_factored_table.List1FactoredTable.dense_block_to_modal`
+(factored tables) or `modal_fold_list1_blocks_3d` (graded dense folds in
+{mod}`volumential.fmm.list1_fold`), and combine pre-packed term tables via
+{meth}`~volumential.fmm.list1_fold.List1FoldPlan.combine_packed_tables` or
+`GradedDenseFold.combine_packed_tables`.
 
 **Measured times.** Near field of the Native-C engine with `list1_fold=False` and
 `True`, encoding and decoding included, 3D Laplace on PDE-conforming projected

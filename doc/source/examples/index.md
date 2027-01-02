@@ -276,7 +276,7 @@ high-level volume-integral DMK:
    {class}`~volumential.dmk.kernels.HelmholtzDMKKernel` (in 2D and 3D), and 3D
    dyadic {class}`~volumential.dmk.kernels.MaxwellDMKKernel` via
    {class}`~volumential.dmk.solver.DMKBoxTreeSolver`, checking accuracy against
-   direct summation and CPU/GPU Loopy transform parity.
+   direct summation and CPU/GPU Loopty transform parity.
 2. Evaluates 2D uniform and 2:1-balanced adaptive Laplace volume potentials
    through {class}`~volumential.source.VolumePotentialSource` and
    {func}`~volumential.source.V`, comparing `backend="dmk"` (precomputed List 1

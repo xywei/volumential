@@ -19,7 +19,7 @@ third solve on nothing is bound any more.
 
 ## What is kept
 
-Each solver has a `SolverCalls` object (`volumential/_runtime/native_c_backend.py`). It
+Each solver has a `SolverCalls` object (`volumential._runtime.native_c_backend`). It
 holds three things:
 
 - **Arrays that stay.** Expansions, potentials and work arrays have names and keep

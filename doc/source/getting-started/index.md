@@ -12,9 +12,11 @@ first-volume-potential
 device-selection
 ```
 
-Volumential needs a working OpenCL runtime. Everything below assumes one is
-installed and that `python -c "import pyopencl"` succeeds; if it does not,
-start at {doc}`installation`.
+Core Volumential runs pure-CPU out of the box with no OpenCL setup (see
+{doc}`installation`). The {class}`~volumential.source.VolumePotentialSource` /
+{mod}`pytential` walkthrough and OpenCL device-selection pages below use the
+optional Inducer OpenCL stack and assume `python -c "import pyopencl"`
+succeeds; if it does not, start at {doc}`installation`.
 
 Before running anything, export `PYOPENCL_CTX`:
 

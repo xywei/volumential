@@ -64,7 +64,7 @@ f(\boldsymbol{y}) \, \mathrm{d}\boldsymbol{y}.
 $$
 
 The library is **pure-CPU-first and PyPI-installable** (`pip install volumential`
-with `loopty>=0.21.0` and `lanky>=0.18.0`, zero OpenCL setup required), with
+with `loopty>=0.22.0` and `lanky>=0.19.0`, zero OpenCL setup required), with
 optional Inducer GPU/OpenCL and symbolic BIE extras (`[gpu]`, `[bie]`,
 `[inducer]`) and `[fmmlib]`. It provides complementary volume- and
 surface-potential engines behind both standalone native APIs and a unified
