@@ -191,8 +191,8 @@ def _run_fmm_stages(
             wrangler._pde_accumulate_pot = pots
         try:
             lpot = _st(
-                "eval_locals", "", (), t.level_start_target_box_nrs,
-                t.target_boxes, loc,
+                "eval_locals", "", (),
+                ("level_start_target_box_nrs", "target_boxes"), loc,
             )
         finally:
             if acc:
