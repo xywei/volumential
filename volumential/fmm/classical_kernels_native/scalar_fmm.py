@@ -39,7 +39,6 @@ from volumential.fmm.classical_kernels_native._scalar_native import (
     _unpack_scalar_out,
 )
 from volumential.fmm.classical_kernels_native.runtime import (
-    _EMPTY_F64,
     _EMPTY_I64,
     _f64,
     _f64_1d,
@@ -73,7 +72,7 @@ def _direct_eval_c_core(
     n_src, n_tgt = int(src_arr.shape[1]), int(tgt_arr.shape[1])
     if dim == 2 and kernel != "laplace":
         out_r = np.zeros((nd, 6, n_tgt))
-        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else _EMPTY_F64
+        out_i = np.zeros((nd, 6, n_tgt)) if is_cplx else np.zeros(1)
         if n_src > 0 and n_tgt > 0:
             k_c = complex(helmholtz_k)
             kr = float(k_c.real) if is_cplx else float(kappa)

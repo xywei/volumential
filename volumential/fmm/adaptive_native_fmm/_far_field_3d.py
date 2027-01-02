@@ -264,7 +264,7 @@ def _run_adaptive_fmm3d_p2m(
         _f64_1d(d_soa), _EMPTY_F64, _f64(a_nm), _f64(b_nm), _f64(sec_c),
         _f64(sub_c), _i64(ox), _i64(cx_d), _f64(vx), _i64(oy), _i64(cy_d),
         _f64(vy), _i64(oz), _i64(cz_d), _f64(vz),
-        np.empty(tree.n_leaves * 4 * n_sh), mp.ravel(), _EMPTY_F64,
+        np.empty(tree.n_leaves * 4 * n_sh), mp.ravel(), np.zeros(1),
     )
 
 
