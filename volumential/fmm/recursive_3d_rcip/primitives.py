@@ -206,6 +206,8 @@ def dlp_kernel_2d(
         pde == "laplace"
         and xt.ndim == 2
         and xs.ndim == 2
+        and ns.ndim == 2
+        and ns.shape == xs.shape
         and len(xt) * len(xs) >= 64
     ):
         val_lp = _lb.eval_dlp_2d_laplace_loopty(xt, xs, ns)
@@ -269,7 +271,7 @@ def dlp_kernel_3d_split(
         and ns.ndim == 3
         and xt.shape[1] == 1
         and xs.shape[0] == 1
-        and ns.shape[0] == 1
+        and ns.shape == xs.shape
         and xt.shape[0] * xs.shape[1] >= 64
     ):
         ws1 = np.ones(xs.shape[1], dtype=np.float64)
@@ -362,7 +364,7 @@ def dlp_kernel_3d_diff_from_laplace(
         and ns.ndim == 3
         and xt.shape[1] == 1
         and xs.shape[0] == 1
-        and ns.shape[0] == 1
+        and ns.shape == xs.shape
         and xt.shape[0] * xs.shape[1] >= 64
     ):
         ws1 = np.ones(xs.shape[1], dtype=np.float64)

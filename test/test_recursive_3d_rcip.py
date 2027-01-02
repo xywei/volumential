@@ -745,6 +745,7 @@ def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
     sig_r = rng.normal(size=27)
     sig_c = rng.normal(size=27) + 1j * rng.normal(size=27)
 
+    orig_dlp_3d = lb.eval_dlp_3d_block_loopty
     for pde, param, diff in (
         ("laplace", 0.0, False),
         ("yukawa", 1.3, False),
@@ -752,20 +753,24 @@ def test_rcip_loopty_stage_bundle_discharge_lint_and_parity() -> None:
         ("helmholtz", 1.7, False),
         ("helmholtz", 1.7, True),
     ):
+        lb.eval_dlp_3d_block_loopty = lambda *_a, **_kw: None  # type: ignore[assignment]
+        try:
+            ref = (
+                pr.dlp_kernel_3d_diff_from_laplace(
+                    xt[:, None, :], xs[None, :, :], ns[None, :, :], pde, param,
+                )
+                if diff
+                else pr.dlp_kernel_3d_split(
+                    xt[:, None, :], xs[None, :, :], ns[None, :, :], 1.0,
+                    pde, param, "full",
+                )
+            ) * ws[None, :]
+        finally:
+            lb.eval_dlp_3d_block_loopty = orig_dlp_3d
         got = lb.eval_dlp_3d_block_loopty(
             xt, xs, ns, ws, pde, param, diff_only=diff,
         )
         assert got is not None
-        ref = (
-            pr.dlp_kernel_3d_diff_from_laplace(
-                xt[:, None, :], xs[None, :, :], ns[None, :, :], pde, param,
-            )
-            if diff
-            else pr.dlp_kernel_3d_split(
-                xt[:, None, :], xs[None, :, :], ns[None, :, :], 1.0,
-                pde, param, "full",
-            )
-        ) * ws[None, :]
         err = float(np.max(np.abs(got - ref)) / max(np.max(np.abs(ref)), 1.0))
         assert err < 1e-13
         if not diff:

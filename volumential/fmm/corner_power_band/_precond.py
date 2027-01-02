@@ -43,7 +43,9 @@ class CornerBlockPreconditioner:
 
     def apply(self, vec: np.ndarray) -> np.ndarray:
         """Apply block-diagonal preconditioner ``M^{-1} vec``."""
-        v = np.asarray(vec, dtype=self.dtype)
+        arr = np.asarray(vec)
+        dt = np.result_type(self.dtype, arr.dtype)
+        v = np.asarray(arr, dtype=dt).ravel()
         out = v.copy()
         if self.mode == "compressed_coarse":
             for sl, r_inv in zip(
@@ -55,7 +57,7 @@ class CornerBlockPreconditioner:
                 self.corner_slices, self.block_lu, strict=True,
             ):
                 out[sl] = lu_solve(lu_c, v[sl])
-        return out
+        return out.reshape(arr.shape) if arr.ndim == 2 else out
 
     def as_linear_operator(self) -> LinearOperator:
         """Return ``M^{-1}`` wrapped as a SciPy ``LinearOperator``."""
@@ -160,15 +162,12 @@ def build_corner_block_preconditioner(
         for c in range(nv):
             k0 = float(domain.curvatures[c])
             k1 = float(domain.curvatures[(c - 1) % nv])
-            rk = 0.0 if (pn == "laplace" and k0 == 0.0 and k1 == 0.0) else round(
-                float(cr[c]), 11,
+            rk = (
+                0.0
+                if (pn == "laplace" and k0 == 0.0 and k1 == 0.0)
+                else float(cr[c])
             )
-            key = (
-                round(float(domain.opening_angles[c]), 11),
-                round(k0, 11),
-                round(k1, 11),
-                rk,
-            )
+            key = (float(domain.opening_angles[c]), k0, k1, rk)
             if key not in memo:
                 blk = _direct_corner_diag_block(
                     domain, c, float(cr[c]), pb, kind, pn, pv, dt,
@@ -283,6 +282,19 @@ def build_corner_bie_linear_operator(
             "build_corner_bie_linear_operator currently requires "
             "mode='direct_power_band' (outer_shells=0, basis='power_band')."
         )
+    if preconditioner is not None:
+        pde_opt, param_opt = _g._validate_pde(opts.pde, opts.param)
+        if (
+            precond.domain is not domain
+            or precond.kind != opts.kind.lower()
+            or precond.pde != pde_opt
+            or precond.param != param_opt
+            or precond.panels_per_shortest_side != panels_per_shortest_side
+        ):
+            raise ValueError(
+                "Supplied CornerBlockPreconditioner does not match domain, "
+                "options, or panels_per_shortest_side."
+            )
     kind, pn, pv, dt = precond.kind, precond.pde, precond.param, precond.dtype
     nc = opts.n_coarse
     cp, star_s, hc = _g._coarse_polygon_mesh(domain, panels_per_shortest_side)
@@ -329,7 +341,8 @@ def build_corner_bie_linear_operator(
         scale_vec = np.empty(0, dtype=float)
 
     def _matvec(vec: np.ndarray) -> np.ndarray:
-        v = np.asarray(vec, dtype=dt)
+        arr = np.asarray(vec)
+        v = np.asarray(arr, dtype=dt).ravel()
         w = precond.apply(v) if right_preconditioned else v
         out = np.zeros(ntot, dtype=dt)
 
@@ -388,7 +401,7 @@ def build_corner_bie_linear_operator(
         # 5. Neumann Laplace rank-1 nullspace stabilization
         if use_rank1:
             out += float(np.dot(ones, w)) * scale_vec
-        return out
+        return out.reshape(arr.shape) if arr.ndim == 2 else out
 
     lo_cls: Any = LinearOperator
     linop = lo_cls((ntot, ntot), matvec=_matvec, dtype=dt)

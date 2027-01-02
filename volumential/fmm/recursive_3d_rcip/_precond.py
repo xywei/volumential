@@ -42,13 +42,15 @@ class VertexBlockPreconditioner:
 
     def apply(self, vec: np.ndarray) -> np.ndarray:
         """Apply block-diagonal local inverse ``M^{-1} vec`` across clusters."""
-        v = np.asarray(vec, dtype=self.dtype)
+        arr = np.asarray(vec)
+        dt = np.result_type(self.dtype, arr.dtype)
+        v = np.asarray(arr, dtype=dt).ravel()
         out = np.empty_like(v)
         for cid, rl in enumerate(self.r_locs):
             off = self.offsets[cid]
             sl = slice(off, off + rl.shape[0])
             out[sl] = rl @ v[sl]
-        return out
+        return out.reshape(arr.shape) if arr.ndim == 2 else out
 
     def as_linear_operator(self) -> LinearOperator:
         """Return ``M^{-1}`` wrapped as a SciPy ``LinearOperator``."""
@@ -186,17 +188,28 @@ def _prepare_matrix_free_quad_data(
     fth = 1.5
     near_blocks: list[tuple[np.ndarray, slice, np.ndarray]] = []
     same_cluster_masks: list[tuple[int, int, slice, np.ndarray]] = []
-    row_cache: dict[tuple[int, int], np.ndarray] = {}
+    cur_cid = -1
+    row_cache: dict[int, np.ndarray] = {}
 
     for cid, fo, ua, ub, va, vb, qo, csl in q_records:
-        key = (cid, fo.plane_id)
-        if key not in row_cache:
+        # Always record same-cluster non-coplanar rows (even for 1-cluster domains)
+        same_non_copl = np.nonzero(
+            (all_cids == cid)
+            & ((fo.plane_id < 0) | (all_pids != fo.plane_id))
+        )[0]
+        if len(same_non_copl) > 0:
+            same_cluster_masks.append((cid, fo.plane_id, csl, same_non_copl))
+
+        if cid != cur_cid:
+            cur_cid = cid
+            row_cache.clear()
+        if fo.plane_id not in row_cache:
             if fo.plane_id >= 0:
                 mask = (all_cids != cid) & (all_pids != fo.plane_id)
             else:
                 mask = all_cids != cid
-            row_cache[key] = np.nonzero(mask)[0]
-        ir = row_cache[key]
+            row_cache[fo.plane_id] = np.nonzero(mask)[0]
+        ir = row_cache[fo.plane_id]
         if len(ir) == 0:
             continue
 
@@ -268,15 +281,6 @@ def _prepare_matrix_free_quad_data(
                 )
             near_blocks.append((near_rows, csl, blk_exact - blk_far))
 
-        # Record excluded rows (same cluster or coplanar) whose far point
-        # rule is nonzero only for same-cluster non-coplanar pairs
-        same_non_copl = np.nonzero(
-            (all_cids == cid)
-            & ((fo.plane_id < 0) | (all_pids != fo.plane_id))
-        )[0]
-        if len(same_non_copl) > 0:
-            same_cluster_masks.append((cid, fo.plane_id, csl, same_non_copl))
-
     return (
         all_pts,
         all_nrms,
@@ -344,11 +348,13 @@ def _build_vertex_k_off_operator(
 
     def _apply_k_off(w: np.ndarray) -> np.ndarray:
         """Apply exact matrix-free off-cluster operator ``K_off @ w``."""
+        w_arr = np.asarray(w)
+        w_1d = w_arr.ravel()
         y = _lb.apply_dlp_3d_matvec_loopty(
-            all_pts, all_pts, all_nrms, all_wts, w, pde, param, scale=-2.0,
+            all_pts, all_pts, all_nrms, all_wts, w_1d, pde, param, scale=-2.0,
         )
         if y is None:
-            y = np.zeros(no, dtype=dtype)
+            y = np.zeros(no, dtype=np.result_type(dtype, w_1d.dtype))
             chunk = 128
             for st in range(0, no, chunk):
                 en = min(st + chunk, no)
@@ -365,12 +371,12 @@ def _build_vertex_k_off_operator(
                     )
                     * all_wts[None, :]
                 )
-                y[st:en] = k_ch @ w
+                y[st:en] = k_ch @ w_1d
         for rows_sc, csl, blk_sc in same_sub_blocks:
-            y[rows_sc] -= blk_sc @ w[csl]
+            y[rows_sc] -= blk_sc @ w_1d[csl]
         for near_rows, csl, blk_corr in near_blocks:
-            y[near_rows] += blk_corr @ w[csl]
-        return y
+            y[near_rows] += blk_corr @ w_1d[csl]
+        return y.reshape(w_arr.shape) if w_arr.ndim == 2 else y
 
     lo_cls: Any = LinearOperator
     k_off_op = lo_cls((no, no), matvec=_apply_k_off, dtype=dtype)
@@ -420,6 +426,20 @@ def build_vertex_bie_linear_operator(
     tuple
         ``(linop, preconditioner, all_pts)``.
     """
+    if not right_preconditioned and not include_local_diag:
+        raise ValueError(
+            "right_preconditioned=False requires include_local_diag=True so "
+            "the unpreconditioned operator includes local blocks diag(R_c^-1)."
+        )
+    if preconditioner is not None and (
+        preconditioner.domain_name != domain.name
+        or preconditioner.pde != pde
+        or preconditioner.param != float(param)
+    ):
+        raise ValueError(
+            "Supplied VertexBlockPreconditioner does not match domain, pde, "
+            "or param."
+        )
     precond = (
         build_vertex_block_preconditioner(
             domain,
@@ -459,18 +479,19 @@ def build_vertex_bie_linear_operator(
         local_ms = tuple(ms_list)
 
     def _matvec(vec: np.ndarray) -> np.ndarray:
-        v = np.asarray(vec, dtype=dt)
+        arr = np.asarray(vec)
+        v = np.asarray(arr, dtype=np.result_type(dt, arr.dtype)).ravel()
         if right_preconditioned:
             w = precond.apply(v)
-            return v + k_off_op @ w
-        if include_local_diag:
+            res = v + k_off_op @ w
+        else:
             out = np.empty_like(v)
             for cid, m_c in enumerate(local_ms):
                 off = precond.offsets[cid]
                 sl = slice(off, off + m_c.shape[0])
                 out[sl] = m_c @ v[sl]
-            return out + k_off_op @ v
-        return v + k_off_op @ v
+            res = out + k_off_op @ v
+        return res.reshape(arr.shape) if arr.ndim == 2 else res
 
     lo_cls: Any = LinearOperator
     linop = lo_cls((no, no), matvec=_matvec, dtype=dt)

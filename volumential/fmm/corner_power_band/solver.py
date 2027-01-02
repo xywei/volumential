@@ -152,6 +152,11 @@ def solve_polygon_laplace_power_band(
             matrix_free=matrix_free,
             panels_per_shortest_side=panels_per_shortest_side,
         )
+    if matrix_free:
+        raise ValueError(
+            "matrix_free=True requires direct power-band mode "
+            "(basis='power_band', outer_shells=0, use_compressed_coarse=False)."
+        )
     if opts.basis not in ("power_band", "dyadic_rcip"):
         raise ValueError(
             f"basis must be 'power_band' or 'dyadic_rcip', got {opts.basis!r}"
@@ -267,6 +272,10 @@ def _solve_direct_power_band(
         for i in range(nbr):
             rhs[slb[i]] = 2.0 * sgn * np.asarray(bdata(bpts[i]), dt) * scx
         z, its, res = _ev._mgs_gmres(linop.matvec, rhs, tol=gmres_tol)
+        if res > max(1e-11, 100.0 * gmres_tol):
+            raise RuntimeError(
+                f"Matrix-free GMRES failed to converge (residual={res:.3e})"
+            )
         ys = precond.apply(z) if precondition else z
         how = "gmres"
         sol_p = [
@@ -332,7 +341,12 @@ def _solve_direct_power_band(
         z, its, how, res = _solve_gmres_or_lu(
             lambda v: a_sys @ _apply_minv(v), lambda: a_sys, rhs, gmres_tol,
         )
-        ys = _apply_minv(z) if how == "gmres" else z
+        if how == "gmres":
+            ys = _apply_minv(z)
+        else:
+            ys = z
+            den = max(float(np.linalg.norm(rhs)), 1e-300)
+            res = float(np.linalg.norm(a_sys @ ys - rhs) / den)
     else:
         ys, its, how, res = _solve_gmres_or_lu(
             lambda v: a_sys @ v, lambda: a_sys, rhs, gmres_tol,
