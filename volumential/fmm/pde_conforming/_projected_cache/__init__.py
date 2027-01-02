@@ -739,7 +739,9 @@ def _ensure_real_if_needed(
         return arr
     scale = max(float(np.max(np.abs(np.real(arr)))), 1.0)
     if out_dt.kind != "c" and max_im > 1e-12 * scale:
-        raise ValueError(f"{label} has imag part {max_im:.2e} for {out_dt}")
+        raise ValueError(
+            f"{label} has non-negligible imaginary part {max_im:.2e} for {out_dt}"
+        )
     return _C(np.real(arr), dtype=np.float64)
 
 

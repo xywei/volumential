@@ -205,7 +205,9 @@ def parse_taylor_kernel(
         )
     )
     if kdim is not None and int(kdim) != dim_r:
-        raise ValueError(f"kernel dim={kdim} != requested dim={dim_r}")
+        raise ValueError(
+            f"kernel dim={kdim} does not match requested dim={dim_r}"
+        )
     if dim_r == 1:
         return _parse_1d_kernel(kernel, kernel_type, kappa, helmholtz_k, kkw)
     if kernel is None:
